@@ -179,8 +179,8 @@ async def test_refusals_and_demand_events(make_env: EnvFactory) -> None:
     assert (await client.get("/v1/leases/ls_" + "0" * 24)).status_code == 404
     async with env.gw.db.read() as tx:
         rows = [tuple(r) for r in await tx.all("SELECT demand_class, kind FROM demand_events")]
-    # One unmet (funded renter, pixel-10) and one served; the broke renter's request does not count.
-    assert sorted(rows) == [("pixel-10", "unmet"), ("pixel-8a", "served")]
+    # One served; no phone attests pixel-10, so asking for it is no demand (and the broke renter's never is).
+    assert sorted(rows) == [("pixel-8a", "served")]
     await client.delete(f"/v1/leases/{first['lease_id']}")
     assert a.sessions == {}
 

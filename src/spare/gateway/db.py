@@ -563,6 +563,12 @@ class Tx:
             "INSERT INTO demand_events(period, demand_class, renter, kind) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING",
             (period, demand_class, renter, kind)) > 0
 
+    async def unmet_classes(self, period: int, renter: str) -> set[str]:
+        """The demand classes ``renter`` (a pseudonym) counts unmet for in ``period``."""
+        rows = await self.all("SELECT demand_class FROM demand_events WHERE period=? AND renter=? AND kind='unmet'",
+                              (period, renter))
+        return {str(row[0]) for row in rows}
+
     async def demand_rows(self, first_period: int, last_period: int) -> list[aiosqlite.Row]:
         return await self.all(
             "SELECT period, demand_class, renter, kind FROM demand_events WHERE period BETWEEN ? AND ?",

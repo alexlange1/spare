@@ -26,8 +26,9 @@ from scripts.devnet import MINERS, PLANS, VALIDATORS, Identities, Ports, Profile
 from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain, wall_clock_ms
 from spare.config import Network, Profile, Settings
-from spare.gateway.app import create_app
+from spare.gateway.app import begin_shutdown, create_app
 from spare.gateway.context import Gateway
+from spare.gateway.main import GatewayServer
 from spare.miner.host import MinerHost
 from spare.miner.main import build_transports, host_options, load_signer
 from spare.validator.service import ServiceOptions, ValidatorService, signer_from_settings
@@ -89,7 +90,8 @@ class ServedGateway:
         sock.bind(("127.0.0.1", self.port))
         config = uvicorn.Config(self.app, log_level="warning", lifespan="on", timeout_graceful_shutdown=2,
                                 ws_max_size=16 * 1024 * 1024)
-        self.server = uvicorn.Server(config)
+        app = self.app
+        self.server = GatewayServer(config, before_shutdown=lambda: begin_shutdown(app))
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]), name="gateway")
         self.sock = sock
         await until(lambda: self._started(), within=15, what="gateway start")

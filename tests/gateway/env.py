@@ -27,8 +27,9 @@ from spare.config import (
     Settings,
     SimPhoneSpec,
 )
-from spare.gateway.app import create_app
+from spare.gateway.app import begin_shutdown, create_app
 from spare.gateway.context import Gateway
+from spare.gateway.main import GatewayServer
 from spare.phones.sim import build_sim_phones
 from spare.protocol.common import RAO_PER_TAO
 from spare.protocol.ledger import Rail
@@ -132,7 +133,8 @@ class Env:
         sock.bind(("127.0.0.1", self.port))
         config = uvicorn.Config(self.app, log_level="warning", lifespan="on", timeout_graceful_shutdown=2,
                                 ws_max_size=16 * 1024 * 1024)
-        self.server = uvicorn.Server(config)
+        app = self.app
+        self.server = GatewayServer(config, before_shutdown=lambda: begin_shutdown(app))  # as spare-gateway runs it
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]))
         deadline = time.monotonic() + 10
         while not self.server.started:
