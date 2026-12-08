@@ -33,6 +33,11 @@ Requirements: JDK 17+ and an Android SDK with `platforms;android-36` and `build-
 SDK means accepting Google's SDK license, which is the owner's decision (`sdkmanager --licenses`).
 GitHub's `ubuntu-latest` runners ship an SDK with the licenses accepted.
 
+On the owner's Mac (8 Dec 2026): the SDK is at `/opt/homebrew/share/android-commandlinetools`
+(`brew install --cask android-commandlinetools`, then `sdkmanager "platform-tools" "platforms;android-36"`; only
+the standard `android-sdk-license` is accepted), the JDK at `/opt/homebrew/opt/openjdk`. Set `ANDROID_HOME` and
+`JAVA_HOME` to those before the commands below. The debug build and the 91 unit tests pass there.
+
 ```bash
 cd android
 ./gradlew :app:testDebugUnitTest      # JVM unit tests (core + golden vectors)

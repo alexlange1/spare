@@ -21,7 +21,7 @@ weights every 360 blocks.
 
 | Item | Why | Cost |
 |---|---|---|
-| Android SDK license accepted, or a private GitHub repo whose CI builds the APK | The agent app is written and tested but not built | none |
+| Agent APK | Built on this machine on 8 Dec 2026 (`android/app/build/outputs/apk/debug/app-debug.apk`); rebuild with the command in `android/README.md` | done |
 | Two used Pixels (Pixel 7a or newer) | Real phones for the first rack. Pixels support serial ID attestation and remote key provisioning | about €150 to €200 each |
 | New wallets, made in the macOS Terminal app | owner coldkey and hotkey, a validator, a test miner, the gateway signing key | none |
 | Test TAO | subnet registration (τ1), validator stake, miner registrations, fees | about τ10, from the testnet faucet or the hackathon organisers |
