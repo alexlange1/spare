@@ -218,3 +218,25 @@ async def test_bundles_waiting_for_their_anchor_cost_no_chain_reads(monkeypatch:
     await registry.reverify()
     assert chain.head_reads == 0 and len(verified) == 2_000
     assert all(not d.pending and d.verdicts[2].ok for d in devices)
+
+
+async def test_a_rejected_bundle_does_not_lift_a_revocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second bundle for a revoked period, rejected for another reason, used to replace the REVOKED verdict; the
+    phone then fell back to the previous period's ok verdict and was rented out again."""
+    phone = _device("a" * 64, "d" * 64)
+    registry = _registry([phone], chain=CountingChain(), status_list=StatusList.disabled_list, config=object())
+    revoked = replace(phone.verdicts[1], ok=False, reasons=(RejectReason.REVOKED,), device_id=None, attest_period=2)
+    phone.verdicts[2] = revoked
+    phone.bundles[2] = _bundle(phone.device_pub, 2)
+    phone.attempts[2] = 1
+    registry.refresh(2 * APB, 2 * APB)
+    assert not phone.admitted and phone.best_verdict(2) is None
+
+    def verify(bundle: AttestationBundle, **_kwargs: object) -> BundleVerdict:
+        return replace(revoked, reasons=(RejectReason.BAD_CHAIN,))
+
+    monkeypatch.setattr(registry_module, "verify_bundle", verify)
+    await registry.add_bundle(1, _bundle(phone.device_pub, 2).model_copy(update={"created_ms": 2}))
+    assert phone.verdicts[2].reasons == (RejectReason.BAD_CHAIN, RejectReason.REVOKED)
+    assert not phone.admitted and phone.best_verdict(2) is None
+

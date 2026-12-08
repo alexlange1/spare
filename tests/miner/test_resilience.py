@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from spare.chain.fake import FakeChain, wall_clock_ms
 from spare.config import SimPhoneSpec
 from spare.miner.host import MinerHost
 from spare.phones.sim import SimAgent, SimPhone
 from spare.protocol.common import new_lease_id, new_nonce_hex
-from spare.protocol.hub import ActionCommand, ActionDone, LeaseEnded, LeaseReady, LeaseStart, LeaseStop, ReceiptPush
+from spare.protocol.hub import (
+    ActionCommand,
+    ActionDone,
+    LeaseEnded,
+    LeaseReady,
+    LeaseStart,
+    LeaseStop,
+    Ping,
+    Pong,
+    ReceiptPush,
+)
 from spare.protocol.leases import EndReason, TapAction
 from spare.protocol.receipts import ReceiptKind
 
@@ -115,6 +129,42 @@ async def test_welcome_reconciliation_ends_unknown_sessions(tmp_path: Path, net:
         # the phone is free again
         again = await gateway.start_lease(first_pub(host))
         await gateway.wait_for(LeaseReady, lambda m: m.lease_id == again.lease_id)
+    finally:
+        await host.stop()
+
+
+async def test_a_slow_session_end_at_reconciliation_does_not_silence_the_hub_link(
+        tmp_path: Path, net: Net, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ending a session the gateway dropped can take the whole end timeout on a slow phone. The host did that before
+    it read anything from the new socket, so it answered no ping meanwhile and the gateway dropped it as silent."""
+    phones = sim_phones(None, 1)
+    host = await start_host(tmp_path, net, gateway, phones)
+    try:
+        start = await gateway.start_lease(first_pub(host))
+        await gateway.wait_for(ReceiptPush, lambda m: m.lease_id == start.lease_id)
+        end_on_phone = host.sessions._end_on_phone
+        release = asyncio.Event()
+
+        async def slow_end(lease: Any) -> Any:
+            await release.wait()
+            return await end_on_phone(lease)
+
+        monkeypatch.setattr(host.sessions, "_end_on_phone", slow_end)
+        gateway.accept = False
+        await gateway.drop()
+        gateway.leases.discard(start.lease_id)
+        await until(lambda: not host.hub.connected)
+        gateway.accept = True
+        await gateway.wait_hellos(2)
+        await until(lambda: host.hub.connected)  # up although the phone has not ended the session yet
+        pongs = len(gateway.of_type(Pong))
+        await gateway.send(Ping(t_ms=1))
+        await gateway.wait_for(Pong, count=pongs + 1)
+        assert phones[0].agent.open_lease_id == start.lease_id
+        release.set()
+        await until(lambda: host.sessions.views() == [] and phones[0].agent.open_lease_id is None)
+        await outbox_empty(host)
+        assert gateway.of_type(LeaseEnded) == []
     finally:
         await host.stop()
 

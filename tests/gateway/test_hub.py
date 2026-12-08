@@ -22,6 +22,7 @@ from spare.protocol.devices import DeviceStatus
 from spare.protocol.hub import (
     MAX_HOST_MESSAGE_BYTES,
     Ack,
+    BundlePush,
     DeviceUpdate,
     Hello,
     LeaseEnded,
@@ -394,6 +395,31 @@ async def test_a_host_that_answers_no_pings_is_dropped(make_env: EnvFactory) -> 
     with pytest.raises(websockets.ConnectionClosed):
         for _ in range(100):
             await asyncio.wait_for(ws.recv(), 5)
+
+
+async def test_a_busy_host_that_answers_its_pings_is_not_dropped(make_env: EnvFactory,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gateway saw a Pong only when the socket's read loop got to it: while earlier messages were slow to handle
+    (bundle checks behind a slow chain read), a host that answered every ping was dropped as no_pong."""
+    env = await make_env(settings_kwargs={"timing": {"hub_ping_s": 0.3}})
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    add_bundle = env.gw.registry.add_bundle
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.4)
+        return await add_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(env.gw.registry, "add_bundle", slow)
+    bundle = await host.bundle(host.phones[0])
+    faults = HOST_FAULTS.value(reason="no_pong")
+    conn = env.gw.hub.connection(host.hotkey)
+    assert conn is not None
+    for _ in range(12):  # 4.8 s of work queued on the read loop, far past three ping intervals
+        await host.send(BundlePush(bundle=bundle))
+    await asyncio.sleep(5.5)
+    assert HOST_FAULTS.value(reason="no_pong") == faults
+    assert host.connected and env.gw.hub.connection(host.hotkey) is conn and not conn.detached
 
 
 async def test_no_websocket_compression_is_negotiated(env: Env) -> None:

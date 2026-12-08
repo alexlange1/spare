@@ -425,6 +425,12 @@ class Registry:
             self._verifying.discard(key)
         if self._devices.get(device.device_pub) is not device or device.bundles.get(period) is not bundle:
             return verdict  # the phone was replaced or sent another bundle meanwhile
+        previous = device.verdicts.get(period)
+        if (previous is not None and RejectReason.REVOKED in previous.reasons and not verdict.ok
+                and RejectReason.REVOKED not in verdict.reasons):
+            # A revocation stands for its period unless a bundle verifies: another rejected bundle (a junk serial
+            # chain, say) must not bring back the fallback to the previous period's verdict.
+            verdict = replace(verdict, reasons=(*verdict.reasons, RejectReason.REVOKED))
         device.pending.discard(period)
         device.verdicts[period] = verdict
         self._index(device)

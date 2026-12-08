@@ -165,7 +165,8 @@ class HostConnection:
     pending: dict[str, asyncio.Future[WireModel]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     welcomed: asyncio.Event = field(default_factory=asyncio.Event)  # Welcome went out (or the socket closed)
-    last_pong_ms: int = 0
+    last_pong_ms: int = 0  # the newest sign of life: Welcome, then any message of the host (a Pong among them)
+    waiting_since_ms: int | None = None  # set while the read loop waits for the host's next message
     closed: bool = False
     detached: bool = False
 
@@ -206,6 +207,13 @@ class HostConnection:
         """``Welcome`` went out: the messages that waited for it may follow, and the Pong clock starts."""
         self.last_pong_ms = now_ms
         self.welcomed.set()
+
+    def silent_since(self, before_ms: int) -> bool:
+        """Whether the host sent nothing since ``before_ms`` although the gateway was waiting for it all that time.
+        Time the read loop spent handling the host's earlier messages (bundle checks, announcements) does not count:
+        a Pong that sits unread behind them is not the host's silence."""
+        waiting = self.waiting_since_ms
+        return waiting is not None and max(self.last_pong_ms, waiting) < before_ms
 
     def mark_closed(self) -> None:
         """No more sends: sends waiting for ``Welcome`` fail."""
@@ -482,7 +490,7 @@ class Hub:
                 await self._detach(conn)
             elif not conn.welcomed.is_set():
                 continue  # still announcing its Hello
-            elif conn.last_pong_ms < silent_before:
+            elif conn.silent_since(silent_before):
                 host_fault(conn.miner_hotkey, "no_pong", "the host answers no pings, dropping its socket")
                 conn.abort()
                 await self._detach(conn)
@@ -498,9 +506,12 @@ class Hub:
 
     async def _read_loop(self, conn: HostConnection) -> None:
         while not conn.closed:
+            conn.waiting_since_ms = self._clock()
             message = await conn.ws.receive()
+            conn.waiting_since_ms = None
             if message["type"] == "websocket.disconnect":
                 return
+            conn.last_pong_ms = self._clock()  # any message shows the host is there
             data, text = message.get("bytes"), message.get("text")
             size = len(data) if data is not None else len(text or "")
             if size > MAX_HOST_MESSAGE_BYTES:  # before anything is parsed

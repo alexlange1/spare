@@ -259,19 +259,31 @@ class SessionManager:
 
     async def reconcile(self, gateway_open: set[str]) -> list[str]:
         """Apply the gateway's view after ``Welcome``: end (without telling the gateway) every running session
-        it does not know, and drop buffered messages of leases it no longer has. Returns the dropped lease ids."""
+        it does not know, and drop buffered messages of leases it no longer has. Returns the dropped lease ids.
+
+        The sessions are ended on their phones in the background: ending one can take the whole end timeout on a
+        slow or unreachable phone, and the hub link must answer the gateway's pings meanwhile (a host that stayed
+        silent for the reconciliation was dropped as ``no_pong`` and reconnected in a loop)."""
         dropped: list[str] = []
+        ending: set[str] = set()
         for lease in list(self._leases.values()):
             if lease.lease_id not in gateway_open:
                 log.warning("gateway does not know a running lease, ending it", extra={
                     "event": "lease_reconciled", "lease_id": lease.lease_id})
-                await self._finish(lease, EndReason.HOST_ERROR, call_phone=True, notify=False)
+                for task in (lease.tick_task, lease.stream_task, *lease.action_tasks):
+                    if task is not None:
+                        task.cancel()  # nothing more is produced for the gateway; _finish awaits them
+                if lease.lease_id not in self._ending:
+                    self._ending[lease.lease_id] = self._tasks.spawn(
+                        self._finish(lease, EndReason.HOST_ERROR, call_phone=True, notify=False),
+                        name=f"end-{lease.lease_id}")
+                ending.add(lease.lease_id)
                 dropped.append(lease.lease_id)
         for row in await self._store.leases():
             if row.lease_id not in gateway_open and row.lease_id not in self._leases:
                 dropped.append(row.lease_id)
         await self._store.drop_outbox(set(dropped))
-        for lease_id in set(dropped):
+        for lease_id in set(dropped) - ending:  # a lease that is still ending is forgotten when its ending is done
             await self._store.forget_lease(lease_id)
         return sorted(set(dropped))
 
