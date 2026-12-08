@@ -242,7 +242,9 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   exceeds the spend and the spend never exceeds the chain's, and count the window's gamma revenue as burned only
   then (a broken claim zeroes the window's usage as gateway fraud).
 * State from before this change: a gateway database moves to schema 3 only if it holds no closed period (its headers
-  have the old gamma and buyback fields); otherwise use `--reset` (localnet) or a new run directory.
+  have the old gamma and buyback fields); otherwise use `--reset` (localnet) or a new run directory. A validator store
+  moves to schema 4 and starts its ledger checks over from the gateway's head (the stored period files of the old
+  format are dropped).
 
 ## Reset
 

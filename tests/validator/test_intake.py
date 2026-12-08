@@ -32,7 +32,7 @@ from spare.protocol.status import RejectReason
 from spare.validator import bundles as bundle_module
 from spare.validator.runner import device_records, factory_batches
 from spare.validator.service import ValidatorService
-from spare.validator.store import ValidatorStore
+from spare.validator.store import BuybackRow, ValidatorStore
 
 from .helpers import SIM_CA, ProbeHost, World, announcement, eventually, make_bundle, serve, validator_service
 
@@ -221,7 +221,7 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "3"
+        assert await store.get_meta("schema_version") == "4"
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
         assert await store.put_device("aa", "hotkey-2", '{"spec": 2}', "{}", 9) is None  # its own row per hotkey
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
@@ -257,13 +257,39 @@ async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "3"
+        assert await store.get_meta("schema_version") == "4"
         assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
         assert [await store.get_meta(key) for key in ("ledger_from_period", "first_ledger_period")] == [None, None]
         assert await store.available_checked(7) is None and await store.verified_available(0, 10) == {}
         assert await store.kid_bindings() == [("aa", "id")]
         await store.put_available(7, [AvailableEntry("aa" * 32, 900, 1, 0)], True)
         assert await store.verified_available(0, 10) == {7: (AvailableEntry("aa" * 32, 900, 1, 0),)}
+    finally:
+        await store.close()
+
+
+async def test_a_schema_3_store_starts_its_ledger_checks_over(tmp_path: Path) -> None:
+    """Period files from before gamma_spent_cum_uusd and buyback hotkeys cannot be read: schema 4 drops them and
+    what was derived from them, and keeps everything else (buyback events, bindings)."""
+    path = tmp_path / "validator.sqlite3"
+    store = ValidatorStore(path)
+    await store.open()
+    await store.put_period_file(7, "ab" * 32, '{"header": {"gamma_spent_cum": 0}}', "good", 1)
+    await store.put_period_verdict(7, "good", "ab" * 32, 1)
+    await store.put_available(7, [AvailableEntry("aa" * 32, 900, 1, 0)], True)
+    await store.set_meta("ledger_from_period", "5")
+    await store.put_kid_binding("aa", "id", 1)
+    await store.put_buybacks([BuybackRow(9, 1, "stake_burn", "cold", "hot", 5)])
+    await store.close()
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    store = ValidatorStore(path)
+    await store.open()
+    try:
+        assert await store.get_meta("schema_version") == "4"
+        assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
+        assert await store.get_meta("ledger_from_period") is None and await store.verified_available(0, 10) == {}
+        assert await store.kid_bindings() == [("aa", "id")] and len(await store.buybacks(0, 10)) == 1
     finally:
         await store.close()
 

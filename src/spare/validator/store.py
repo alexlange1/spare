@@ -40,7 +40,7 @@ from ..protocol.ledger import AvailableEntry
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -132,6 +132,18 @@ DELETE FROM period_verdicts;
 DELETE FROM leaf_audits;
 DELETE FROM meta WHERE key IN ('ledger_from_period', 'first_ledger_period');
 UPDATE meta SET value = '3' WHERE key = 'schema_version';
+"""
+
+# Schema 3 -> 4: period headers carry gamma_spent_cum_uusd and gamma_revenue_cum_uusd and buybacks name their hotkey,
+# so stored period files of the old format cannot be read: the ledger checks start over from the gateway's head.
+_MIGRATE_3_TO_4 = """
+DELETE FROM period_available;
+DELETE FROM period_available_checked;
+DELETE FROM period_files;
+DELETE FROM period_verdicts;
+DELETE FROM leaf_audits;
+DELETE FROM meta WHERE key IN ('ledger_from_period', 'first_ledger_period');
+UPDATE meta SET value = '4' WHERE key = 'schema_version';
 """
 
 META_CHAIN_CURSOR = "chain_cursor"
@@ -266,7 +278,10 @@ class ValidatorStore:
                 version = "2"
             if version == "2":
                 await db.executescript(_MIGRATE_2_TO_3)
-                logger.info("validator store migrated to schema 3", extra={"event": "store_migrated"})
+                version = "3"
+            if version == "3":
+                await db.executescript(_MIGRATE_3_TO_4)
+                logger.info("validator store migrated to schema 4", extra={"event": "store_migrated"})
             await db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                              (META_SCHEMA_VERSION, str(SCHEMA_VERSION)))
             await db.commit()
