@@ -248,6 +248,12 @@ Notes from the run:
   last longer than period + 20 s commit deadline (more than about 2.5 minutes for two late periods). The restart
   scenario (`--graceful`, SIGTERM) above stays well inside both.
 
+Re-check after the final review (8 Dec 2026, contract v1.5, 9 minutes, graceful restart at minute 5, 13 renter rounds
+over REST and MCP): 47 leases released, 6 `provisioning_failed` (all miner 3's unreliable phone) and 1
+`gateway_shutdown` at the restart (no failure counted); no lease was left to expire, so the hidden jobs the restart
+interrupted were released; every period from the gateway's first was good on both validators, three burns done (one
+per miner hotkey), weights set 14 times, and no error line in any log.
+
 
 ## Device ownership and admission bounds
 
