@@ -183,8 +183,8 @@ Notes from the run:
 * Localnet nodes keep state for about 256 blocks. Block timestamps are therefore read from the raw block body
   (`Timestamp.set` inherent, decoded with the current runtime), and a validator whose window start is pruned
   extends its earliest emission snapshot back to it (`snapshot_pruned` in its log). Validators that must agree
-  exactly on emission need an archive node; `SPARE_CHAIN_ARCHIVE_ENDPOINTS` is not passed to `BittensorChain` yet
-  (open review finding ROB-5).
+  exactly on emission need an archive node (`SPARE_CHAIN_ARCHIVE_ENDPOINTS`, see "Chain history, audits and
+  retention" below).
 * The TAO/USD oracle feed goes stale after 300 blocks (75 s). Reading the price is unaffected, but minting gamma
   (`BittensorAdmin.mint_gamma`) re-feeds it first; a gamma-rail demo needs that call or a periodic feed.
 * The outage scenario (`--kill-gateway-after`) was run on the fake chain; on the demo profile an outage must last
@@ -255,6 +255,33 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   so a connected host that ignores one is a `timeout` probe, and only a relay without any answer leaves it `unknown`.
 * Phones a validator only reaches through the gateway relay are tested too (their screen comes from the gateway's
   offer).
+
+## Chain history, audits and retention
+
+* Reads of state a node no longer keeps go to `SPARE_CHAIN_ARCHIVE_ENDPOINTS` (a JSON list, e.g.
+  `'["wss://archive.example:443"]'`), else to the SDK's pool for the network: Finney's public archives, none for test
+  and local. A validator started on a testnet or localnet node long after its first blocks needs one to backfill.
+* A block range the chain scan cannot read (pruned and no archive) is recorded as a gap: an `error` log line
+  `scan_gap` and `spare_validator_scan_gaps_total`, `/readyz` answers 503 with `chain_history` false, and the periods
+  whose commitments may lie in the gap show `unknown` in `GET /v1/status` (they pay nothing, and nobody is blamed).
+  The newest commitment of every hotkey is still read. The validator reads a gap again every minute while caught up,
+  so adding an archive endpoint and restarting closes it; a gap older than the scoring window is dropped.
+* Once caught up, a scan step reads the owner's commitment, and every hotkey's only every 32 blocks (or every eighth
+  of an attestation period, if that is shorter), walking back through any record written in between.
+* Each validator draws its leaf audits with a secret key kept in its store, so the gateway cannot tell which leaves
+  it audits. An audit the gateway does not answer while it serves its ledger head makes its period `file_unavailable`
+  once settled (until answered), and gateway-fraud evidence (`withheld`) after a whole window
+  (`spare_validator_withheld_audits_total`).
+* Emission `E` is integrated at fixed blocks only (the window's ends and the emission stride blocks between them),
+  so validators on the same chain compute the same `E`.
+* Refunds (adjustment leaves) count only against a card lease leaf of a GOOD period with the same miner and phone,
+  and never beyond its amount; leases older than the validator's first verified period (or 180 days) count as
+  published. `GET /v1/status` counts the others by reason under `ignored_adjustments`.
+* The store keeps what the scoring window needs and prunes the rest every ledger period (at most once a minute):
+  chain data from the window's start block, ledger data for twice the lookback, probes for the window, hidden jobs for
+  7 windows, verdicts and device-set commitments for 64 attestation periods, the card lease index for 180 days
+  (`store_pruned` in the log). `GET /v1/status` is cached for 2 s and reports the last block the scan saw.
+* A validator store moves to schema 5 on its first start (nothing is dropped).
 
 ## Burns, refunds and gamma
 
