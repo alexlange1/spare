@@ -138,6 +138,9 @@ phone deletes the Android user you used.
   with extensions.
 - Each account has a daily spend cap and a limit on parallel leases. By default these are $200 a day and 10
   leases.
+- Requests that cost the gateway work are rate-limited: top-ups 5 in a row, then one every 10 s; view tickets 10,
+  then one a second (a lease keeps at most 4 live tickets); sign-ups per client address. Beyond a limit the
+  gateway answers `rate_limited` (429); wait and try again.
 
 ## Which phone you get
 
