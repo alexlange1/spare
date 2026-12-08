@@ -1,0 +1,266 @@
+"""Period files: the gateway's signed, hash-chained header plus the period's leaves (D4).
+
+:class:`PeriodBuilder` is used by the gateway's ledger writer; :func:`verify_period_file` by validators
+(and by the gateway itself before serving). A file that verifies here is internally sound; whether the
+period is paid also depends on its on-chain commitment (:mod:`spare.ledger.commitments`).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import ValidationError
+
+from ..crypto import sr25519
+from ..crypto.canonical import dumps, hash_canonical
+from ..crypto.merkle import MerkleError, merkle_root_hex
+from ..protocol.ledger import (
+    BuybackRef,
+    DemandStat,
+    LeafKind,
+    LedgerLeaf,
+    PeriodFile,
+    PeriodHeader,
+    Rail,
+    header_sig_preimage,
+    leaf_sort_key,
+)
+from ..protocol.status import PeriodVerdict
+from .errors import PeriodBuildError
+from .leaves import available_root
+
+logger = logging.getLogger(__name__)
+
+
+def order_leaves(leaves: Iterable[LedgerLeaf]) -> list[LedgerLeaf]:
+    """Leaves in their canonical in-period order (:func:`spare.protocol.ledger.leaf_sort_key`)."""
+    return sorted(leaves, key=leaf_sort_key)
+
+
+def leaves_root(leaves: Iterable[LedgerLeaf]) -> str:
+    """RFC 6962 root over ``canonical(leaf)`` in :func:`leaf_sort_key` order."""
+    return merkle_root_hex([dumps(leaf) for leaf in order_leaves(leaves)])
+
+
+def revenue_by_rail(leaves: Iterable[LedgerLeaf]) -> dict[str, int]:
+    """Net leaf amounts per rail (lease amounts plus non-positive adjustments)."""
+    totals: dict[str, int] = {}
+    for leaf in leaves:
+        totals[leaf.rail.value] = totals.get(leaf.rail.value, 0) + leaf.amount_uusd
+    return totals
+
+
+def period_bounds(period: int, period_ms: int) -> tuple[int, int]:
+    """``(start_ms, end_ms)`` of a ledger period on the gateway clock."""
+    return period * period_ms, (period + 1) * period_ms
+
+
+def _leaf_problems(leaves: Sequence[LedgerLeaf], period: int, period_ms: int) -> list[str]:
+    problems: list[str] = []
+    seen: set[tuple[str, int, int]] = set()
+    for leaf in leaves:
+        key = leaf_sort_key(leaf)
+        if key in seen:
+            problems.append(f"duplicate leaf {key}")
+        seen.add(key)
+        if leaf.period != period:
+            problems.append(f"leaf {key} belongs to period {leaf.period}")
+        if leaf.kind is LeafKind.LEASE and leaf.end_ms // period_ms != leaf.period:
+            problems.append(f"lease leaf {key} ends outside its period")
+        if leaf.kind is LeafKind.ADJUSTMENT and leaf.ref_period is not None and leaf.ref_period > leaf.period:
+            problems.append(f"adjustment {key} corrects a later period")
+    return problems
+
+
+class PeriodBuilder:
+    """Builds and signs the gateway's period files for one subnet.
+
+    ``signer`` is the gateway's sr25519 signing keypair (``bittensor.keyfiles.Keypair``).
+    """
+
+    def __init__(self, *, netuid: int, period_ms: int, signer: Any) -> None:
+        if period_ms <= 0:
+            raise PeriodBuildError("period_ms must be > 0")
+        self._netuid = netuid
+        self._period_ms = period_ms
+        self._signer = signer
+
+    @property
+    def gateway_key(self) -> str:
+        """SS58 of the signing key, as written into every header."""
+        return str(self._signer.ss58_address)
+
+    def build(
+        self,
+        period: int,
+        leaves: Iterable[LedgerLeaf],
+        prev: str,
+        *,
+        revenue_uusd: Mapping[Rail, int] | None = None,
+        demand: Mapping[str, DemandStat] | None = None,
+        available: Iterable[str] = (),
+        buybacks: Iterable[BuybackRef] = (),
+        gamma_spent_cum: int = 0,
+        gamma_block: int = 0,
+        commit_block: int | None = None,
+    ) -> PeriodFile:
+        """Header, hash and signature for ``period``. ``prev`` is the previous header's hash (64 zeros for the
+        gateway's first period). ``revenue_uusd`` defaults to :func:`revenue_by_rail` over ``leaves``."""
+        ordered = order_leaves(leaves)
+        problems = _leaf_problems(ordered, period, self._period_ms)
+        if problems:
+            raise PeriodBuildError(f"period {period}: " + "; ".join(problems))
+        revenue = (
+            revenue_by_rail(ordered)
+            if revenue_uusd is None
+            else {Rail(rail).value: amount for rail, amount in revenue_uusd.items()}
+        )
+        available_set = list(available)
+        start_ms, end_ms = period_bounds(period, self._period_ms)
+        try:
+            header = PeriodHeader(
+                netuid=self._netuid,
+                period=period,
+                period_ms=self._period_ms,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                leaf_count=len(ordered),
+                root=merkle_root_hex([dumps(leaf) for leaf in ordered]),
+                prev=prev,
+                revenue_uusd=revenue,
+                demand=dict(demand or {}),
+                available_root=available_root(available_set),
+                available_count=len(available_set),
+                buybacks=sorted(buybacks, key=lambda b: (b.block, b.extrinsic_index)),
+                gamma_spent_cum=gamma_spent_cum,
+                gamma_block=gamma_block,
+                gateway_key=self.gateway_key,
+            )
+            header_hash = hash_canonical(header)
+            sig = sr25519.sign(self._signer, header_sig_preimage(header_hash))
+            period_file = PeriodFile(
+                header=header, header_hash=header_hash, sig=sig, leaves=ordered, commit_block=commit_block
+            )
+        except (ValidationError, MerkleError, sr25519.Sr25519Error) as exc:
+            raise PeriodBuildError(f"period {period}: {exc}") from exc
+        logger.info(
+            "period file built",
+            extra={"event": "period_built", "period": period, "leaves": len(ordered), "header_hash": header_hash},
+        )
+        return period_file
+
+
+@dataclass(frozen=True)
+class PeriodCheck:
+    """Details behind a :func:`verify_period_file` verdict."""
+
+    sig_ok: bool
+    hash_ok: bool
+    prev_ok: bool
+    header_ok: bool
+    order_ok: bool
+    leaves_ok: bool
+    root_ok: bool
+    revenue_matches_leaves: bool
+    problems: tuple[str, ...]
+
+
+def _header_problems(header: PeriodHeader, n_leaves: int, expected_period: int | None,
+                     expected_period_ms: int | None, expected_netuid: int | None) -> list[str]:
+    problems: list[str] = []
+    if expected_period is not None and header.period != expected_period:
+        problems.append(f"header is for period {header.period}, not {expected_period}")
+    if expected_period_ms is not None and header.period_ms != expected_period_ms:
+        problems.append(f"period_ms {header.period_ms} differs from {expected_period_ms}")
+    if expected_netuid is not None and header.netuid != expected_netuid:
+        problems.append(f"netuid {header.netuid} differs from {expected_netuid}")
+    if (header.start_ms, header.end_ms) != period_bounds(header.period, header.period_ms):
+        problems.append("start_ms/end_ms do not match period * period_ms")
+    if header.leaf_count != n_leaves:
+        problems.append(f"leaf_count {header.leaf_count} but {n_leaves} leaves served")
+    return problems
+
+
+def verify_period_file(
+    pf: PeriodFile,
+    gateway_key_ss58: str,
+    expected_prev: str | None = None,
+    *,
+    expected_period: int | None = None,
+    expected_period_ms: int | None = None,
+    expected_netuid: int | None = None,
+) -> tuple[PeriodVerdict, PeriodCheck]:
+    """Check a served period file on its own.
+
+    Verdict precedence: ``BAD_SIG`` (wrong gateway key or signature), ``HASH_MISMATCH`` (``header_hash``
+    is not the hash of the header), ``UNCHAINED`` (``prev`` differs from ``expected_prev``), ``BAD_LEAF``
+    (header fields, leaf order, leaf validity or the root), else ``GOOD``. ``revenue_matches_leaves`` is
+    informational: the header's revenue equals the net leaf amounts per rail.
+    """
+    header = pf.header
+    problems: list[str] = []
+
+    hash_ok = hash_canonical(header) == pf.header_hash
+    if not hash_ok:
+        problems.append("header_hash is not SHA256(canonical(header))")
+    key_ok = header.gateway_key == gateway_key_ss58
+    if not key_ok:
+        problems.append("header names a different gateway key")
+    sig_ok = key_ok and sr25519.verify(gateway_key_ss58, header_sig_preimage(pf.header_hash), pf.sig)
+    if key_ok and not sig_ok:
+        problems.append("gateway signature does not verify")
+    prev_ok = expected_prev is None or header.prev == expected_prev
+    if not prev_ok:
+        problems.append("prev does not match the previous header hash")
+
+    header_problems = _header_problems(header, len(pf.leaves), expected_period, expected_period_ms, expected_netuid)
+    order_ok = all(leaf_sort_key(a) < leaf_sort_key(b) for a, b in zip(pf.leaves, pf.leaves[1:], strict=False))
+    if not order_ok:
+        problems.append("leaves are not strictly ordered by leaf_sort_key")
+    leaf_problems = _leaf_problems(pf.leaves, header.period, header.period_ms)
+    root_ok = leaves_root(pf.leaves) == header.root
+    if not root_ok:
+        problems.append("root does not recompute")
+    problems.extend(header_problems + leaf_problems)
+
+    if not sig_ok:
+        verdict = PeriodVerdict.BAD_SIG
+    elif not hash_ok:
+        verdict = PeriodVerdict.HASH_MISMATCH
+    elif not prev_ok:
+        verdict = PeriodVerdict.UNCHAINED
+    elif header_problems or leaf_problems or not order_ok or not root_ok:
+        verdict = PeriodVerdict.BAD_LEAF
+    else:
+        verdict = PeriodVerdict.GOOD
+    check = PeriodCheck(
+        sig_ok=sig_ok,
+        hash_ok=hash_ok,
+        prev_ok=prev_ok,
+        header_ok=not header_problems,
+        order_ok=order_ok,
+        leaves_ok=not leaf_problems,
+        root_ok=root_ok,
+        revenue_matches_leaves=dict(header.revenue_uusd) == revenue_by_rail(pf.leaves),
+        problems=tuple(problems),
+    )
+    if verdict is not PeriodVerdict.GOOD:
+        logger.warning(
+            "period file rejected",
+            extra={"event": "period_rejected", "period": header.period, "reason": verdict.value},
+        )
+    return verdict, check
+
+
+__all__ = [
+    "PeriodBuilder",
+    "PeriodCheck",
+    "leaves_root",
+    "order_leaves",
+    "period_bounds",
+    "revenue_by_rail",
+    "verify_period_file",
+]

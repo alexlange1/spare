@@ -1,0 +1,69 @@
+import { Fields } from "@/components/docs/Reference";
+
+export const metadata = {
+  title: "Validator setup",
+  description: "Run a Spare validator: what it checks, how it scores miners and its status API.",
+};
+
+# Validator setup
+
+Anyone with a validator permit on the subnet can run `spare-validator`. It proves every phone, rents phones
+as a hidden customer, checks the gateway's ledger against the chain and sets weights with commit-reveal. It
+computes the same weights as every other honest validator from the same public inputs. Never copy weights.
+
+## Run it
+
+```bash
+SPARE_NETWORK=test
+SPARE_NETUID=<netuid>
+SPARE_GATEWAY_URL=https://<gateway>
+SPARE_VALIDATOR__KEY__WALLET=<wallet name>
+SPARE_VALIDATOR__KEY__HOTKEY=<hotkey name>
+SPARE_VALIDATOR__LISTEN=0.0.0.0:8720
+SPARE_VALIDATOR__PUBLIC_URL=https://<your validator>
+SPARE_VALIDATOR__RENTER_API_KEY_FILE=/path/to/renter-key
+
+spare-validator
+```
+
+Miner hosts dial in to your probe link at `WS /v1/probe`, so the validator needs one reachable HTTPS address.
+The renter key pays for hidden test jobs; give it a small balance on the gateway.
+
+## What it checks
+
+- **Phones.** Each proof is a Google key attestation chain checked against Google's roots and revocation list:
+  TEE or StrongBox keys, a locked bootloader, verified boot, a recent patch level, the Spare agent as the key's
+  owner and a challenge bound to the current block and the miner's hotkey. The serial in the proof is kept
+  only as a hash, so each phone counts once.
+- **Liveness.** Random challenges that the phone signs with its hardware key. If neither the direct link nor
+  the gateway relay answers, the probe is unknown and does not count against the miner.
+- **Service.** Hidden test rentals that look exactly like paid work, checked field by field against the
+  lease the gateway reports.
+- **Ledger.** Every hourly period has a signed header chained to the one before. A period counts only if its
+  hash is committed on chain before the deadline; two hashes for one period are gateway fraud. Receipts on
+  sampled leaves are verified against the phones' keys.
+- **Buybacks.** Card revenue is bought back and burned from the published buyback coldkey, and TAO payments
+  burn as they are spent. Usage rewards never exceed the verified burn.
+
+## Scoring
+
+The score is a pure function with exact arithmetic over a window of settled periods, read at pinned blocks:
+
+1. Eligible phones have a verified proof for the current or previous attestation period and are not
+   duplicates.
+2. Reliability per phone is `(passed + 9) / (total + 10)`. Usage needs at least 90% and one passed hidden job.
+3. Usage score is the sum of paid amounts × demand weight from GOOD periods, capped per payment rail by the
+   verified burn.
+4. The usage pool is the verified burn, at most 90% of the window's miner emission, filled by score under the
+   caps.
+5. The rest goes to availability: uptime × reliability per eligible phone, halved until its first passed
+   hidden job.
+
+## Status API
+
+The validator serves a read-only `GET /v1/status`, plus `GET /healthz`, `GET /readyz` and Prometheus metrics at
+`GET /metrics`. The website's [Network](/network) page reads the status document.
+
+<Fields model="ValidatorStatus" />
+<Fields model="MinerScore" />
+<Fields model="DeviceVerdict" />

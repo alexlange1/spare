@@ -1,0 +1,166 @@
+"""The validator's scoring function: one pure, deterministic call (docs/ARCHITECTURE.md §10).
+
+:func:`score` reads only its :class:`~spare.scoring.inputs.ScoringInputs`. It does no I/O, reads no clock
+and uses no randomness; all money and allocation maths is exact (integers and ``Fraction``), iteration is
+sorted everywhere, and floats appear only in the final weights and display fields. Honest validators with
+the same inputs therefore produce bit-identical weights, whatever order the inputs arrive in.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter, defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from fractions import Fraction
+
+from ..config import Economics
+from ..protocol.status import DeviceVerdict, RejectReason
+from .availability import NO_PROBES, AvailabilityDevice, Uptime, availability_scores, uptime_by_device
+from .dedupe import DedupeResult, dedupe
+from .demand import demand_weights, weight_of
+from .exact import ZERO, ratio
+from .inputs import DeviceRecord, MinerBreakdown, ScoringInputs, ScoringResult, validate_inputs
+from .reliability import Reliability, pooled_reliability, reliability_by_device_id, reliability_for, usage_gate_open
+from .usage import UsageDevice, UsageResult, compute_usage
+from .weights import WeightResult, combine_weights, to_float_weights
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _Window:
+    """Intermediate results of one scoring run, shared by the per-miner rows."""
+
+    econ: Economics
+    verdicts: DedupeResult
+    rel: Mapping[str, Reliability]
+    uptimes: Mapping[str, Uptime]
+    usage: UsageResult
+    availability: Mapping[int, Fraction]
+    combined: WeightResult
+    float_weights: Mapping[int, float] | None
+
+
+def score(inputs: ScoringInputs) -> ScoringResult:
+    """Score one window and return the weights and the per-miner breakdown.
+
+    Raises:
+        ScoringInputError: if the inputs contradict themselves.
+    """
+    validate_inputs(inputs)
+    econ = inputs.economics
+    notes: list[str] = []
+
+    devices = _scored_devices(inputs, notes)
+    verdicts = dedupe(devices, inputs.device_set_commits, inputs.current_attest_period, inputs.kid_bindings)
+    eligible = tuple(d for d in devices if d.device_pub in verdicts.eligible)
+    reliabilities = reliability_by_device_id(inputs.hidden_jobs, econ)
+    rel = {d.device_pub: reliability_for(d.device_id, reliabilities, econ) for d in devices}
+    dw = demand_weights(inputs.demand, econ)
+
+    usage = compute_usage(
+        periods=inputs.periods,
+        devices={
+            d.device_pub: UsageDevice(d.uid, d.miner_hotkey, d.demand_class)
+            for d in eligible
+            if usage_gate_open(rel[d.device_pub], econ)
+        },
+        dw=dw,
+        burns=inputs.burns,
+        economics=econ,
+        dev_network=inputs.dev_network,
+        emission_rao=inputs.miner_emission_rao,
+        tao_usd_uusd=inputs.tao_usd_uusd,
+        gateway_fraud=inputs.gateway_fraud,
+    )
+    notes.extend(usage.notes)
+
+    uptimes = uptime_by_device(inputs.probes)
+    availability = availability_scores(
+        {
+            d.device_pub: AvailabilityDevice(
+                uid=d.uid,
+                uptime=uptimes.get(d.device_pub, NO_PROBES),
+                demand_weight=weight_of(d.demand_class, dw),
+                reliability=rel[d.device_pub].r,
+                has_passed_job=rel[d.device_pub].passed > 0,
+            )
+            for d in eligible
+        },
+        econ,
+    )
+    combined = combine_weights(
+        usage.alloc_rao, inputs.miner_emission_rao, availability, Counter(d.uid for d in eligible)
+    )
+    if combined.weights is None:
+        notes.append("no eligible device: no weights")
+    float_weights = None if combined.weights is None else to_float_weights(combined.weights)
+
+    window = _Window(econ, verdicts, rel, uptimes, usage, availability, combined, float_weights)
+    by_uid: dict[int, list[DeviceRecord]] = defaultdict(list)
+    for d in devices:
+        by_uid[d.uid].append(d)
+    for note in notes:
+        logger.debug("scoring: %s", note)
+    return ScoringResult(
+        weights=float_weights,
+        miners=tuple(_miner_row(uid, by_uid[uid], window) for uid in sorted(by_uid)),
+        u_eff=combined.u_eff,
+        usage_pool_rao=usage.pool_rao,
+        usage_alloc_rao={uid: int(a) for uid, a in usage.alloc_rao.items() if a >= 1},
+        rail_scales=usage.rail_scales,
+        demand_weights=dw,
+        notes=tuple(notes),
+    )
+
+
+def _scored_devices(inputs: ScoringInputs, notes: list[str]) -> tuple[DeviceRecord, ...]:
+    """Devices sorted by ``device_pub``, without any on the owner hotkey (never pay the owner UID)."""
+    devices = tuple(sorted(inputs.devices, key=lambda d: d.device_pub))
+    if inputs.owner_hotkey is None:
+        return devices
+    owned = sum(1 for d in devices if d.miner_hotkey == inputs.owner_hotkey)
+    if owned:
+        notes.append(f"{owned} device(s) on the owner hotkey are never scored")
+    return tuple(d for d in devices if d.miner_hotkey != inputs.owner_hotkey)
+
+
+def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown:
+    ok = [d for d in mine if d.device_pub in w.verdicts.eligible]
+    duplicates = sum(1 for d in mine if RejectReason.DUPLICATE in w.verdicts.reasons[d.device_pub])
+    by_device_id = {d.device_id: w.rel[d.device_pub] for d in ok}
+    pooled = pooled_reliability((by_device_id[i] for i in sorted(by_device_id)), w.econ)
+    probes_ok = sum(w.uptimes.get(d.device_pub, NO_PROBES).ok for d in ok)
+    probes_total = sum(w.uptimes.get(d.device_pub, NO_PROBES).total for d in ok)
+    return MinerBreakdown(
+        uid=uid,
+        hotkey=mine[0].miner_hotkey,
+        verified_devices=len(ok),
+        duplicate_devices=duplicates,
+        rejected_devices=len(mine) - len(ok) - duplicates,
+        devices=tuple(_device_verdict(d, w.verdicts) for d in mine),
+        reliability=pooled.r,
+        tests_passed=pooled.passed,
+        tests_total=pooled.total,
+        probes_ok=probes_ok,
+        probes_total=probes_total,
+        uptime=ratio(probes_ok, probes_total),
+        gated=bool(ok) and not any(usage_gate_open(w.rel[d.device_pub], w.econ) for d in ok),
+        usage_uusd=w.usage.amounts_uusd.get(uid, 0),
+        usage_score=w.usage.scores.get(uid, ZERO),
+        usage_cap_rao=w.usage.caps_rao.get(uid, ZERO),
+        usage_alloc_rao=w.usage.alloc_rao.get(uid, ZERO),
+        availability_score=w.availability.get(uid, ZERO),
+        availability_frac=w.combined.availability_frac.get(uid, ZERO),
+        weight=0.0 if w.float_weights is None else w.float_weights.get(uid, 0.0),
+    )
+
+
+def _device_verdict(device: DeviceRecord, verdicts: DedupeResult) -> DeviceVerdict:
+    return DeviceVerdict(
+        device_pub=device.device_pub,
+        ok=device.device_pub in verdicts.eligible,
+        reasons=list(verdicts.reasons[device.device_pub]),
+        shadow_reasons=sorted(set(device.shadow_reasons), key=lambda r: r.value),
+    )

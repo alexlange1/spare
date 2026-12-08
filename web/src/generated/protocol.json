@@ -1,0 +1,1456 @@
+{
+  "generated_from": "spare.protocol (scripts/gen_protocol.py)",
+  "protocol_version": 1,
+  "constants": {
+    "UUSD_PER_USD": 1000000,
+    "DEFAULT_PRICE_UUSD_PER_MIN": 30000,
+    "MAX_LEASE_MINUTES": 1440,
+    "HEX64_PATTERN": "^[0-9a-f]{64}$",
+    "LEASE_ID_PATTERN": "^ls_[0-9a-f]{24}$"
+  },
+  "enums": {
+    "ActionType": [
+      "screenshot",
+      "list_elements",
+      "tap",
+      "long_press",
+      "double_tap",
+      "swipe",
+      "type_text",
+      "press_button",
+      "open_url",
+      "list_apps",
+      "launch_app",
+      "stop_app",
+      "install_apk"
+    ],
+    "ActionError": [
+      "invalid_args",
+      "ref_not_found",
+      "app_not_found",
+      "not_in_session",
+      "blocked",
+      "install_failed",
+      "timeout",
+      "device_error"
+    ],
+    "Button": [
+      "HOME",
+      "BACK",
+      "ENTER",
+      "RECENTS",
+      "VOLUME_UP",
+      "VOLUME_DOWN"
+    ],
+    "SwipeDirection": [
+      "up",
+      "down",
+      "left",
+      "right"
+    ],
+    "LeaseStatus": [
+      "provisioning",
+      "active",
+      "ended",
+      "failed"
+    ],
+    "EndReason": [
+      "released",
+      "expired",
+      "insufficient_funds",
+      "device_lost",
+      "host_error",
+      "gateway_shutdown",
+      "provisioning_failed"
+    ],
+    "ErrorCode": [
+      "unauthorized",
+      "forbidden",
+      "insufficient_funds",
+      "no_device_available",
+      "lease_not_found",
+      "lease_not_active",
+      "rate_limited",
+      "device_lost",
+      "action_timeout",
+      "invalid_request",
+      "rail_disabled",
+      "internal"
+    ],
+    "TopupStatus": [
+      "pending",
+      "credited",
+      "failed"
+    ],
+    "PeriodVerdict": [
+      "good",
+      "missing_commit",
+      "late_commit",
+      "hash_mismatch",
+      "forked",
+      "unchained",
+      "bad_sig",
+      "bad_leaf",
+      "file_unavailable"
+    ],
+    "Rail": [
+      "fake",
+      "card",
+      "gamma"
+    ]
+  },
+  "error_status": {
+    "unauthorized": 401,
+    "forbidden": 403,
+    "insufficient_funds": 402,
+    "no_device_available": 409,
+    "lease_not_found": 404,
+    "lease_not_active": 409,
+    "rate_limited": 429,
+    "device_lost": 410,
+    "action_timeout": 504,
+    "invalid_request": 422,
+    "rail_disabled": 400,
+    "internal": 500
+  },
+  "models": {
+    "AccountCreated": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "account_id",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^acct_[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "api_key",
+          "type": "string",
+          "required": true,
+          "description": "shown once, stored hashed",
+          "constraints": {
+            "pattern": "^spk_[0-9a-f]{40}$"
+          }
+        }
+      ]
+    },
+    "Balance": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "balance_uusd",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "reserved_uusd",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "available_uusd",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "daily_spend_cap_uusd",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        }
+      ]
+    },
+    "TopupCreate": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "rail",
+          "type": "Rail",
+          "required": true
+        },
+        {
+          "name": "amount_uusd",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "maximum": 10000000000,
+            "exclusiveMinimum": 0
+          }
+        }
+      ]
+    },
+    "Topup": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "topup_id",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^tu_[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "rail",
+          "type": "Rail",
+          "required": true
+        },
+        {
+          "name": "status",
+          "type": "TopupStatus",
+          "required": true
+        },
+        {
+          "name": "amount_uusd",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "credited_uusd",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "checkout_url",
+          "type": "string | null",
+          "required": false,
+          "default": null
+        }
+      ]
+    },
+    "ViewTicket": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "ticket",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "expires_ms",
+          "type": "integer",
+          "required": true
+        }
+      ]
+    },
+    "LeaseClosed": {
+      "doc": "Returned by ``DELETE /v1/leases/{id}`` and by ``GET`` after the lease ended. Lets any renter (and\n    every validator running hidden jobs) check its own leaf in the public period file byte for byte.",
+      "fields": [
+        {
+          "name": "lease",
+          "type": "Lease",
+          "required": true
+        },
+        {
+          "name": "leaf",
+          "type": "LedgerLeaf | null",
+          "required": false,
+          "default": null,
+          "description": "None only if the lease never started"
+        },
+        {
+          "name": "receipts",
+          "type": "Receipt[]",
+          "required": false
+        }
+      ]
+    },
+    "ErrorBody": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "error",
+          "type": "ErrorCode",
+          "required": true
+        },
+        {
+          "name": "message",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "maxLength": 500
+          }
+        }
+      ]
+    },
+    "LeaseCreate": {
+      "doc": "Rent a phone: either an exact ``device_pub`` or filters.",
+      "fields": [
+        {
+          "name": "device_pub",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "model",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+          }
+        },
+        {
+          "name": "country",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "pattern": "^[A-Z]{2}$"
+          }
+        },
+        {
+          "name": "android_min",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 12,
+            "maximum": 100
+          }
+        },
+        {
+          "name": "max_minutes",
+          "type": "integer",
+          "required": false,
+          "default": 10,
+          "constraints": {
+            "minimum": 1,
+            "maximum": 240
+          }
+        }
+      ]
+    },
+    "LeaseExtend": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "minutes",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 1,
+            "maximum": 240
+          }
+        }
+      ]
+    },
+    "Lease": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "lease_id",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^ls_[0-9a-f]{24}$"
+          }
+        },
+        {
+          "name": "status",
+          "type": "LeaseStatus",
+          "required": true
+        },
+        {
+          "name": "device_pub",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "model",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "country",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[A-Z]{2}$"
+          }
+        },
+        {
+          "name": "screen",
+          "type": "ScreenInfo",
+          "required": true
+        },
+        {
+          "name": "price_uusd_per_min",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "reserved_uusd",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "gateway_nonce",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "created_ms",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "started_ms",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "expires_ms",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "ended_ms",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "billed_ms",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "cost_uusd",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "end_reason",
+          "type": "EndReason | null",
+          "required": false,
+          "default": null
+        }
+      ]
+    },
+    "ActionResult": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "ok",
+          "type": "boolean",
+          "required": true
+        },
+        {
+          "name": "action",
+          "type": "ActionType",
+          "required": true
+        },
+        {
+          "name": "latency_ms",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "error_code",
+          "type": "ActionError | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "error",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "maxLength": 500
+          }
+        },
+        {
+          "name": "screenshot",
+          "type": "ScreenshotMeta | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "image_jpeg_b64",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minLength": 4,
+            "maxLength": 8000000
+          }
+        },
+        {
+          "name": "elements",
+          "type": "UiElement[] | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "apps",
+          "type": "AppInfo[] | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "tapped",
+          "type": "[integer, integer] | null",
+          "required": false,
+          "default": null,
+          "description": "resolved screen point for ref taps"
+        },
+        {
+          "name": "text",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "description": "free-form result text (e.g. install job)",
+          "constraints": {
+            "maxLength": 2000
+          }
+        }
+      ]
+    },
+    "ScreenshotMeta": {
+      "doc": "``width``/``height`` of the returned JPEG and the phone's real screen size. Coordinates for tap and\n    swipe are always in screen pixels: ``x_screen = round(x_image * screen_width / width)``.",
+      "fields": [
+        {
+          "name": "width",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "exclusiveMinimum": 0
+          }
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "exclusiveMinimum": 0
+          }
+        },
+        {
+          "name": "screen_width",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "exclusiveMinimum": 0
+          }
+        },
+        {
+          "name": "screen_height",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "exclusiveMinimum": 0
+          }
+        }
+      ]
+    },
+    "UiElement": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "ref",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^@e[0-9]{1,5}$"
+          }
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": false,
+          "default": ""
+        },
+        {
+          "name": "content_desc",
+          "type": "string",
+          "required": false,
+          "default": ""
+        },
+        {
+          "name": "class_name",
+          "type": "string",
+          "required": false,
+          "default": ""
+        },
+        {
+          "name": "resource_id",
+          "type": "string",
+          "required": false,
+          "default": ""
+        },
+        {
+          "name": "bounds",
+          "type": "[integer, integer, integer, integer]",
+          "required": true,
+          "description": "left, top, right, bottom in screen pixels"
+        },
+        {
+          "name": "clickable",
+          "type": "boolean",
+          "required": false,
+          "default": false
+        },
+        {
+          "name": "focused",
+          "type": "boolean",
+          "required": false,
+          "default": false
+        }
+      ]
+    },
+    "AppInfo": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "package",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "required": false,
+          "default": ""
+        },
+        {
+          "name": "system",
+          "type": "boolean",
+          "required": false,
+          "default": false
+        }
+      ]
+    },
+    "Offer": {
+      "doc": "A rentable phone as shown to renters. Carries no miner hotkey (the public ledger maps device_pub to a\n    miner, so this is a convenience, not anonymity).",
+      "fields": [
+        {
+          "name": "device_pub",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "manufacturer",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "model",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "model_slug",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+          }
+        },
+        {
+          "name": "android_release",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "country",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[A-Z]{2}$"
+          }
+        },
+        {
+          "name": "screen",
+          "type": "ScreenInfo",
+          "required": true
+        },
+        {
+          "name": "price_uusd_per_min",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "exclusiveMinimum": 0
+          }
+        },
+        {
+          "name": "status",
+          "type": "DeviceStatus",
+          "required": true
+        },
+        {
+          "name": "idle_since_ms",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        }
+      ]
+    },
+    "ScreenInfo": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "width",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "maximum": 10000,
+            "exclusiveMinimum": 0
+          }
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "maximum": 10000,
+            "exclusiveMinimum": 0
+          }
+        },
+        {
+          "name": "density_dpi",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "maximum": 2000,
+            "exclusiveMinimum": 0
+          }
+        }
+      ]
+    },
+    "NetworkStats": {
+      "doc": "``GET /v1/network/stats`` on the gateway. Supply and usage only, no scores.",
+      "fields": [
+        {
+          "name": "generated_ms",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "netuid",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "phones_online",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "phones_leased",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "miners_online",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "countries",
+          "type": "object<string, integer>",
+          "required": false
+        },
+        {
+          "name": "models",
+          "type": "object<string, integer>",
+          "required": false
+        },
+        {
+          "name": "leases_24h",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "minutes_24h",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "minutes_by_day",
+          "type": "DayMinutes[]",
+          "required": false
+        },
+        {
+          "name": "price_uusd_per_min",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "ledger_head",
+          "type": "LedgerHead | null",
+          "required": false,
+          "default": null
+        }
+      ]
+    },
+    "LedgerHead": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "period",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "header_hash",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "committed",
+          "type": "boolean",
+          "required": true
+        },
+        {
+          "name": "committed_block",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        }
+      ]
+    },
+    "DayMinutes": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "day",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          }
+        },
+        {
+          "name": "minutes",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        }
+      ]
+    },
+    "ValidatorStatus": {
+      "doc": "``GET /v1/status`` on a validator.",
+      "fields": [
+        {
+          "name": "generated_ms",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "version",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "profile",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "validator_hotkey",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "netuid",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "block",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "chain_cursor",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "last_weights_block",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "last_scored_period",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "window_start_period",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "window_end_period",
+          "type": "integer | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "gateway_reachable",
+          "type": "boolean",
+          "required": true
+        },
+        {
+          "name": "gateway_fraud",
+          "type": "boolean",
+          "required": true
+        },
+        {
+          "name": "periods",
+          "type": "object<string, PeriodVerdict>",
+          "required": false
+        },
+        {
+          "name": "buybacks_rao",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "emission_rao",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "u_eff",
+          "type": "number",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        {
+          "name": "miners",
+          "type": "MinerScore[]",
+          "required": false
+        }
+      ]
+    },
+    "MinerScore": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "uid",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "hotkey",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "verified_devices",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "duplicate_devices",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "rejected_devices",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "devices",
+          "type": "DeviceVerdict[]",
+          "required": false
+        },
+        {
+          "name": "reliability",
+          "type": "number",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        {
+          "name": "tests_passed",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "tests_total",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "probes_ok",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "probes_total",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "uptime",
+          "type": "number",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        {
+          "name": "gated",
+          "type": "boolean",
+          "required": true,
+          "description": "true if usage pay is blocked by the reliability gate"
+        },
+        {
+          "name": "usage_uusd",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "usage_alloc_rao",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "availability_frac",
+          "type": "number",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      ]
+    },
+    "DeviceVerdict": {
+      "doc": "",
+      "fields": [
+        {
+          "name": "device_pub",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "ok",
+          "type": "boolean",
+          "required": true
+        },
+        {
+          "name": "reasons",
+          "type": "RejectReason[]",
+          "required": false
+        },
+        {
+          "name": "shadow_reasons",
+          "type": "RejectReason[]",
+          "required": false
+        }
+      ]
+    }
+  },
+  "actions": [
+    {
+      "action": "screenshot",
+      "model": "ScreenshotAction",
+      "fields": [
+        {
+          "name": "max_size",
+          "type": "integer",
+          "required": false,
+          "default": 1024,
+          "constraints": {
+            "minimum": 64,
+            "maximum": 4096
+          }
+        },
+        {
+          "name": "quality",
+          "type": "integer",
+          "required": false,
+          "default": 75,
+          "constraints": {
+            "minimum": 10,
+            "maximum": 95
+          }
+        }
+      ]
+    },
+    {
+      "action": "list_elements",
+      "model": "ListElementsAction",
+      "fields": [],
+      "timeout_ms": 15000
+    },
+    {
+      "action": "tap",
+      "model": "TapAction",
+      "fields": [
+        {
+          "name": "x",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "y",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "ref",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "pattern": "^@e[0-9]{1,5}$"
+          }
+        }
+      ]
+    },
+    {
+      "action": "long_press",
+      "model": "LongPressAction",
+      "fields": [
+        {
+          "name": "x",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "y",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "duration_ms",
+          "type": "integer",
+          "required": false,
+          "default": 800,
+          "constraints": {
+            "minimum": 100,
+            "maximum": 10000
+          }
+        }
+      ]
+    },
+    {
+      "action": "double_tap",
+      "model": "DoubleTapAction",
+      "fields": [
+        {
+          "name": "x",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "y",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        }
+      ]
+    },
+    {
+      "action": "swipe",
+      "model": "SwipeAction",
+      "fields": [
+        {
+          "name": "direction",
+          "type": "SwipeDirection | null",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "x1",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "y1",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "x2",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "y2",
+          "type": "integer | null",
+          "required": false,
+          "default": null,
+          "constraints": {
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        {
+          "name": "duration_ms",
+          "type": "integer",
+          "required": false,
+          "default": 300,
+          "constraints": {
+            "minimum": 50,
+            "maximum": 5000
+          }
+        }
+      ]
+    },
+    {
+      "action": "type_text",
+      "model": "TypeTextAction",
+      "fields": [
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        {
+          "name": "submit",
+          "type": "boolean",
+          "required": false,
+          "default": false
+        }
+      ]
+    },
+    {
+      "action": "press_button",
+      "model": "PressButtonAction",
+      "fields": [
+        {
+          "name": "button",
+          "type": "Button",
+          "required": true
+        }
+      ]
+    },
+    {
+      "action": "open_url",
+      "model": "OpenUrlAction",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 8,
+            "maxLength": 2048,
+            "pattern": "^https?://"
+          }
+        }
+      ]
+    },
+    {
+      "action": "list_apps",
+      "model": "ListAppsAction",
+      "fields": []
+    },
+    {
+      "action": "launch_app",
+      "model": "LaunchAppAction",
+      "fields": [
+        {
+          "name": "package",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "maxLength": 255,
+            "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$"
+          }
+        }
+      ]
+    },
+    {
+      "action": "stop_app",
+      "model": "StopAppAction",
+      "fields": [
+        {
+          "name": "package",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "maxLength": 255,
+            "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$"
+          }
+        }
+      ]
+    },
+    {
+      "action": "install_apk",
+      "model": "InstallApkAction",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 8,
+            "maxLength": 2048,
+            "pattern": "^https://"
+          }
+        }
+      ],
+      "timeout_ms": 300000
+    }
+  ]
+}

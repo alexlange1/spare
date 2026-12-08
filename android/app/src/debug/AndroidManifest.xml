@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds are testOnly, so `adb shell dpm remove-active-admin` can remove the device owner on dev phones.
+     Release builds are not: there only a factory reset (or the app itself) removes the device owner. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application android:testOnly="true" />
+</manifest>

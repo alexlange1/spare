@@ -1,0 +1,312 @@
+{
+  "format": "spare-golden/1",
+  "conventions": {
+    "inputs_hex": "input keys ending in _hex are byte strings as lower-case hex",
+    "strings": "string inputs are encoded as UTF-8 where a function concatenates them",
+    "output_hex": "byte output as lower-case hex",
+    "output": "string output, or a parsed tuple as a JSON list",
+    "output_utf8": "canonical JSON text (sorted keys, no whitespace, UTF-8, no floats); sha256_hex is its hash"
+  },
+  "vectors": [
+    {
+      "name": "enroll_challenge",
+      "function": "enroll_challenge",
+      "inputs": {
+        "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u"
+      },
+      "output_hex": "76699b27f29b37c6e6a4990b7963f0dd3eba1946578e0cabf76ce13c9573448f"
+    },
+    {
+      "name": "serial_challenge",
+      "function": "serial_challenge",
+      "inputs": {
+        "anchor_block_hash_hex": "0bffd42ec8a6d876da813eda62643ded49f05dfe1b8593d5b93c10ec794f8639",
+        "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u",
+        "identity_spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d030107034200044bc020aa76344e87c79067079bfbae493c00627cd07ab4b9e0ea4ffd0ff111c0456c14330f7e5f798b5ca75aace74f951fc1fe84ff8d4da7466919c959d38343",
+        "id_flags": 3
+      },
+      "output_hex": "0eb06427ed7ba0495eaa2d178afeb9c9568bddc8cfe25b450835b35b22d766cf"
+    },
+    {
+      "name": "serial_challenge_base_info_only",
+      "function": "serial_challenge",
+      "inputs": {
+        "anchor_block_hash_hex": "0bffd42ec8a6d876da813eda62643ded49f05dfe1b8593d5b93c10ec794f8639",
+        "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u",
+        "identity_spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d030107034200044bc020aa76344e87c79067079bfbae493c00627cd07ab4b9e0ea4ffd0ff111c0456c14330f7e5f798b5ca75aace74f951fc1fe84ff8d4da7466919c959d38343",
+        "id_flags": 1
+      },
+      "output_hex": "c50e3ec91c187965d0c72cc8fe71ff0aed804b100db797fcafc62bd0579e8803"
+    },
+    {
+      "name": "bundle_preimage",
+      "function": "bundle_preimage",
+      "inputs": {
+        "anchor_block_hash_hex": "0bffd42ec8a6d876da813eda62643ded49f05dfe1b8593d5b93c10ec794f8639",
+        "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u",
+        "serial_spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d03010703420004bef70285e6b92a028b2e332badc69d3e224c5bb296479b186c8c38589018cffcf1943c0f3d3994f916c8c86726835ab51d1b9235201b1b3796a1c38f69884aef"
+      },
+      "output_hex": "73706172652f62756e646c652f76310bffd42ec8a6d876da813eda62643ded49f05dfe1b8593d5b93c10ec794f863935477575615144424b716e7a56705438436b4d635175684333553567734b574663725648576541793163476e666933753059301306072a8648ce3d020106082a8648ce3d03010703420004bef70285e6b92a028b2e332badc69d3e224c5bb296479b186c8c38589018cffcf1943c0f3d3994f916c8c86726835ab51d1b9235201b1b3796a1c38f69884aef"
+    },
+    {
+      "name": "nonce_preimage",
+      "function": "nonce_preimage",
+      "inputs": {
+        "nonce_hex": "2d25bf1a9b3aaf1dedb8c1a7515e363543fb17a60cc5a5735cba92eee1ba774d",
+        "validator_hotkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+        "device_pub": "7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816"
+      },
+      "output_hex": "73706172652f6e6f6e63652f76312d25bf1a9b3aaf1dedb8c1a7515e363543fb17a60cc5a5735cba92eee1ba774d3546486e655734367847586773356d5569766555347362547947427a6d73745573705a43393255686a4a4d363934747937393035623336323537363334313830396132323063373262613930623530356639666263613031393730326566623436316537666330616365653731383136"
+    },
+    {
+      "name": "device_pub_from_spki",
+      "function": "device_pub_from_spki",
+      "inputs": {
+        "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d030107034200044bc020aa76344e87c79067079bfbae493c00627cd07ab4b9e0ea4ffd0ff111c0456c14330f7e5f798b5ca75aace74f951fc1fe84ff8d4da7466919c959d38343"
+      },
+      "output": "7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816"
+    },
+    {
+      "name": "device_id_pixel",
+      "function": "device_id_from_attestation",
+      "inputs": {
+        "manufacturer": "Google",
+        "model": "Pixel 8a",
+        "serial": "SPARETEST0001"
+      },
+      "output": "5a7a473d160ffad1588d0b5dd7cf4c5434df97d9d7135772c8796c6fd6eed06e"
+    },
+    {
+      "name": "device_id_samsung",
+      "function": "device_id_from_attestation",
+      "inputs": {
+        "manufacturer": "samsung",
+        "model": "SM-S921B",
+        "serial": "R5SPARETEST02"
+      },
+      "output": "b6c6d44b378f29d4daeb833965bdf07f91f2d508cb55a7fa3115e37bb357f592"
+    },
+    {
+      "name": "receipt_preimage",
+      "function": "receipt_preimage",
+      "inputs": {
+        "body": {
+          "v": 1,
+          "kind": "tick",
+          "lease_id": "ls_0123456789abcdef01234567",
+          "device_pub": "7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816",
+          "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u",
+          "seq": 3,
+          "t_ms": 1796688180250,
+          "served_ms": 180000,
+          "gateway_nonce": "fa6b03ed351987f17c4f9d88c131d901f9171ceabf15aa5ecd6073e1139cab9c"
+        }
+      },
+      "output_hex": "73706172652f726563656970742f76317b226465766963655f707562223a2237393035623336323537363334313830396132323063373262613930623530356639666263613031393730326566623436316537666330616365653731383136222c22676174657761795f6e6f6e6365223a2266613662303365643335313938376631376334663964383863313331643930316639313731636561626631356161356563643630373365313133396361623963222c226b696e64223a227469636b222c226c656173655f6964223a226c735f303132333435363738396162636465663031323334353637222c226d696e65725f686f746b6579223a2235477575615144424b716e7a56705438436b4d635175684333553567734b574663725648576541793163476e66693375222c22736571223a332c227365727665645f6d73223a3138303030302c22745f6d73223a313739363638383138303235302c2276223a317d"
+    },
+    {
+      "name": "canonical_receipt_body",
+      "function": "canonical_receipt_body",
+      "inputs": {
+        "body": {
+          "v": 1,
+          "kind": "tick",
+          "lease_id": "ls_0123456789abcdef01234567",
+          "device_pub": "7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816",
+          "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u",
+          "seq": 3,
+          "t_ms": 1796688180250,
+          "served_ms": 180000,
+          "gateway_nonce": "fa6b03ed351987f17c4f9d88c131d901f9171ceabf15aa5ecd6073e1139cab9c"
+        }
+      },
+      "output_utf8": "{\"device_pub\":\"7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816\",\"gateway_nonce\":\"fa6b03ed351987f17c4f9d88c131d901f9171ceabf15aa5ecd6073e1139cab9c\",\"kind\":\"tick\",\"lease_id\":\"ls_0123456789abcdef01234567\",\"miner_hotkey\":\"5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u\",\"seq\":3,\"served_ms\":180000,\"t_ms\":1796688180250,\"v\":1}",
+      "sha256_hex": "ab594c85acde99974b48e56ee324396f84396db597e6009888586cdff2057e35"
+    },
+    {
+      "name": "canonical_ledger_leaf",
+      "function": "canonical_ledger_leaf",
+      "inputs": {
+        "leaf": {
+          "v": 1,
+          "kind": "lease",
+          "lease_id": "ls_0123456789abcdef01234567",
+          "adj_seq": 0,
+          "ref_period": null,
+          "period": 499080,
+          "miner_hotkey": "5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u",
+          "device_pub": "7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816",
+          "renter": "b1e4a5b16488744e6be08a1a21190a4e26b45b605e6aab7c6136bdeb4bbbbc13",
+          "rail": "card",
+          "payment_ref": "b1b4f39f523ab7d13c081eaf84220bd08b2cbc1d668e9e14cb61312907c6752b",
+          "price_uusd_per_min": 30000,
+          "billed_ms": 179999,
+          "amount_uusd": 89999,
+          "demand_class": "pixel-8a",
+          "start_ms": 1796688000000,
+          "end_ms": 1796688181000,
+          "receipts_root": "28af7453063777e2492570f301044c37ed23074031bc6529e0cc06962ac37549",
+          "receipt_count": 5,
+          "gateway_nonce": "fa6b03ed351987f17c4f9d88c131d901f9171ceabf15aa5ecd6073e1139cab9c",
+          "alloc": "filter",
+          "filter_model": "pixel-8a",
+          "filter_country": "DE",
+          "filter_android_min": null,
+          "candidate_count": 2,
+          "candidates_root": "56eb4c7f965ec80ef9ee34b5042c400daf36d0c1dedfadbecfea86333bce1099"
+        }
+      },
+      "output_utf8": "{\"adj_seq\":0,\"alloc\":\"filter\",\"amount_uusd\":89999,\"billed_ms\":179999,\"candidate_count\":2,\"candidates_root\":\"56eb4c7f965ec80ef9ee34b5042c400daf36d0c1dedfadbecfea86333bce1099\",\"demand_class\":\"pixel-8a\",\"device_pub\":\"7905b362576341809a220c72ba90b505f9fbca019702efb461e7fc0acee71816\",\"end_ms\":1796688181000,\"filter_android_min\":null,\"filter_country\":\"DE\",\"filter_model\":\"pixel-8a\",\"gateway_nonce\":\"fa6b03ed351987f17c4f9d88c131d901f9171ceabf15aa5ecd6073e1139cab9c\",\"kind\":\"lease\",\"lease_id\":\"ls_0123456789abcdef01234567\",\"miner_hotkey\":\"5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u\",\"payment_ref\":\"b1b4f39f523ab7d13c081eaf84220bd08b2cbc1d668e9e14cb61312907c6752b\",\"period\":499080,\"price_uusd_per_min\":30000,\"rail\":\"card\",\"receipt_count\":5,\"receipts_root\":\"28af7453063777e2492570f301044c37ed23074031bc6529e0cc06962ac37549\",\"ref_period\":null,\"renter\":\"b1e4a5b16488744e6be08a1a21190a4e26b45b605e6aab7c6136bdeb4bbbbc13\",\"start_ms\":1796688000000,\"v\":1}",
+      "sha256_hex": "0f996438b150e54d875fdd25ad59d687ff85fe74ce2dcab31de7fb9995cedbe9"
+    },
+    {
+      "name": "canonical_period_header",
+      "function": "canonical_period_header",
+      "inputs": {
+        "header": {
+          "v": 1,
+          "netuid": 2,
+          "period": 499080,
+          "period_ms": 3600000,
+          "start_ms": 1796688000000,
+          "end_ms": 1796691600000,
+          "leaf_count": 1,
+          "root": "9bd5e284249948617f2022205babf966f5fdd73be954942034ec2e83aefe7deb",
+          "prev": "d6e7d6a4341ea4b9c32b119160752833993953ae5d8f017a780dfa40bdc0656c",
+          "revenue_uusd": {
+            "card": 89999
+          },
+          "demand": {
+            "pixel-8a": {
+              "served_renters": 1,
+              "unmet_renters": 0
+            }
+          },
+          "available_root": "6177a8b21ad312c86d551f14541f09ff199f89e171e8f7a709081a489bd77e8a",
+          "available_count": 3,
+          "buybacks": [
+            {
+              "kind": "stake_burn",
+              "block": 7200,
+              "extrinsic_index": 2,
+              "amount_rao": 1000000
+            }
+          ],
+          "gamma_spent_cum": 0,
+          "gamma_block": 0,
+          "gateway_key": "5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA"
+        }
+      },
+      "output_utf8": "{\"available_count\":3,\"available_root\":\"6177a8b21ad312c86d551f14541f09ff199f89e171e8f7a709081a489bd77e8a\",\"buybacks\":[{\"amount_rao\":1000000,\"block\":7200,\"extrinsic_index\":2,\"kind\":\"stake_burn\"}],\"demand\":{\"pixel-8a\":{\"served_renters\":1,\"unmet_renters\":0}},\"demand_window\":{},\"end_ms\":1796691600000,\"gamma_block\":0,\"gamma_spent_cum\":0,\"gateway_key\":\"5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA\",\"leaf_count\":1,\"netuid\":2,\"period\":499080,\"period_ms\":3600000,\"prev\":\"d6e7d6a4341ea4b9c32b119160752833993953ae5d8f017a780dfa40bdc0656c\",\"revenue_uusd\":{\"card\":89999},\"root\":\"9bd5e284249948617f2022205babf966f5fdd73be954942034ec2e83aefe7deb\",\"start_ms\":1796688000000,\"v\":1}",
+      "sha256_hex": "7979b661aeff62c1f5d4712ed3b21305ddcd765bd05ba6bcc69e9280cd8d435e"
+    },
+    {
+      "name": "canonical_json_mixed",
+      "function": "canonical_json",
+      "inputs": {
+        "value": {
+          "z": [
+            3,
+            -2,
+            9007199254740991,
+            true,
+            null,
+            {},
+            []
+          ],
+          "a": "Zürich ✓ \"quoted\" \\ \n",
+          "c": "\u0001\u001f\t ",
+          "m": {
+            "b": 1,
+            "a": {
+              "c": "x"
+            }
+          },
+          "B": false
+        }
+      },
+      "output_utf8": "{\"B\":false,\"a\":\"Zürich ✓ \\\"quoted\\\" \\\\ \\n\",\"c\":\"\\u0001\\u001f\\t \",\"m\":{\"a\":{\"c\":\"x\"},\"b\":1},\"z\":[3,-2,9007199254740991,true,null,{},[]]}",
+      "sha256_hex": "a0e2570982fa9c0b947ccebaf1848ab0d336c73fff1ed77fc9bd8ac518973261"
+    },
+    {
+      "name": "header_sig_preimage",
+      "function": "header_sig_preimage",
+      "inputs": {
+        "header_hash_hex": "ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a4"
+      },
+      "output_hex": "73706172652f6865616465722f7631ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a4"
+    },
+    {
+      "name": "commitment_payload",
+      "function": "commitment_payload",
+      "inputs": {
+        "period": 499080,
+        "header_hash_hex": "ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a4"
+      },
+      "output": "sp1|499080|ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a4"
+    },
+    {
+      "name": "parse_commitment_payload",
+      "function": "parse_commitment_payload",
+      "inputs": {
+        "data": "sp1|499080|ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a4"
+      },
+      "output": [
+        499080,
+        "ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a4"
+      ]
+    },
+    {
+      "name": "parse_commitment_payload_rejects",
+      "function": "parse_commitment_payload",
+      "inputs": {
+        "data": "sp1|499080|ecba5b4577950b910e61a2ed4f9f188a9f177b2ddc58cd19d429d2f570fac3a"
+      },
+      "output": null
+    },
+    {
+      "name": "device_set_root",
+      "function": "sorted_ascii_root",
+      "inputs": {
+        "items": [
+          "c808a3a8dafa02569d65ae11aba09aa8e4ef7eeff0b5fe8c56cbcd7fb72624a9",
+          "b574d7388d7080e0cf78660119318ab03dc36a13738f83e14c3a5f921753e576",
+          "0afc8d80baad9f2a636517742b5c2cd3d452a107e55b486fca696891cb4360f3"
+        ]
+      },
+      "output": "d01e8e895a2649fb29b24000a566e4a44e704f9b1da95e895a90f4c230889573"
+    },
+    {
+      "name": "device_set_payload",
+      "function": "device_set_payload",
+      "inputs": {
+        "attest_period": 812,
+        "count": 3,
+        "root_hex": "d01e8e895a2649fb29b24000a566e4a44e704f9b1da95e895a90f4c230889573"
+      },
+      "output": "sd1|812|3|d01e8e895a2649fb29b24000a566e4a44e704f9b1da95e895a90f4c230889573"
+    },
+    {
+      "name": "parse_device_set_payload",
+      "function": "parse_device_set_payload",
+      "inputs": {
+        "data": "sd1|812|3|d01e8e895a2649fb29b24000a566e4a44e704f9b1da95e895a90f4c230889573"
+      },
+      "output": [
+        812,
+        3,
+        "d01e8e895a2649fb29b24000a566e4a44e704f9b1da95e895a90f4c230889573"
+      ]
+    },
+    {
+      "name": "encode_frame",
+      "function": "encode_frame",
+      "inputs": {
+        "lease_id": "ls_0123456789abcdef01234567",
+        "t_ms": 1796688000123,
+        "jpeg_hex": "ffd8ffd9"
+      },
+      "output_hex": "535046316c735f303132333435363738396162636465663031323334353637000001a252f3347bffd8ffd9"
+    }
+  ]
+}

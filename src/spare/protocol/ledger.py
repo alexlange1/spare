@@ -10,6 +10,9 @@ Encoding rules (validators must reproduce roots byte for byte):
 * ``available_root`` and ``candidates_root`` = RFC 6962 roots over ASCII strings, sorted:
   ``device_pub`` for available sets, ``device_pub|idle_since_ms`` for allocation candidates.
 * Every period gets a header, also when it has no leaves (root of the empty tree = SHA256("")).
+* ``revenue_uusd[rail]`` equals the sum of that period's leaf amounts on that rail (net of adjustments);
+  validators report a mismatch as BAD_HEADER.
+* Renter pseudonyms use the ISO 8601 week (``YYYY-Www``, UTC) of the leaf's ``end_ms``.
 * ``header_hash = SHA256(canonical(header))``; the gateway key signs
   ``b"spare/header/v1" + header_hash_bytes`` (sr25519).
 * The owner hotkey commits :func:`commitment_payload` for the latest closed period. A period is GOOD only
@@ -96,6 +99,8 @@ class LedgerLeaf(WireModel):
         else:
             if self.adj_seq < 1 or self.ref_period is None:
                 raise ValueError("adjustments need adj_seq >= 1 and ref_period")
+            if self.ref_period > self.period:
+                raise ValueError("an adjustment cannot correct a later period")
             if self.amount_uusd > 0 or self.billed_ms != 0 or self.receipt_count != 0:
                 raise ValueError("adjustments carry a non-positive amount and no billed time or receipts")
         return self
@@ -132,7 +137,11 @@ class PeriodHeader(WireModel):
     root: Hex64
     prev: Hex64 = Field(description="hash of the previous period's header, 64 zeros for the first period")
     revenue_uusd: dict[str, int] = Field(default_factory=dict, description="by rail")
-    demand: dict[str, DemandStat] = Field(default_factory=dict, description="by demand class")
+    demand: dict[str, DemandStat] = Field(default_factory=dict, description="by demand class, this period")
+    demand_window: dict[str, DemandStat] = Field(
+        default_factory=dict,
+        description="by demand class, distinct renters over the demand window ending with this period",
+    )
     available_root: Hex64 = Field(description="root over sorted device_pubs rentable at period start")
     available_count: int = Field(ge=0)
     buybacks: list[BuybackRef] = Field(default_factory=list)

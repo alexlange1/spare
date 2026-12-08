@@ -253,6 +253,7 @@ class Settings(BaseSettings):
 
     network: Network = Network.MOCK
     chain_endpoint: str | None = None  # mock: "memory://" or "http://127.0.0.1:8790"; local: ws://127.0.0.1:9944
+    chain_archive_endpoints: list[str] = Field(default_factory=list, description="for history older than pruning")
     netuid: int = Field(default=2, ge=0)
     profile: Profile = Profile.DEMO
     timing_overrides: dict[str, float] = Field(default_factory=dict)
@@ -276,8 +277,16 @@ class Settings(BaseSettings):
     forbidden_coldkeys: str = ""
 
     # Attestation policy: "enforce" | "shadow" | "off" per rule name; agent release signing digests.
-    attestation_policy: dict[str, str] = Field(default_factory=dict)
-    agent_signing_digests: list[str] = Field(default_factory=list)
+    attestation_policy: dict[str, str] = Field(
+        default_factory=dict,
+        description=("rule -> enforce|shadow|off; rules: root, chain, expiry, revocation, lost_device, status_list, "
+                     "unknown_tag, security_level, locked, verified_boot, challenge, key_params, app_id, id_fields, "
+                     "patch_age, model_match, bundle_sig, anchor, freshness"),
+    )
+    attestation_max_patch_age_months: int = Field(default=24, ge=1)
+    agent_signing_digests: list[str] = Field(
+        default_factory=list, description="SHA-256 hex of the agent release signing certs (':' separators allowed)"
+    )
 
     @model_validator(mode="after")
     def _dev_features_only_on_dev_networks(self) -> Settings:

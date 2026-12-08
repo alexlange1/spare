@@ -10,6 +10,21 @@ Request ``{"id": int, "op": str, "args": {...}}`` -> response ``{"id": int, "ok"
 "error": str | null}``. Requests may be pipelined; responses carry the request id and may arrive out of
 order. Byte strings are standard base64.
 
+Value types: ``os_patch_level`` is an integer YYYYMM; ``temp_c`` is a float or null; ``battery_pct``,
+``charging`` and ``thermal_status`` may be null; ``current_user`` and ``users`` are ints; screen width and
+height are portrait physical pixels. ``hello`` also returns ``protocol`` (= :data:`AGENT_PROTOCOL`), ``abi``
+(``Build.SUPPORTED_ABIS[0]``), ``headless_system_user`` (bool) and ``multi_user`` (bool); hosts refuse to enroll
+phones in headless-system-user mode or without multi-user support.
+
+Errors: ``ok: false`` with ``error`` one of the ``ERR_*`` codes below and ``result: {"detail": str}`` holding
+a short non-secret hint (for ``unsupported``: ``id_attestation``, ``not_device_owner``,
+``device_properties_attestation`` or ``not_profile_owner``).
+
+Strictness (both the Android agent and the SimAgent): unknown request fields or args are ``bad_args``; hex must
+be lower case, ``lease_id`` ``ls_`` + 24 hex, hotkeys SS58; ``session_tick``/``session_end`` for a lease other
+than the open one return ``no_session``; ``enroll`` with ``force`` while a session is open returns
+``session_open``; a line that is not a JSON object with a valid id (0 <= id <= 2**53 - 1) closes the connection.
+
 The agent builds EVERY signed preimage itself (see :mod:`spare.protocol.attest` and
 :mod:`spare.protocol.receipts`). There is deliberately no generic "sign these bytes" op.
 
@@ -60,6 +75,7 @@ from .common import WireModel
 
 AGENT_SOCKET_NAME = "spare-agent"
 AGENT_PACKAGE = "network.spare.agent"
+AGENT_ADMIN_COMPONENT = "network.spare.agent/.SpareAdminReceiver"
 AGENT_PROTOCOL = "spare-agent/1"
 MAX_LINE_BYTES = 4 * 1024 * 1024
 ALLOWED_PEER_UIDS = (0, 2000)

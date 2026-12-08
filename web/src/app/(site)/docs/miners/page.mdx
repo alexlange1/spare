@@ -1,0 +1,86 @@
+export const metadata = {
+  title: "Miner setup",
+  description: "Host real Android phones on Spare: phone requirements, device-owner setup, the miner host and scoring.",
+};
+
+# Miner setup
+
+A Spare miner is a host computer with real Android phones on USB. The host runs `spare-miner`, which drives
+each phone through the Spare agent app, dials out to the gateway and to every validator, and commits the set
+of phones it serves on chain. You never open an inbound port.
+
+## Phones
+
+A phone counts only if its own hardware proves it. It needs:
+
+- Android 12 or newer.
+- Hardware-backed key attestation in the TEE or StrongBox, with device ID attestation.
+- A locked bootloader and verified boot in the verified state. Rooted or unlocked phones fail.
+- A security patch level no older than 24 months.
+- Support for a second Android user (`adb shell pm get-max-users` shows 2 or more), and no extra users already
+  on the phone. Remove Secure Folder, Second Space, Dual Apps and Private Space before setup.
+- No SIM card.
+
+Pixel 6a, 7a, 8a and 9a are the reference phones: StrongBox, ID attestation and no extra users out of the box.
+Each phone counts once across the whole network, whichever hotkey serves it.
+
+## Prepare each phone
+
+1. Factory-reset the phone and skip adding any account.
+2. Turn on developer options and USB debugging, and connect it to the host.
+3. Install the Spare agent app (`network.spare.agent`).
+4. Make the agent the device owner, which only works on a phone with no accounts and one user:
+
+```bash
+adb shell dpm set-device-owner network.spare.agent/.SpareAdminReceiver
+adb shell dpm list-owners
+```
+
+As device owner the agent creates a fresh Android user for every rental, applies restrictions, routes
+traffic through Spare's network filter and holds the phone's hardware keys.
+
+## Run the host
+
+The host reads its settings from environment variables with the `SPARE_` prefix (nested with `__`), or from a
+`.env` file next to it.
+
+```bash
+SPARE_NETWORK=test
+SPARE_NETUID=<netuid>
+SPARE_GATEWAY_URL=https://<gateway>
+SPARE_MINER__KEY__WALLET=<wallet name>
+SPARE_MINER__KEY__HOTKEY=<hotkey name>
+SPARE_MINER__COUNTRY=DE
+SPARE_MINER__NETWORK=usb
+SPARE_MINER__PHONES='["adb:<serial>", "adb:<serial>"]'
+
+spare-miner
+```
+
+Register the hotkey on the subnet first. The host only needs the hotkey to run; keep the coldkey elsewhere.
+
+When it starts, the host enrolls every phone, announces it to the gateway and to each validator, and then,
+every attestation period (about a day), asks each phone for a fresh proof bound to the current chain block
+and commits its device set on chain as `sd1|<period>|<count>|<root>`.
+
+## How you are paid
+
+Validators score miners with one public, deterministic function and set weights on chain.
+
+- **Proof.** A phone is eligible with a verified proof for the current or previous attestation period. Between
+  proofs, validators send random challenges that the phone signs with its hardware key.
+- **Reliability.** Validators rent your phones like customers, with hidden test jobs that look exactly like
+  paid work. Reliability is `(passed + 9) / (total + 10)` per phone. Below 90% a phone earns no usage rewards.
+- **Usage.** Paid minutes × demand weight, from ledger periods the gateway committed on time. Demand weight
+  pays more for models renters ask for but cannot get. Usage rewards are capped by the buybacks the paid
+  minutes funded, so renting your own phones always loses money.
+- **Standby.** Emission that usage does not use goes to verified phones that stay online, weighted by uptime
+  and reliability. A phone earns half of this until it passes its first hidden test.
+
+## Keep phones healthy
+
+- Keep each phone on power with the vendor's charge limit on (for example 80%).
+- Do not reboot or unplug a phone during a rental. A lease survives a short host drop, then ends and bills up
+  to the phone's last receipt.
+- Run one host per phone. The same phone announced by two hotkeys counts once, and a hardware key seen with
+  two serials is rejected.

@@ -1,0 +1,43 @@
+export const metadata = {
+  title: "Docs",
+  description: "How Spare works and how to rent, host or verify a real phone.",
+};
+
+# Spare docs
+
+Spare is a Bittensor subnet that rents real Android phones by the minute. Miners host the phones, validators
+prove every phone is genuine and score the miners, and renters, mostly AI agents, take a phone through one
+REST API or MCP server. An owner-run gateway brokers the rentals, bills them and publishes a signed usage
+ledger that validators check against the chain.
+
+## Three roles
+
+| Role | What you do | Start here |
+|---|---|---|
+| Renter | Rent a phone, see its screen, tap and type, release it. Pay by card or TAO. | [Renter API](/docs/renter-api), [MCP](/docs/mcp) |
+| Miner | Plug real Android phones into a host that runs `spare-miner`. Earn emissions for served minutes and verified standby. | [Miner setup](/docs/miners) |
+| Validator | Run `spare-validator`: verify phones, run hidden test rentals, check the ledger, set weights. | [Validator setup](/docs/validators) |
+
+## How a rental works
+
+1. The renter asks the gateway for a phone, by exact `device_pub` or by model, country and minimum Android
+   version. The gateway picks the matching phone that has been idle longest.
+2. The miner host tells the phone to start a session. The Spare agent app on the phone creates a throwaway
+   Android user and signs a START receipt with its hardware key.
+3. While the session runs, the phone signs a receipt every minute with the time it has actually served.
+   The renter's actions and the live screen pass through the gateway.
+4. On release the phone signs an END receipt and deletes the user. The gateway bills the smaller of its own
+   metered time and the phone's signed time, and writes the rental into the hourly ledger.
+5. The gateway commits each ledger period's hash on chain. Validators match it, sample the receipts and read
+   the buybacks before they pay miners for usage.
+
+## Conventions
+
+- Money is integer micro-USD (`uusd`): 1 USD is `1_000_000`, and 3 cents a minute is `30_000`.
+- Lease handles look like `ls_` followed by 24 hex characters. API keys look like `spk_` followed by 40 hex
+  characters and are shown once.
+- Hashes, `device_pub` and nonces are 64 lower-case hex characters without `0x`.
+- Times are Unix milliseconds on the gateway clock.
+- Tap and swipe coordinates are always the phone's real screen pixels.
+
+The live state of the network is on the [Network](/network) page.

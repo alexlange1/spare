@@ -230,6 +230,8 @@ def encode_frame(lease_id: str, t_ms: int, jpeg: bytes) -> bytes:
     lid = lease_id.encode("ascii")
     if len(lid) != _LEASE_ID_LEN:
         raise ValueError("bad lease id")
+    if not 0 <= t_ms < 2**64:
+        raise ValueError("t_ms out of range")
     return FRAME_MAGIC + lid + struct.pack(">Q", t_ms) + jpeg
 
 

@@ -1,0 +1,187 @@
+import { ActionTable, Constant, EnumValues, ErrorTable, Fields } from "@/components/docs/Reference";
+
+export const metadata = {
+  title: "Renter API",
+  description: "Rent a real Android phone over REST: devices, leases, actions, the live screen and billing.",
+};
+
+# Renter API
+
+Every renter call goes to the gateway with your API key in the `Authorization` header. Requests and
+responses are JSON, money is integer micro-USD, and errors always have the same shape.
+
+```bash
+export SPARE_GATEWAY=https://<gateway>
+export SPARE_API_KEY=spk_…
+curl -H "Authorization: Bearer $SPARE_API_KEY" $SPARE_GATEWAY/v1/balance
+```
+
+## Quickstart
+
+### 1. Get a key
+
+```bash
+curl -X POST $SPARE_GATEWAY/v1/accounts
+```
+
+The answer is an `AccountCreated` with your `account_id` and `api_key`. The key is shown once and stored
+hashed, so keep it somewhere safe.
+
+### 2. Add credit
+
+```bash
+curl -X POST $SPARE_GATEWAY/v1/topups \
+  -H "Authorization: Bearer $SPARE_API_KEY" \
+  -d '{"rail": "card", "amount_uusd": 10000000}'
+```
+
+`card` returns a `checkout_url` for a prepaid card payment. `gamma` pays with TAO: the TAO buys and burns
+Spare's subnet token on chain, and the gateway credits you once it reads the spend at a finalized block.
+`fake` exists only on development networks and credits at once.
+
+### 3. Find a phone
+
+```bash
+curl -H "Authorization: Bearer $SPARE_API_KEY" \
+  "$SPARE_GATEWAY/v1/devices?model=pixel-8a&country=DE&android_min=14"
+```
+
+Each `Offer` shows the model, Android release, country, screen size, price and status. Offers carry no miner
+identity.
+
+### 4. Rent it
+
+```bash
+curl -X POST $SPARE_GATEWAY/v1/leases \
+  -H "Authorization: Bearer $SPARE_API_KEY" \
+  -d '{"model": "pixel-8a", "max_minutes": 10}'
+```
+
+The `Lease` starts as `provisioning` while the phone creates a fresh Android user. Poll
+`GET /v1/leases/{lease_id}` until `status` is `active`. Setting the phone up is not billed.
+
+### 5. Use it
+
+```bash
+curl -X POST $SPARE_GATEWAY/v1/leases/$LEASE/actions \
+  -H "Authorization: Bearer $SPARE_API_KEY" \
+  -d '{"action": "screenshot"}'
+
+curl -X POST $SPARE_GATEWAY/v1/leases/$LEASE/actions \
+  -H "Authorization: Bearer $SPARE_API_KEY" \
+  -d '{"action": "tap", "x": 540, "y": 1200}'
+
+curl -X POST $SPARE_GATEWAY/v1/leases/$LEASE/actions \
+  -H "Authorization: Bearer $SPARE_API_KEY" \
+  -d '{"action": "type_text", "text": "hello", "submit": true}'
+```
+
+Every action returns an `ActionResult`. A screenshot is a JPEG of at most 1024 px on the long side, with
+`screenshot.width`, `screenshot.height` and the real `screen_width` and `screen_height`. Coordinates for tap
+and swipe are always real screen pixels: `x_screen = round(x_image × screen_width / width)`. Elements from
+`list_elements` carry refs such as `@e5` that `tap` accepts instead of coordinates.
+
+### 6. Watch the screen
+
+Ask for a view ticket, then open the stream with it. The ticket is short-lived and only opens this lease's
+screen, so you can hand it to a browser without giving away your key.
+
+```bash
+curl -X POST $SPARE_GATEWAY/v1/leases/$LEASE/view-ticket \
+  -H "Authorization: Bearer $SPARE_API_KEY"
+# → {"ticket": "<64 hex>", "expires_ms": …}
+```
+
+Connect to `wss://<gateway>/v1/leases/{lease_id}/stream` and send `{"ticket": "<64 hex>"}` as the first
+text message. The gateway then sends binary JPEG frames, and a text event `{"event": "ended", "reason": …}`
+when the lease ends.
+
+### 7. Extend or release
+
+```bash
+curl -X POST $SPARE_GATEWAY/v1/leases/$LEASE/extend \
+  -H "Authorization: Bearer $SPARE_API_KEY" -d '{"minutes": 10}'
+
+curl -X DELETE $SPARE_GATEWAY/v1/leases/$LEASE \
+  -H "Authorization: Bearer $SPARE_API_KEY"
+```
+
+Releasing returns a `LeaseClosed`: the final lease, its ledger leaf and the receipts the phone signed. The
+phone deletes the Android user you used.
+
+## Endpoints
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `POST /v1/accounts` | | `AccountCreated` |
+| `GET /v1/balance` | | `Balance` |
+| `POST /v1/topups` | `TopupCreate` | `Topup` |
+| `GET /v1/devices` | `?model&country&android_min` | list of `Offer` |
+| `POST /v1/leases` | `LeaseCreate` | `Lease` |
+| `GET /v1/leases/{id}` | | `Lease`, or `LeaseClosed` once ended |
+| `POST /v1/leases/{id}/extend` | `LeaseExtend` | `Lease` |
+| `POST /v1/leases/{id}/actions` | an action | `ActionResult` |
+| `GET /v1/leases/{id}/screenshot` | | `image/jpeg` |
+| `POST /v1/leases/{id}/view-ticket` | | `ViewTicket` |
+| `WS /v1/leases/{id}/stream` | `{"ticket"}` first | binary JPEG frames |
+| `DELETE /v1/leases/{id}` | | `LeaseClosed` |
+| `GET /v1/network/stats` | | `NetworkStats` (public) |
+
+## Billing
+
+- Price: <Constant name="DEFAULT_PRICE_UUSD_PER_MIN" /> uusd a minute, which is 3 cents.
+- When a lease starts, the gateway reserves `max_minutes × price` from your balance. Your available balance
+  must cover it.
+- You pay `floor(billed_ms × price / 60000)`, where `billed_ms` is the smaller of the gateway's metered time
+  and the highest valid `served_ms` the phone signed in its receipts.
+- A lease runs at most 240 minutes per request and <Constant name="MAX_LEASE_MINUTES" /> minutes in total
+  with extensions.
+- Each account has a daily spend cap and a limit on parallel leases. By default these are $200 a day and 10
+  leases.
+
+## Which phone you get
+
+With filters, the gateway picks among the matching rentable phones the one that has been idle longest, and
+breaks ties by the lowest `SHA256(lease_id ‖ device_pub)`. Every ledger leaf records the filter and a root
+over the candidates, so validators can recompute the choice.
+
+## Checking your own rental
+
+A `LeaseClosed` contains your leaf and the phone's receipts. Once the hourly period closes, the same leaf
+appears byte for byte in the public period file at `GET /v1/ledger/periods/{period}`, and that period's
+header hash is committed on chain. Renters appear there only as weekly pseudonyms.
+
+## Errors
+
+Errors are an `ErrorBody` with a code and a message.
+
+<ErrorTable />
+
+## Device actions
+
+Send one of these to `POST /v1/leases/{id}/actions`, with `action` set to its name. There is no shell, SMS,
+calls, location mocking or screen recording.
+
+<ActionTable />
+
+Buttons: <EnumValues name="Button" />. Swipe directions: <EnumValues name="SwipeDirection" />.
+
+## Models
+
+<Fields model="LeaseCreate" />
+<Fields model="Lease" />
+<Fields model="LeaseExtend" />
+<Fields model="Offer" />
+<Fields model="ActionResult" />
+<Fields model="ScreenshotMeta" />
+<Fields model="UiElement" />
+<Fields model="ViewTicket" />
+<Fields model="LeaseClosed" />
+<Fields model="Balance" />
+<Fields model="TopupCreate" />
+<Fields model="Topup" />
+<Fields model="AccountCreated" />
+<Fields model="ErrorBody" />
+
+Lease status: <EnumValues name="LeaseStatus" />. End reasons: <EnumValues name="EndReason" />. Payment rails:
+<EnumValues name="Rail" />.

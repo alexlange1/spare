@@ -1,0 +1,217 @@
+"""End-to-end worked example of score() with hand-computed numbers, plus input validation."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from fractions import Fraction
+
+import pytest
+
+from spare.protocol.ledger import DemandStat, Rail
+from spare.protocol.status import MinerScore, PeriodVerdict, ProbeOutcome, RejectReason
+from spare.scoring import (
+    DeviceSetCommit,
+    HiddenJobResult,
+    PeriodLedger,
+    RailBurn,
+    ScoringInputError,
+    ScoringInputs,
+    score,
+)
+
+from .builders import CUR, ECON, RAO, device_id, device_pub, hotkey, jobs, lease_leaf, probes, record
+
+OK, BAD, TIMEOUT, UNKNOWN = ProbeOutcome.OK, ProbeOutcome.BAD_SIG, ProbeOutcome.TIMEOUT, ProbeOutcome.UNKNOWN
+PRICE = 400_000_000  # $400 per TAO
+WINDOW = frozenset({CUR - 2, CUR - 1, CUR})
+
+
+def worked_inputs() -> ScoringInputs:
+    """Four miners and the owner.
+
+    uid 1: device 1 (pixel-8a), 1 passed job (r = 10/11), uptime 3/4, earned $10 by card in a GOOD period
+           and $50 in a LATE period.
+    uid 2: device 2 (pixel-9), 1 pass + 1 fail (r = 5/6 < 0.9: gated), uptime 2/2, earned $5.
+    uid 3: device 3 (pixel-9), no jobs (r = 9/10, new-device factor 1/2), uptime 1/2.
+    uid 4: device 4 is the same phone as device 1 with a shorter commitment run (duplicate) and device 5
+           has a stale bundle.
+    uid 0: the owner's own device, never scored.
+    """
+    devices = (
+        record(0, uid=0),
+        record(1, uid=1, dev_id=1, periods=WINDOW),
+        record(2, uid=2, cls="pixel-9"),
+        record(3, uid=3, cls="pixel-9"),
+        record(4, uid=4, dev_id=1, periods=WINDOW),
+        record(5, uid=4, periods=frozenset({CUR - 3})),
+    )
+    commits = tuple(DeviceSetCommit(hotkey(1), p, p * 100, frozenset({device_pub(1)})) for p in WINDOW) + tuple(
+        DeviceSetCommit(hotkey(4), p, p * 100 + 1, frozenset({device_pub(4)})) for p in (CUR - 1, CUR)
+    )
+    probe_list = (
+        probes(1, [OK, OK, OK, TIMEOUT, UNKNOWN, UNKNOWN])
+        + probes(1, [OK], available=False, start=50)
+        + probes(2, [OK, OK])
+        + probes(3, [OK, BAD])
+        + probes(4, [OK] * 5)
+    )
+    periods = (
+        PeriodLedger(100, PeriodVerdict.GOOD, (
+            lease_leaf(1, period=100, uid=1, pub=1, amount=10_000_000),
+            lease_leaf(2, period=100, uid=2, pub=2, amount=5_000_000, cls="pixel-9"),
+        ), {"card": 15_000_000}),
+        PeriodLedger(101, PeriodVerdict.LATE_COMMIT, (lease_leaf(3, period=101, uid=1, pub=1, amount=50_000_000),),
+                     {"card": 50_000_000}),
+    )
+    return ScoringInputs(
+        economics=ECON,
+        dev_network=False,
+        current_attest_period=CUR,
+        miner_emission_rao=RAO,
+        tao_usd_uusd=PRICE,
+        devices=devices,
+        device_set_commits=commits,
+        hidden_jobs=tuple(jobs(1, [True]) + jobs(2, [True, False])),
+        probes=tuple(probe_list),
+        periods=periods,
+        burns=(RailBurn(Rail.CARD, rao=15_000_000, uusd=6_000_000),),
+        demand={
+            "pixel-8a": (DemandStat(served_renters=2, unmet_renters=1), DemandStat(served_renters=1, unmet_renters=1)),
+            "pixel-9": (DemandStat(served_renters=1, unmet_renters=0),),
+        },
+        owner_hotkey=hotkey(0),
+    )
+
+
+def test_worked_example_economics() -> None:
+    result = score(worked_inputs())
+    # Demand: pixel-8a has 3 renters in one period; 3 served + 2 unmet -> 1 + 0.5 * 2/5.
+    assert result.demand_weights == {"pixel-8a": Fraction(6, 5), "pixel-9": 1}
+    # Card: claimed $15 in GOOD periods, burned $6 -> s = 6 / (0.8 * 15) = 1/2.
+    assert result.rail_scales == {"card": Fraction(1, 2), "gamma": 0}
+    # Pool = min(15e6 rao burned, 0.9 * 1e9) = 15e6. uid 1 cap = 0.95*0.8*0.5*$10 = $3.80 = 9.5e6 rao.
+    assert result.usage_pool_rao == 15_000_000
+    assert result.usage_alloc_rao == {1: 9_500_000}
+    assert result.u_eff == Fraction(19, 2000)
+    # Availability: 3/4*10/11 = 15/22, 1*5/6, 1/2*9/10*1/2 = 9/40 -> 900 : 1100 : 297 over 1320.
+    rest = Fraction(1981, 2000)
+    expected = {
+        1: Fraction(19, 2000) + rest * Fraction(900, 2297),
+        2: rest * Fraction(1100, 2297),
+        3: rest * Fraction(297, 2297),
+    }
+    assert result.weights == {uid: float(w) for uid, w in expected.items()}
+    assert "1 device(s) on the owner hotkey are never scored" in result.notes
+    assert "period 101 pays no usage: late_commit" in result.notes
+
+
+def test_worked_example_breakdown() -> None:
+    rows = {m.uid: m for m in score(worked_inputs()).miners}
+    assert sorted(rows) == [1, 2, 3, 4], "the owner's uid never appears"
+
+    one = rows[1]
+    assert (one.verified_devices, one.duplicate_devices, one.rejected_devices) == (1, 0, 0)
+    assert (one.reliability, one.tests_passed, one.tests_total) == (Fraction(10, 11), 1, 1)
+    assert (one.probes_ok, one.probes_total, one.uptime) == (3, 4, Fraction(3, 4))
+    assert not one.gated
+    assert (one.usage_uusd, one.usage_score) == (10_000_000, 12_000_000)
+    assert (one.usage_cap_rao, one.usage_alloc_rao) == (9_500_000, 9_500_000)
+    assert (one.availability_score, one.availability_frac) == (Fraction(15, 22), Fraction(900, 2297))
+
+    two = rows[2]
+    assert two.gated and two.reliability == Fraction(5, 6) and (two.tests_passed, two.tests_total) == (1, 2)
+    assert two.usage_uusd == 0 and two.usage_alloc_rao == 0, "a gated phone earns no usage"
+    assert two.availability_score == Fraction(5, 6)
+
+    three = rows[3]
+    assert three.gated and three.reliability == Fraction(9, 10) and three.availability_score == Fraction(9, 40)
+
+    four = rows[4]
+    assert (four.verified_devices, four.duplicate_devices, four.rejected_devices) == (0, 1, 1)
+    assert four.weight == 0.0 and four.probes_total == 0
+    verdicts = {v.device_pub: v for v in four.devices}
+    assert verdicts[device_pub(4)].reasons == [RejectReason.DUPLICATE]
+    assert verdicts[device_pub(5)].reasons == [RejectReason.STALE_BUNDLE]
+    assert not verdicts[device_pub(4)].ok
+
+
+def test_worked_example_status_rows() -> None:
+    result = score(worked_inputs())
+    rows = result.miner_scores()
+    assert all(isinstance(r, MinerScore) for r in rows)
+    assert [r.uid for r in rows] == [1, 2, 3, 4]
+    assert rows[0].usage_alloc_rao == 9_500_000
+    assert rows[0].weight == result.weights[1]  # type: ignore[index]
+    assert rows[0].devices[0].ok
+
+
+def test_dev_network_counts_fake_rail() -> None:
+    base = worked_inputs()
+    fake_leaf = lease_leaf(9, period=100, uid=1, pub=1, amount=10_000_000, rail=Rail.FAKE)
+    period = replace(base.periods[0], leaves=(*base.periods[0].leaves, fake_leaf),
+                     revenue_uusd={"card": 15_000_000, "fake": 10_000_000})
+    burns = (*base.burns, RailBurn(Rail.FAKE, rao=20_000_000, uusd=8_000_000))
+    off = score(replace(base, periods=(period, base.periods[1]), burns=burns))
+    on = score(replace(base, periods=(period, base.periods[1]), burns=burns, dev_network=True))
+    assert off.usage_alloc_rao == {1: 9_500_000}
+    # fake: s = 8 / (0.8 * 10) = 1, cap 0.95 * 0.8 * $10 = $7.60 = 19e6 rao; pool now 35e6 rao.
+    assert on.usage_alloc_rao == {1: 28_500_000}
+
+
+def test_nothing_eligible_sets_no_weights() -> None:
+    base = worked_inputs()
+    stale = tuple(replace(d, verified_attest_periods=frozenset()) for d in base.devices)
+    result = score(replace(base, devices=stale))
+    assert result.weights is None
+    assert result.u_eff == 0
+    assert "no eligible device: no weights" in result.notes
+
+
+def test_bad_period_zeroes_only_itself() -> None:
+    base = worked_inputs()
+    good_late = replace(base.periods[1], verdict=PeriodVerdict.GOOD)
+    both = score(replace(base, periods=(base.periods[0], good_late)))
+    assert both.usage_alloc_rao[1] > 9_500_000, "the second period adds usage once it is GOOD"
+    first_bad = score(replace(base, periods=(replace(base.periods[0], verdict=PeriodVerdict.FORKED), good_late)))
+    assert first_bad.usage_alloc_rao[1] > 0, "a bad period does not zero the rest of the window"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda i: replace(i, devices=(*i.devices, i.devices[1])), "duplicate device_pub"),
+        (lambda i: replace(i, hidden_jobs=(*i.hidden_jobs, i.hidden_jobs[0])), "hidden-job lease_id"),
+        (lambda i: replace(i, probes=(*i.probes, i.probes[0])), "probe nonce"),
+        (lambda i: replace(i, burns=(*i.burns, i.burns[0])), "burn rail"),
+        (lambda i: replace(i, burns=(RailBurn(Rail.CARD, -1, 0),)), "negative burn"),
+        (lambda i: replace(i, miner_emission_rao=-1), "emission"),
+        (lambda i: replace(i, tao_usd_uusd=-5), "TAO/USD"),
+        (lambda i: replace(i, current_attest_period=-1), "attestation period"),
+        (lambda i: replace(i, periods=(*i.periods, i.periods[0])), "duplicate ledger period"),
+        (lambda i: replace(i, periods=(replace(i.periods[0], period=7),)), "listed under 7"),
+        (lambda i: replace(i, periods=(PeriodLedger(5, PeriodVerdict.GOOD, (), {"card": -1}),)), "negative claimed"),
+    ],
+)
+def test_contradictory_inputs_raise(change, message: str) -> None:  # noqa: ANN001
+    with pytest.raises(ScoringInputError, match=message):
+        score(change(worked_inputs()))
+
+
+def test_uid_with_two_hotkeys_raises() -> None:
+    base = worked_inputs()
+    clash = replace(record(9, uid=1), miner_hotkey=hotkey(77))
+    with pytest.raises(ScoringInputError, match="uid 1 appears with two hotkeys"):
+        score(replace(base, devices=(*base.devices, clash)))
+    with pytest.raises(ScoringInputError, match="appears with two uids"):
+        score(replace(base, devices=(*base.devices, replace(record(9, uid=1), uid=55))))
+    with pytest.raises(ScoringInputError, match="negative uid"):
+        score(replace(base, devices=(replace(record(9, uid=1), uid=-1, miner_hotkey=hotkey(66)),)))
+
+
+def test_hidden_jobs_follow_the_phone_across_hotkeys() -> None:
+    base = worked_inputs()
+    moved = replace(base, devices=tuple(
+        replace(d, miner_hotkey=hotkey(8), uid=8) if d.device_pub == device_pub(3) else d for d in base.devices
+    ), hidden_jobs=(*base.hidden_jobs, HiddenJobResult("ls_" + "e" * 24, device_id(3), True)))
+    rows = {m.uid: m for m in score(moved).miners}
+    assert rows[8].reliability == Fraction(10, 11) and rows[8].tests_passed == 1

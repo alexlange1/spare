@@ -1,0 +1,186 @@
+"""Hypothesis properties of score() (docs/ARCHITECTURE.md §10 "Properties", plus attack scenarios)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+from fractions import Fraction
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from spare.protocol.ledger import DemandStat, Rail
+from spare.protocol.status import PeriodVerdict, ProbeOutcome
+from spare.scoring import (
+    DeviceRecord,
+    HiddenJobResult,
+    PeriodLedger,
+    RailBurn,
+    ScoringInputs,
+    ScoringResult,
+    score,
+)
+from spare.scoring.usage import counted_rails
+
+from .builders import CUR, ECON, RAO, device_id, hotkey, lease_id, lease_leaf, probes, record, scoring_inputs, shuffled
+
+PROPS = settings(max_examples=250, deadline=None)
+
+
+def economic_view(result: ScoringResult) -> tuple:  # type: ignore[type-arg]
+    """Everything except the human-readable notes."""
+    return (result.weights, result.miners, result.u_eff, result.usage_pool_rao, result.usage_alloc_rao,
+            result.rail_scales)
+
+
+def counted_burn(inputs: ScoringInputs, unit: str) -> int:
+    rails = counted_rails(inputs.economics, inputs.dev_network)
+    return sum(getattr(b, unit) for b in inputs.burns if b.rail.value in rails)
+
+
+@PROPS
+@given(scoring_inputs())
+def test_weights_sum_to_one_or_are_absent(inputs: ScoringInputs) -> None:
+    result = score(inputs)
+    any_eligible = any(m.verified_devices > 0 for m in result.miners)
+    if not any_eligible:
+        assert result.weights is None
+        return
+    assert result.weights is not None
+    assert math.isclose(math.fsum(result.weights.values()), 1.0, rel_tol=1e-12)
+    assert all(0 < w <= 1 for w in result.weights.values())
+    assert set(result.weights) == {m.uid for m in result.miners if m.verified_devices > 0}
+    if inputs.owner_hotkey is not None:
+        assert all(m.hotkey != inputs.owner_hotkey for m in result.miners), "never pay the owner UID"
+
+
+@PROPS
+@given(scoring_inputs())
+def test_usage_allocation_is_bounded_by_burn_and_emission(inputs: ScoringInputs) -> None:
+    result = score(inputs)
+    total = sum((m.usage_alloc_rao for m in result.miners), Fraction(0))
+    bound = min(Fraction(counted_burn(inputs, "rao")), Fraction(str(ECON.u_max)) * inputs.miner_emission_rao)
+    assert result.usage_pool_rao <= bound
+    assert total <= result.usage_pool_rao
+    assert result.u_eff <= Fraction(str(ECON.u_max))
+    for m in result.miners:
+        assert 0 <= m.usage_alloc_rao <= m.usage_cap_rao or m.usage_alloc_rao == 0
+    if inputs.gateway_fraud:
+        assert total == 0
+
+
+@PROPS
+@given(scoring_inputs(), st.data())
+def test_any_coalition_gets_less_than_its_burn(inputs: ScoringInputs, data: st.DataObject) -> None:
+    """The owner makes every burn, so a coalition of the owner and any miners 'owns' all of it; its usage
+    reward is at most κ × that burn (κ = 0.95 on every rail) and so below it."""
+    result = score(inputs)
+    uids = [m.uid for m in result.miners]
+    coalition = data.draw(st.sets(st.sampled_from(uids)) if uids else st.just(set()))
+    paid = sum((m.usage_alloc_rao for m in result.miners if m.uid in coalition), Fraction(0))
+    if inputs.tao_usd_uusd is None:
+        assert paid == 0
+        return
+    burn_uusd = counted_burn(inputs, "uusd")
+    worth = paid * inputs.tao_usd_uusd / RAO
+    assert worth <= Fraction(19, 20) * burn_uusd
+    assert paid == 0 or worth < burn_uusd
+
+
+@PROPS
+@given(scoring_inputs(), st.data())
+def test_input_order_never_changes_the_result(inputs: ScoringInputs, data: st.DataObject) -> None:
+    first = score(inputs)
+    assert score(inputs) == first, "same inputs, same result"
+    assert score(shuffled(inputs, data.draw)) == first
+
+
+@PROPS
+@given(scoring_inputs(), st.data())
+def test_bad_periods_zero_only_themselves(inputs: ScoringInputs, data: st.DataObject) -> None:
+    """Making one period BAD is exactly the same as that period being GOOD but empty: its own leaves and
+    claims vanish and every other period still counts."""
+    index = data.draw(st.integers(0, len(inputs.periods) - 1))
+    target = inputs.periods[index]
+    verdict = data.draw(st.sampled_from([v for v in PeriodVerdict if v is not PeriodVerdict.GOOD]))
+
+    def with_period(p: PeriodLedger) -> ScoringInputs:
+        return replace(inputs, periods=tuple(p if i == index else q for i, q in enumerate(inputs.periods)))
+
+    bad = score(with_period(replace(target, verdict=verdict)))
+    empty = score(with_period(PeriodLedger(target.period, PeriodVerdict.GOOD)))
+    assert economic_view(bad) == economic_view(empty)
+
+
+@PROPS
+@given(scoring_inputs(), st.lists(st.tuples(st.integers(0, 8), st.booleans()), max_size=25))
+def test_unreachable_gateway_leaves_availability_unchanged(
+    inputs: ScoringInputs, extra: list[tuple[int, bool]]
+) -> None:
+    """When neither the probe link nor the relay answers, probes are UNKNOWN and are simply excluded."""
+    unknown = [p for k, (dev, avail) in enumerate(extra)
+               for p in probes(dev, [ProbeOutcome.UNKNOWN], available=avail, start=5000 + k)]
+    before = score(inputs)
+    after = score(replace(inputs, probes=(*inputs.probes, *unknown)))
+    assert after == before
+
+
+@PROPS
+@given(scoring_inputs(), st.lists(st.sampled_from([(0, 0), (1, 0), (0, 1)]), min_size=1, max_size=60))
+def test_one_renters_demand_spam_cannot_move_weights(inputs: ScoringInputs, activity: list[tuple[int, int]]) -> None:
+    """One renter hammering a class (counted at most once per class per period) leaves its dw at 1."""
+    spam = tuple(DemandStat(served_renters=s, unmet_renters=u) for s, u in activity)
+    for cls in ("pixel-8a", "pixel-9"):
+        if cls in inputs.demand:
+            continue
+        before = score(inputs)
+        after = score(replace(inputs, demand={**inputs.demand, cls: spam}))
+        assert after.demand_weights[cls] == 1
+        assert economic_view(after) == economic_view(before)
+
+
+# --- the fabricate-and-burn coalition end to end -----------------------------------------------------------
+
+AMOUNT = st.integers(1, 16_000_000)
+
+
+@PROPS
+@given(
+    fake=st.lists(AMOUNT, min_size=1, max_size=4),
+    honest=st.lists(AMOUNT, max_size=4),
+    honest_burn_share=st.fractions(min_value=0, max_value=2),
+    rail=st.sampled_from([Rail.CARD, Rail.FAKE]),
+    claim_factor=st.fractions(min_value=0, max_value=3),
+    unmet=st.integers(0, 50),
+    price=st.integers(10_000_000, 2_000_000_000),
+    emission=st.integers(10**8, 10**13),
+)
+def test_fabricated_revenue_never_pays_back_its_burn(
+    fake: list[int], honest: list[int], honest_burn_share: Fraction, rail: Rail, claim_factor: Fraction,
+    unmet: int, price: int, emission: int,
+) -> None:
+    """A miner colludes with the owner: the gateway invents leases worth X on a scarce model (high demand
+    weight), the owner burns exactly β·X for them, and honest miners rent alongside. The miner's usage
+    allocation is always worth less than β·X."""
+    beta = Fraction(str(ECON.rails[rail.value].beta))
+    x = 5 * sum(fake)
+    leaves = [lease_leaf(i + 1, period=1, uid=1, pub=1, amount=5 * a, rail=rail, cls="pixel-9")
+              for i, a in enumerate(fake)]
+    leaves += [lease_leaf(100 + i, period=1, uid=2 + i, pub=2 + i, amount=a, rail=rail) for i, a in enumerate(honest)]
+    devices: list[DeviceRecord] = [record(1, uid=1, cls="pixel-9")]
+    devices += [record(2 + i, uid=2 + i) for i in range(len(honest))]
+    passes = tuple(HiddenJobResult(lease_id(500 + i), device_id(d), True) for i, d in enumerate(range(1, 6)))
+    coalition_burn = beta * x
+    burn_uusd = int(coalition_burn) + int(beta * sum(honest) * honest_burn_share)
+    inputs = ScoringInputs(
+        economics=ECON, dev_network=True, current_attest_period=CUR, miner_emission_rao=emission,
+        tao_usd_uusd=price, devices=tuple(devices), hidden_jobs=passes,
+        periods=(PeriodLedger(1, PeriodVerdict.GOOD, tuple(leaves),
+                              {rail.value: int((x + sum(honest)) * claim_factor)}),),
+        burns=(RailBurn(rail, burn_uusd * RAO // price, burn_uusd),),
+        demand={"pixel-9": (DemandStat(served_renters=3, unmet_renters=unmet),)},
+        owner_hotkey=hotkey(999),
+    )
+    result = score(inputs)
+    paid = {m.uid: m.usage_alloc_rao for m in result.miners}[1]
+    assert paid * price / RAO <= Fraction(19, 20) * coalition_burn < coalition_burn

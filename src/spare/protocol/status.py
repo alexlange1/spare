@@ -34,6 +34,10 @@ class RejectReason(str, Enum):
     RECEIPT_SIG = "receipt_sig"
     RECEIPT_SEQ = "receipt_seq"
     RECEIPT_TIME = "receipt_time"
+    RECEIPT_BINDING = "receipt_binding"
+    RECEIPT_ROOT = "receipt_root"
+    RECEIPT_BILLED = "receipt_billed"
+    OWNER_HOTKEY = "owner_hotkey"
     OVERLAP = "overlap"
     UNKNOWN_TAG = "unknown_tag"
 
@@ -47,6 +51,7 @@ class PeriodVerdict(str, Enum):
     UNCHAINED = "unchained"
     BAD_SIG = "bad_sig"
     BAD_LEAF = "bad_leaf"
+    BAD_HEADER = "bad_header"
     FILE_UNAVAILABLE = "file_unavailable"
 
 

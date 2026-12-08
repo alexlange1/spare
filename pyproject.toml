@@ -3,7 +3,7 @@ name = "spare-subnet"
 version = "0.1.0"
 description = "Spare: a Bittensor subnet that rents verified real phones by the minute to AI agents, AI labs and app testers."
 readme = "README.md"
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11,<3.15"
 license = { text = "MIT" }
 dependencies = [
   "bittensor==11.3.8",
@@ -42,6 +42,7 @@ packages = ["src/spare"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q -m 'not localnet'"
@@ -52,7 +53,7 @@ markers = [
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC"]

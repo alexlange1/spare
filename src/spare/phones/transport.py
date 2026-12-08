@@ -26,6 +26,12 @@ from ..protocol.leases import Action, ActionResult
 from ..protocol.receipts import Receipt
 
 
+class PhoneError(RuntimeError):
+    """Base class for transport failures (adb, agent connection, simulated faults). Action-level problems are
+    returned as ``ActionResult(ok=False)`` instead; agent error responses raise
+    :class:`spare.phones.agent_client.AgentError`."""
+
+
 @dataclass(frozen=True)
 class PhoneHealth:
     online: bool
@@ -101,11 +107,13 @@ class PhoneTransport(Protocol):
         no open session. Idempotent."""
         ...
 
-    async def perform(self, action: Action) -> ActionResult:
-        """Execute one renter action inside the current session. Never raises for action errors:
-        returns ``ActionResult(ok=False, error_code=..., error=...)`` instead."""
+    async def perform(self, action: Action, timeout_s: float | None = None) -> ActionResult:
+        """Execute one renter action inside the current session within ``timeout_s`` (the gateway's
+        ``ActionCommand.timeout_ms``; None = the implementation default). Never raises for action errors:
+        returns ``ActionResult(ok=False, error_code=..., error=...)`` instead (``TIMEOUT`` on deadline)."""
         ...
 
     async def frame(self, max_size: int = 720, quality: int = 60) -> bytes:
-        """Latest screen as JPEG for live streaming (cheap, may be lower quality than a screenshot)."""
+        """Latest screen as JPEG for live streaming (cheap, may be lower quality than a screenshot). Raises
+        :class:`PhoneError` outside a session, so the owner's user 0 screen is never streamed."""
         ...

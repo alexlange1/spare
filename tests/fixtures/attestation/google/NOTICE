@@ -1,0 +1,13 @@
+Android key attestation test chains
+
+Source:   https://github.com/android/keyattestation (directory testdata/)
+Commit:   ecf7a1c042be7a5810802078729a87d195234ea1 (main, 2 Dec 2026), fetched 8 Dec 2026
+License:  Apache License 2.0 (full text in LICENSE next to this file)
+Copyright The Android Open Source Project / Google LLC
+
+Files are copied unmodified, except that "akita/sdk34/TEE_RSA_BASE+IMEI.*" is stored as
+"akita_sdk34_TEE_RSA_BASE_IMEI.*" and every path "<device>/<sdk>/<name>" is flattened to
+"<device>_<sdk>_<name>". The invalid/* chains are stored as "invalid_<name>.pem".
+
+These are public test-device chains published by Google for verifier testing. Spare uses them only as
+golden fixtures with a frozen verification time.

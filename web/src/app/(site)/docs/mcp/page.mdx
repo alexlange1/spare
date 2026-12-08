@@ -1,0 +1,83 @@
+import { ActionTable } from "@/components/docs/Reference";
+
+export const metadata = {
+  title: "MCP",
+  description: "Give any MCP client a real Android phone: server URL, setup for Claude and other agents, tools.",
+};
+
+# MCP
+
+The gateway serves an MCP server at `/mcp` over streamable HTTP. It uses the same API key as the
+[Renter API](/docs/renter-api) and the same rules: one balance, one bill, one set of leases. Every rental is a
+lease handle that you pass to each device tool, so a dropped connection never loses the phone.
+
+## Connect
+
+### Claude Code
+
+```bash
+claude mcp add --transport http spare https://<gateway>/mcp \
+  --header "Authorization: Bearer spk_…" --scope user
+```
+
+Or in a project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "spare": {
+      "type": "http",
+      "url": "https://<gateway>/mcp",
+      "headers": { "Authorization": "Bearer spk_…" }
+    }
+  }
+}
+```
+
+Claude Code does not expand environment variables in a remote server's headers, so paste the key itself.
+
+### Claude apps
+
+In Settings, open Connectors and add a custom connector with the URL `https://<gateway>/mcp`. Choose request
+headers as the authentication and set `Authorization` to `Bearer spk_…`, including the word Bearer.
+
+### Other agents
+
+Any MCP client that speaks streamable HTTP and can send a custom header works the same way: the URL above and
+`Authorization: Bearer spk_…`. Never put the key in a query string.
+
+## Tools
+
+Renting a phone costs money, so tell your agent to ask before it rents. Every tool answer ends with a line
+that shows the minutes used, the cost so far and the time left.
+
+| Tool | What it does |
+|---|---|
+| `list_devices` | Phones you can rent now, filtered by model, country and minimum Android version |
+| `rent_device` | Rent a phone for up to `max_minutes` and get a `lease_id` |
+| `get_lease` | The lease, its minutes used and its cost so far |
+| `extend_lease` | Add minutes to a running lease |
+| `release_device` | End the lease; the phone deletes your Android user |
+| `get_balance` | Your balance, what is reserved and your daily cap |
+
+Every device tool takes `lease_id` first, then the same arguments as the matching REST action:
+
+<ActionTable />
+
+## Screenshots
+
+A screenshot comes back as a JPEG of at most 1024 px on the long side, plus a text line that says how to turn
+image pixels into screen pixels. Tap and swipe always take real screen pixels. With `list_elements` you get
+refs such as `@e5`, and `tap` accepts a ref instead of coordinates.
+
+## A first session
+
+Ask your agent something like this:
+
+```text
+Rent a Pixel 8a from Spare for 10 minutes. Open https://example.com, take a screenshot,
+tell me what you see, then release the phone.
+```
+
+The agent calls `rent_device`, then `open_url`, `screenshot` and `release_device`, and you pay for the
+minutes the phone served.
