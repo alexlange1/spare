@@ -22,14 +22,40 @@ weights every 360 blocks.
 | Item | Why | Cost |
 |---|---|---|
 | Agent APK | Built on this machine on 8 Dec 2026 (`android/app/build/outputs/apk/debug/app-debug.apk`); rebuild with the command in `android/README.md` | done |
-| Two used Pixels (Pixel 7a or newer) | Real phones for the first rack. Pixels support serial ID attestation and remote key provisioning | about €150 to €200 each |
+| Two used Pixels (Pixel 7a or newer) | Real phones for the first rack. Pixels support serial ID attestation and remote key provisioning | refurbished on 8 Dec 2026: Pixel 7a from €210, Pixel 8a from €243 each |
 | New wallets, made in the macOS Terminal app | owner coldkey and hotkey, a validator, a test miner, the gateway signing key | none |
 | Test TAO | subnet registration (τ1), validator stake, miner registrations, fees | about τ10, from the testnet faucet or the hackathon organisers |
 | A small VPS and a domain | gateway with TLS, the owner's validator | about €10 a month |
-| Website deployment | the live dashboard and console | free on Vercel |
+| Website deployment | Live at https://spare-woad.vercel.app since 8 Dec 2026 (Vercel project `spare`, hidden from search engines until it has a domain; `SPARE_GATEWAY_URL` and `SPARE_VALIDATOR_URL` are set once the gateway runs) | done |
 
 Wallets that belong to other subnets stay out of all of this. Each such coldkey goes into `SPARE_FORBIDDEN_COLDKEYS` on every
 machine, so the code refuses it for every role.
+
+## Wallets (run these yourself in the macOS Terminal app)
+
+Each command shows recovery words once. Write them down on paper; nothing else should see them. Use a password
+for the owner and miner coldkeys.
+
+```bash
+btcli wallet new-coldkey --wallet-name spare-owner
+btcli wallet new-hotkey --wallet-name spare-owner --hotkey owner
+btcli wallet new-hotkey --wallet-name spare-owner --hotkey validator
+btcli wallet new-hotkey --wallet-name spare-owner --hotkey gateway
+btcli wallet new-coldkey --wallet-name spare-buyback
+btcli wallet new-coldkey --wallet-name spare-miner
+btcli wallet new-hotkey --wallet-name spare-miner --hotkey m1
+```
+
+| Wallet | Used for | Lives on |
+|---|---|---|
+| `spare-owner` coldkey | registers the subnet, sets hyperparameters, signs the trust message | your Mac only |
+| `spare-owner` / `owner` | the subnet owner hotkey | your Mac only |
+| `spare-owner` / `validator` | the owner's validator | the server |
+| `spare-owner` / `gateway` | signs the usage ledger | the server |
+| `spare-buyback` coldkey | signs the buyback burns, holds only what it burns | the server |
+| `spare-miner` coldkey and `m1` | the first test miner, next to the phones | the miner machine |
+
+The public addresses (`btcli wallet list`) are what the organisers need to send test TAO.
 
 ## Steps
 
