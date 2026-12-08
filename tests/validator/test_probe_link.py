@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 import websockets
@@ -14,13 +16,14 @@ from spare.config import SimPhoneSpec
 from spare.net.btauth import btauth_dependency, websocket_headers
 from spare.protocol.attest import NonceRequest, NonceResponse
 from spare.protocol.common import b64e
-from spare.protocol.hub import PROBE_PATH, PUBLIC_NONCE_PATH, DeviceGone
+from spare.protocol.devices import DeviceAnnouncement, ScreenInfo
+from spare.protocol.hub import MAX_DEVICES_PER_HOST, PROBE_PATH, PUBLIC_NONCE_PATH, DeviceGone, DeviceUpdate
 from spare.protocol.renter import ErrorCode
 from spare.protocol.status import ProbeOutcome
-from spare.validator.probes import ProbeTarget
+from spare.validator.probes import ProbeTarget, active_devices
 from spare.validator.service import ValidatorService
 
-from .helpers import MOCK, Miner, ProbeHost, World, eventually, make_bundle, serve
+from .helpers import MOCK, Miner, ProbeHost, World, eventually, make_bundle, serve, validator_service
 
 
 @pytest.fixture
@@ -180,7 +183,8 @@ async def test_unregistered_hotkey_is_refused(world: World, service: ValidatorSe
     assert info.value.response.status_code == 403
 
 
-@pytest.mark.parametrize("violation", ["hello_hotkey", "unannounced_bundle", "foreign_bundle", "binary", "lease"])
+@pytest.mark.parametrize("violation", ["hello_hotkey", "unannounced_bundle", "foreign_bundle", "binary", "lease",
+                                       "oversized_bundle", "too_many_devices"])
 async def test_rule_violations_close_the_link(world: World, service: ValidatorService, url: str,
                                               violation: str) -> None:
     miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=10), SimPhoneSpec(index=1, seed=11)])
@@ -202,6 +206,17 @@ async def test_rule_violations_close_the_link(world: World, service: ValidatorSe
         elif violation == "binary":
             assert host.ws is not None
             await host.ws.send(b"\x00\x01")
+        elif violation == "oversized_bundle":  # schema-valid, but no real bundle is anywhere near 128 KiB
+            bundle = await make_bundle(world, miner, miner.phones[0], period)
+            await host.push(bundle.model_copy(update={"identity_chain": [b64e(b"\x30" * 16_000)] * 8}))
+        elif violation == "too_many_devices":
+            from .helpers import announcement
+
+            junk = (await announcement(miner, miner.phones[0])).model_copy(
+                update={"identity_chain": [b64e(b"junk 0"), b64e(b"junk 1")]})
+            for i in range(MAX_DEVICES_PER_HOST - 1):  # 2 phones announced + 510 junk = 512, then one more
+                await host.send_raw(DeviceUpdate(device=junk.model_copy(update={"device_pub": f"{i:064x}"}))
+                                    .model_dump_json())
         else:
             await host.send_raw('{"type": "lease_failed", "lease_id": "ls_' + "0" * 24 + '", "error": "x"}')
     assert await host.wait_closed() == 1008
@@ -236,14 +251,108 @@ async def _gone(service: ValidatorService, device_pub: str) -> bool:
     return not service.hub.has_device(device_pub)
 
 
-async def test_device_live_on_another_link_is_refused(world: World, service: ValidatorService, url: str) -> None:
+async def test_another_miners_announcement_claims_nothing(world: World, service: ValidatorService,
+                                                          url: str) -> None:
     miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=14)])
     thief = await world.add_miner(2, [SimPhoneSpec(index=0, seed=15)])
     await _connected(world, service, url, miner)
-    from .helpers import announcement
+    from .helpers import announcement, device_pub_of
 
     stolen = await announcement(miner, miner.phones[0])
     host = ProbeHost(url, thief, service.hotkey)
     await host.connect(extra=[stolen])
-    assert await host.wait_closed() == 1008
+    await eventually(lambda: _has_all(service, world, thief))
+    assert await host.wait_closed(0.3) is None  # ignored, not punished
+    pub = await device_pub_of(miner, miner.phones[0])
+    assert service.hub.has_device(pub)
+    assert await service.hub.sign_nonce(pub, "0" * 64, 0.5, miner_hotkey=thief.hotkey) is None
     await host.close()
+
+
+def _forged(stolen: DeviceAnnouncement) -> DeviceAnnouncement:
+    """Another miner's claim on ``stolen``'s device_pub: a junk chain and a spec of its own."""
+    spec = stolen.spec.model_copy(update={"model": "Pixel 1", "model_slug": "pixel-1",
+                                          "screen": ScreenInfo(width=100, height=100, density_dpi=100)})
+    return stolen.model_copy(update={"spec": spec, "identity_chain": [b64e(b"junk 0"), b64e(b"junk 1")]})
+
+
+async def _squat_and_return(world: World, service: ValidatorService, url: str, victim: Miner, thief: Miner,
+                            period: int) -> None:
+    """The thief announces the victim's phone first; the victim comes back and keeps everything."""
+    from .helpers import announcement, device_pub_of
+
+    stolen = await announcement(victim, victim.phones[0])
+    squatter = ProbeHost(url, thief, service.hotkey, mode="garbage")
+    await squatter.connect(extra=[_forged(stolen), stolen])  # a junk chain, and the victim's chain copied
+    pub = await device_pub_of(victim, victim.phones[0])
+    await asyncio.sleep(0.2)
+    assert not service.hub.has_device(pub)
+    host = ProbeHost(url, victim, service.hotkey)
+    victim.host = host
+    await host.connect()  # never refused
+    await eventually(lambda: _live(service, pub))
+    assert not squatter.closed and not host.closed
+    assert await service.store.device_spec_json(pub, thief.hotkey) is None
+    spec = await service.store.device_spec_json(pub, victim.hotkey)
+    assert spec is not None and ScreenInfo.model_validate(json.loads(spec)["screen"]).width == 1080
+    target = await _target(service, world, victim, period)
+    row = await service.prober.probe(target)
+    assert (row.outcome, row.path) == (ProbeOutcome.OK.value, "link") and squatter.sign_requests == 0
+    verdict = (await active_devices(service.store, period))[pub]
+    assert verdict.ok and verdict.miner_hotkey == victim.hotkey
+    expected = await service.hidden_jobs._expected(pub, verdict)  # noqa: SLF001
+    assert (expected.screen.width, expected.screen.height) == (1080, 2400)
+    await squatter.close()
+    await host.close()
+
+
+async def test_a_squatter_cannot_take_a_phone_after_a_link_drop(world: World, service: ValidatorService,
+                                                                url: str) -> None:
+    victim = await world.add_miner(1, [SimPhoneSpec(index=0, seed=16)])
+    thief = await world.add_miner(2, [])
+    first = await _connected(world, service, url, victim)
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    await _target(service, world, victim, period)
+    await first.close()
+    await eventually(lambda: _no_link(service, victim))
+    await world.enter_attest_period(period + 1)
+    await _squat_and_return(world, service, url, victim, thief, period + 1)
+
+
+async def test_a_squatter_cannot_take_a_phone_after_a_validator_restart(world: World, tmp_path: Path) -> None:
+    victim = await world.add_miner(1, [SimPhoneSpec(index=0, seed=17)])
+    thief = await world.add_miner(2, [])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    for _ in range(2):  # the same state directory: the second service starts with empty link maps
+        service = validator_service(world, tmp_path / "validator")
+        await service.start()
+        try:
+            async with serve(service.app) as port:
+                url = f"ws://127.0.0.1:{port}{PROBE_PATH}"
+                await _squat_and_return(world, service, url, victim, thief, period)
+        finally:
+            await service.close()
+
+
+async def test_a_foreign_spec_never_rejects_the_owners_relayed_bundle(world: World, service: ValidatorService,
+                                                                       url: str) -> None:
+    from .helpers import announcement
+
+    victim = await world.add_miner(1, [SimPhoneSpec(index=0, seed=18)])
+    thief = await world.add_miner(2, [])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    squatter = ProbeHost(url, thief, service.hotkey)
+    stolen = await announcement(victim, victim.phones[0])
+    evil = stolen.model_copy(update={"spec": stolen.spec.model_copy(update={"model": "Evil Phone",
+                                                                            "model_slug": "evil-phone"})})
+    await squatter.connect(extra=[evil])
+    await asyncio.sleep(0.2)
+    await squatter.close()
+    bundle = await make_bundle(world, victim, victim.phones[0], period)
+    await service.bundles.submit(bundle, None, "relay")
+    await service.bundles.verify_pending()
+    (row,) = [r for r in await service.store.verdicts() if r.device_pub == bundle.device_pub]
+    assert row.ok and row.miner_hotkey == victim.hotkey

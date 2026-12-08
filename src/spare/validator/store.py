@@ -11,9 +11,10 @@ in-memory counters, so a restart (or a repeated scan) cannot double count:
 * ``device_set_commitments``  every miner's ``sd1`` commitment, with the device set once its root reproduces;
 * ``commitment_watch``        per hotkey, the block of the newest commitment already ingested;
 * ``buyback_events``          ``AddStakeBurn`` and ``GammaMinted`` events keyed by ``(block, idx)``;
-* ``devices``                 announcements received on probe links;
-* ``bundles``                 raw attestation bundles, ``bundle_verdicts`` the verdicts per ``(device_pub,
-                              attest_period)``, ``kid_bindings`` every verified ``(device_pub, device_id)``;
+* ``devices``                 announcements that proved their ``device_pub``, per ``(device_pub, miner_hotkey)``;
+* ``bundles``                 raw attestation bundles (the verification queue, pruned by period),
+                              ``bundle_verdicts`` the verdicts per ``(device_pub, attest_period, miner_hotkey)``,
+                              ``kid_bindings`` every verified ``(device_pub, device_id)``;
 * ``probes``                  liveness probes keyed by nonce;
 * ``hidden_jobs``             hidden-job leases keyed by ``lease_id`` (``LeaseClosed`` JSON, seed, outcome);
 * ``period_files``, ``period_available``, ``period_verdicts``, ``leaf_audits``, ``fraud_evidence``: the ledger
@@ -36,7 +37,7 @@ import aiosqlite
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -55,16 +56,20 @@ CREATE TABLE IF NOT EXISTS buyback_events (
     block INTEGER NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL, signer_coldkey TEXT NOT NULL,
     hotkey TEXT NOT NULL, amount_rao INTEGER NOT NULL, PRIMARY KEY (block, idx));
 CREATE TABLE IF NOT EXISTS devices (
-    device_pub TEXT PRIMARY KEY, miner_hotkey TEXT NOT NULL, spec_json TEXT NOT NULL, host_json TEXT NOT NULL,
-    updated_ms INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0);
+    device_pub TEXT NOT NULL, miner_hotkey TEXT NOT NULL, spec_json TEXT NOT NULL, host_json TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pub, miner_hotkey));
 CREATE TABLE IF NOT EXISTS bundles (
     device_pub TEXT NOT NULL, attest_period INTEGER NOT NULL, miner_hotkey TEXT NOT NULL, bundle_json TEXT NOT NULL,
-    source TEXT NOT NULL, received_ms INTEGER NOT NULL, PRIMARY KEY (device_pub, attest_period, miner_hotkey));
+    source TEXT NOT NULL, received_ms INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (device_pub, attest_period, miner_hotkey));
+CREATE INDEX IF NOT EXISTS bundles_by_hotkey ON bundles (miner_hotkey, attest_period);
 CREATE TABLE IF NOT EXISTS bundle_verdicts (
     device_pub TEXT NOT NULL, attest_period INTEGER NOT NULL, miner_hotkey TEXT NOT NULL, ok INTEGER NOT NULL,
     reasons TEXT NOT NULL, shadow_reasons TEXT NOT NULL, device_id TEXT, identity_spki TEXT, model TEXT,
     model_slug TEXT, android_release TEXT, cert_serials TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
-    verified_ms INTEGER NOT NULL, PRIMARY KEY (device_pub, attest_period, miner_hotkey));
+    verified_ms INTEGER NOT NULL, factory_batches TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (device_pub, attest_period, miner_hotkey));
+CREATE INDEX IF NOT EXISTS bundle_verdicts_by_hotkey ON bundle_verdicts (miner_hotkey, attest_period);
 CREATE TABLE IF NOT EXISTS kid_bindings (
     device_pub TEXT NOT NULL, device_id TEXT NOT NULL, first_seen_ms INTEGER NOT NULL,
     PRIMARY KEY (device_pub, device_id));
@@ -94,6 +99,20 @@ CREATE TABLE IF NOT EXISTS weight_sets (
     end_block INTEGER PRIMARY KEY, window_start INTEGER NOT NULL, window_end INTEGER NOT NULL,
     weights_json TEXT NOT NULL, success INTEGER NOT NULL, message TEXT NOT NULL, tx_block INTEGER,
     created_ms INTEGER NOT NULL);
+"""
+
+# Schema 1 -> 2: devices keyed by (device_pub, miner_hotkey), bundles.attempts, bundle_verdicts.factory_batches.
+_MIGRATE_1_TO_2 = """
+CREATE TABLE devices_v2 (
+    device_pub TEXT NOT NULL, miner_hotkey TEXT NOT NULL, spec_json TEXT NOT NULL, host_json TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pub, miner_hotkey));
+INSERT INTO devices_v2 (device_pub, miner_hotkey, spec_json, host_json, updated_ms, gone)
+    SELECT device_pub, miner_hotkey, spec_json, host_json, updated_ms, gone FROM devices;
+DROP TABLE devices;
+ALTER TABLE devices_v2 RENAME TO devices;
+ALTER TABLE bundles ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE bundle_verdicts ADD COLUMN factory_batches TEXT NOT NULL DEFAULT '[]';
+UPDATE meta SET value = '2' WHERE key = 'schema_version';
 """
 
 META_CHAIN_CURSOR = "chain_cursor"
@@ -134,6 +153,7 @@ class VerdictRow:
     android_release: str | None
     cert_serials: tuple[str, ...]
     revoked: bool
+    factory_batches: tuple[str, ...] = ()  # batch keys of the bundle's factory chains
 
 
 @dataclass(frozen=True)
@@ -219,6 +239,11 @@ class ValidatorStore:
             await db.execute("PRAGMA synchronous=NORMAL")
             await db.execute("PRAGMA foreign_keys=ON")
             await db.executescript(_SCHEMA)
+            async with db.execute("SELECT value FROM meta WHERE key = ?", (META_SCHEMA_VERSION,)) as cur:
+                row = await cur.fetchone()
+            if row is not None and row[0] == "1":
+                await db.executescript(_MIGRATE_1_TO_2)
+                logger.info("validator store migrated to schema 2", extra={"event": "store_migrated"})
             await db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                              (META_SCHEMA_VERSION, str(SCHEMA_VERSION)))
             await db.commit()
@@ -354,20 +379,33 @@ class ValidatorStore:
     # ------------------------------------------------------------------ devices and bundles
 
     async def put_device(self, device_pub: str, miner_hotkey: str, spec_json: str, host_json: str,
-                         now_ms: int) -> None:
-        await self._write(
-            "INSERT INTO devices (device_pub, miner_hotkey, spec_json, host_json, updated_ms, gone) "
-            "VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(device_pub) DO UPDATE SET miner_hotkey = excluded.miner_hotkey, "
-            "spec_json = excluded.spec_json, host_json = excluded.host_json, updated_ms = excluded.updated_ms, "
-            "gone = 0", (device_pub, miner_hotkey, spec_json, host_json, now_ms))
+                         now_ms: int) -> str | None:
+        """Upsert the announcement of ``(device_pub, miner_hotkey)``. Returns the spec it replaced (None if new)."""
+        async with self._lock:
+            db = self._conn()
+            async with db.execute("SELECT spec_json FROM devices WHERE device_pub = ? AND miner_hotkey = ?",
+                                  (device_pub, miner_hotkey)) as cursor:
+                row = await cursor.fetchone()
+            await db.execute(
+                "INSERT INTO devices (device_pub, miner_hotkey, spec_json, host_json, updated_ms, gone) "
+                "VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(device_pub, miner_hotkey) DO UPDATE SET "
+                "spec_json = excluded.spec_json, host_json = excluded.host_json, updated_ms = excluded.updated_ms, "
+                "gone = 0", (device_pub, miner_hotkey, spec_json, host_json, now_ms))
+            await db.commit()
+        return None if row is None else str(row[0])
 
     async def mark_device_gone(self, device_pub: str, miner_hotkey: str) -> None:
         await self._write("UPDATE devices SET gone = 1 WHERE device_pub = ? AND miner_hotkey = ?",
                           (device_pub, miner_hotkey))
 
-    async def device_spec_json(self, device_pub: str) -> str | None:
-        row = await self._one("SELECT spec_json FROM devices WHERE device_pub = ?", (device_pub,))
+    async def device_spec_json(self, device_pub: str, miner_hotkey: str) -> str | None:
+        row = await self._one("SELECT spec_json FROM devices WHERE device_pub = ? AND miner_hotkey = ?",
+                              (device_pub, miner_hotkey))
         return None if row is None else str(row[0])
+
+    async def prune_devices(self, updated_before_ms: int) -> int:
+        """Forget announcements not refreshed since ``updated_before_ms`` (a live phone's bundles refresh them)."""
+        return await self._write("DELETE FROM devices WHERE updated_ms < ?", (updated_before_ms,))
 
     async def put_bundle(self, device_pub: str, attest_period: int, miner_hotkey: str, bundle_json: str,
                          source: str, now_ms: int) -> bool:
@@ -379,54 +417,84 @@ class ValidatorStore:
         return changed > 0
 
     async def replace_bundle(self, device_pub: str, attest_period: int, miner_hotkey: str, bundle_json: str,
-                             source: str, now_ms: int) -> None:
-        await self._write(
-            "INSERT INTO bundles (device_pub, attest_period, miner_hotkey, bundle_json, source, received_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(device_pub, attest_period, miner_hotkey) DO UPDATE SET "
-            "bundle_json = excluded.bundle_json, source = excluded.source, received_ms = excluded.received_ms",
-            (device_pub, attest_period, miner_hotkey, bundle_json, source, now_ms))
+                             source: str, now_ms: int, *, max_attempts: int) -> bool:
+        """Replace a stored bundle unless ``max_attempts`` bundles were stored for that key. True if replaced."""
+        changed = await self._write(
+            "UPDATE bundles SET bundle_json = ?, source = ?, received_ms = ?, attempts = attempts + 1 "
+            "WHERE device_pub = ? AND attest_period = ? AND miner_hotkey = ? AND attempts < ?",
+            (bundle_json, source, now_ms, device_pub, attest_period, miner_hotkey, max_attempts))
+        return changed > 0
+
+    async def prune_bundles(self, before_period: int) -> int:
+        """Drop stored bundles of attestation periods before ``before_period`` (their verdicts stay)."""
+        return await self._write("DELETE FROM bundles WHERE attest_period < ?", (before_period,))
+
 
     async def bundle_json(self, device_pub: str, attest_period: int, miner_hotkey: str) -> str | None:
         row = await self._one("SELECT bundle_json FROM bundles WHERE device_pub = ? AND attest_period = ? AND "
                               "miner_hotkey = ?", (device_pub, attest_period, miner_hotkey))
         return None if row is None else str(row[0])
 
-    async def bundle_device_pubs(self, miner_hotkey: str, attest_period: int) -> frozenset[str]:
-        rows = await self._all("SELECT device_pub FROM bundles WHERE miner_hotkey = ? AND attest_period = ?",
-                               (miner_hotkey, attest_period))
+    async def pushed_device_pubs(self, miner_hotkey: str, attest_period: int) -> frozenset[str]:
+        """Every ``device_pub`` ``miner_hotkey`` pushed a bundle for in ``attest_period``: the stored bundles plus
+        the verdicts (a bundle of an unproven identity leaves only its rejection, and old bundles are pruned)."""
+        rows = await self._all(
+            "SELECT device_pub FROM bundles WHERE miner_hotkey = ? AND attest_period = ? "
+            "UNION SELECT device_pub FROM bundle_verdicts WHERE miner_hotkey = ? AND attest_period = ?",
+            (miner_hotkey, attest_period, miner_hotkey, attest_period))
         return frozenset(str(r[0]) for r in rows)
 
-    async def unverified_bundles(self, min_period: int) -> list[tuple[str, int, str, str]]:
-        """``(device_pub, attest_period, miner_hotkey, bundle_json)`` of stored bundles without a verdict."""
+    async def unverified_bundles(self, min_period: int, max_period: int) -> list[tuple[str, int, str]]:
+        """``(device_pub, attest_period, miner_hotkey)`` of stored bundles in ``[min_period, max_period]`` without
+        a verdict (load each with :meth:`bundle_json`)."""
         rows = await self._all(
-            "SELECT b.device_pub, b.attest_period, b.miner_hotkey, b.bundle_json FROM bundles b "
+            "SELECT b.device_pub, b.attest_period, b.miner_hotkey FROM bundles b "
             "LEFT JOIN bundle_verdicts v ON v.device_pub = b.device_pub AND v.attest_period = b.attest_period "
-            "AND v.miner_hotkey = b.miner_hotkey "
-            "WHERE v.device_pub IS NULL AND b.attest_period >= ? ORDER BY b.attest_period, b.device_pub",
-            (min_period,))
-        return [(str(d), int(p), str(h), str(j)) for d, p, h, j in rows]
+            "AND v.miner_hotkey = b.miner_hotkey WHERE v.device_pub IS NULL AND b.attest_period BETWEEN ? AND ? "
+            "ORDER BY b.attest_period, b.device_pub", (min_period, max_period))
+        return [(str(d), int(p), str(h)) for d, p, h in rows]
 
     async def put_verdict(self, row: VerdictRow, now_ms: int) -> None:
         """Upsert a verdict. An ``ok`` verdict is never replaced by a rejection of a re-sent bundle (a miner can
         only hurt itself by re-sending), but a rejection is replaced by a later ``ok``."""
         await self._write(
             "INSERT INTO bundle_verdicts (device_pub, attest_period, miner_hotkey, ok, reasons, shadow_reasons, "
-            "device_id, identity_spki, model, model_slug, android_release, cert_serials, revoked, verified_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_pub, attest_period, miner_hotkey) "
+            "device_id, identity_spki, model, model_slug, android_release, cert_serials, revoked, verified_ms, "
+            "factory_batches) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(device_pub, attest_period, miner_hotkey) "
             "DO UPDATE SET ok = excluded.ok, reasons = excluded.reasons, "
             "shadow_reasons = excluded.shadow_reasons, device_id = excluded.device_id, "
             "identity_spki = excluded.identity_spki, model = excluded.model, model_slug = excluded.model_slug, "
             "android_release = excluded.android_release, cert_serials = excluded.cert_serials, "
-            "revoked = excluded.revoked, verified_ms = excluded.verified_ms WHERE bundle_verdicts.ok = 0",
+            "revoked = excluded.revoked, verified_ms = excluded.verified_ms, "
+            "factory_batches = excluded.factory_batches WHERE bundle_verdicts.ok = 0",
             (row.device_pub, row.attest_period, row.miner_hotkey, int(row.ok), json.dumps(list(row.reasons)),
              json.dumps(list(row.shadow_reasons)), row.device_id,
              None if row.identity_spki is None else row.identity_spki.hex(), row.model, row.model_slug,
-             row.android_release, json.dumps(list(row.cert_serials)), int(row.revoked), now_ms))
+             row.android_release, json.dumps(list(row.cert_serials)), int(row.revoked), now_ms,
+             json.dumps(list(row.factory_batches))))
 
     async def delete_verdict(self, device_pub: str, attest_period: int, miner_hotkey: str) -> None:
         """Drop a rejection so a re-sent bundle is verified again (``ok`` verdicts are never deleted)."""
         await self._write("DELETE FROM bundle_verdicts WHERE device_pub = ? AND attest_period = ? AND "
                           "miner_hotkey = ? AND ok = 0", (device_pub, attest_period, miner_hotkey))
+
+    async def forget_rejections(self, device_pub: str, miner_hotkey: str, min_period: int) -> int:
+        """Drop the rejections of ``(device_pub, miner_hotkey)`` from ``min_period`` on (their stored bundles are
+        verified again). Returns how many."""
+        return await self._write("DELETE FROM bundle_verdicts WHERE device_pub = ? AND miner_hotkey = ? AND "
+                                 "attest_period >= ? AND ok = 0", (device_pub, miner_hotkey, min_period))
+
+    async def forget_rejections_for(self, reasons: Sequence[str], min_period: int) -> int:
+        """Drop every rejection from ``min_period`` on whose reasons are exactly ``reasons``. Returns how many."""
+        return await self._write("DELETE FROM bundle_verdicts WHERE reasons = ? AND attest_period >= ? AND ok = 0",
+                                 (json.dumps(list(reasons)), min_period))
+
+    async def has_verdict(self, device_pub: str, attest_period: int, miner_hotkey: str, *, ok: bool = False) -> bool:
+        """True if a verdict (an ``ok`` one, with ``ok``) exists for that key."""
+        row = await self._one("SELECT 1 FROM bundle_verdicts WHERE device_pub = ? AND attest_period = ? AND "
+                              "miner_hotkey = ? AND ok >= ?", (device_pub, attest_period, miner_hotkey, int(ok)))
+        return row is not None
 
     async def mark_revoked(self, device_pub: str, attest_period: int, miner_hotkey: str) -> None:
         await self._write("UPDATE bundle_verdicts SET revoked = 1 WHERE device_pub = ? AND attest_period = ? AND "
@@ -434,8 +502,8 @@ class ValidatorStore:
 
     async def verdicts(self, *, min_period: int = 0, max_period: int | None = None) -> list[VerdictRow]:
         sql = ("SELECT device_pub, attest_period, miner_hotkey, ok, reasons, shadow_reasons, device_id, "
-               "identity_spki, model, model_slug, android_release, cert_serials, revoked FROM bundle_verdicts "
-               "WHERE attest_period >= ?")
+               "identity_spki, model, model_slug, android_release, cert_serials, revoked, factory_batches "
+               "FROM bundle_verdicts WHERE attest_period >= ?")
         params: list[Any] = [min_period]
         if max_period is not None:
             sql += " AND attest_period <= ?"
@@ -595,9 +663,11 @@ class ValidatorStore:
 
 
 def _verdict_row(row: tuple[Any, ...]) -> VerdictRow:
-    (device_pub, period, hotkey, ok, reasons, shadow, device_id, spki, model, slug, release, serials, revoked) = row
+    (device_pub, period, hotkey, ok, reasons, shadow, device_id, spki, model, slug, release, serials, revoked,
+     batches) = row
     return VerdictRow(
         device_pub=str(device_pub), attest_period=int(period), miner_hotkey=str(hotkey), ok=bool(ok),
         reasons=tuple(json.loads(reasons)), shadow_reasons=tuple(json.loads(shadow)), device_id=device_id,
         identity_spki=None if spki is None else bytes.fromhex(spki), model=model, model_slug=slug,
-        android_release=release, cert_serials=tuple(json.loads(serials)), revoked=bool(revoked))
+        android_release=release, cert_serials=tuple(json.loads(serials)), revoked=bool(revoked),
+        factory_batches=tuple(json.loads(batches)))

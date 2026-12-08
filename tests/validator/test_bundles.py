@@ -166,3 +166,24 @@ async def test_kid_conflict_rejects_both_identities(world: World, service: Valid
     result = dedupe(records, (), period, bindings)
     assert result.eligible == frozenset()
     assert RejectReason.KID_CONFLICT in result.reasons[bundle.device_pub]
+
+
+async def test_junk_for_an_abandoned_device_pub_plants_no_kid_conflict(world: World,
+                                                                       service: ValidatorService) -> None:
+    owner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=11)])
+    stranger = await world.add_miner(2, [SimPhoneSpec(index=0, seed=12)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    bundle = await make_bundle(world, owner, owner.phones[0], period)
+    await _admit(world, service, bundle)
+    device_id = (await _verdict(service, bundle.device_pub, period)).device_id
+    abandoned = "ab" * 32  # the phone's device_pub before it re-enrolled, long out of the verdict history
+    await service.store.put_kid_binding(abandoned, device_id, 0)
+    junk = await make_bundle(world, stranger, stranger.phones[0], period)
+    await service.bundles.submit(junk.model_copy(update={"device_pub": abandoned}), None, "probe")
+    assert not (await _verdict(service, abandoned, period)).ok  # the stranger's rejected record exists
+    metagraph = await world.chain.metagraph(world.netuid)
+    records = device_records(await service.store.verdicts(), metagraph, period)
+    bindings = [KidBinding(p, i) for p, i in await service.store.kid_bindings()]
+    result = dedupe(records, (), period, bindings)
+    assert result.eligible == {bundle.device_pub}

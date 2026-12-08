@@ -126,7 +126,7 @@ async def _six(validator: RunningValidator) -> list | None:
     candidates = await service.hidden_jobs.candidates()
     if len(candidates) != 6:
         return None
-    specs = [await service.store.device_spec_json(pub) for pub, _ in candidates]
+    specs = [await service.store.device_spec_json(pub, verdict.miner_hotkey) for pub, verdict in candidates]
     return candidates if all(specs) else None
 
 

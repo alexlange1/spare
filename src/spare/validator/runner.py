@@ -7,6 +7,10 @@ validators read identical state. :class:`WeightRunner` assembles :class:`~spare.
 store's tables only (never from in-memory counters), calls :func:`spare.scoring.score`, and every
 ``weights_interval_blocks`` sets the weights on chain with the configured ``version_key``. Each attempt is
 persisted, and the last status document is kept for ``GET /v1/status``.
+
+Factory fan-out (shadow only): a factory (keybox) batch key behind more than ``ValidatorConfig.factory_fanout_max``
+phones of one hotkey, or under several hotkeys, gives its phones the shadow reason ``factory_fanout`` (a leaked
+keybox mints any number of phones); the status document lists the batch keys with their counts.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from ..config import Settings
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO
 from ..protocol.ledger import DemandStat, PeriodFile, PeriodHeader, Rail
-from ..protocol.status import PeriodVerdict, ProbeOutcome, RejectReason, ValidatorStatus
+from ..protocol.status import FactoryBatch, PeriodVerdict, ProbeOutcome, RejectReason, ValidatorStatus
 from ..scoring import (
     DeviceRecord,
     HiddenJobResult,
@@ -49,6 +53,7 @@ RELIABILITY_LOOKBACK_WINDOWS = 7  # hidden jobs from the last 7 windows count fo
 DEVICE_HISTORY_PERIODS = 64  # attestation periods of verdict history read for keeper runs
 GAMMA_UNITS_PER_UUSD = 1_000  # 10^9 gamma units per USD
 UNVERIFIED_ID_PREFIX = "unverified:"
+MAX_STATUS_BATCHES = 100  # factory batch keys listed in the status document
 WEIGHT_SETS = METRICS.counter("spare_validator_weight_sets_total", "Weight-setting attempts by result.", ("result",))
 U_EFF = METRICS.gauge("spare_validator_u_eff", "Share of miner emission paid as usage in the last scoring round.")
 
@@ -74,6 +79,7 @@ class Round:
     inputs: ScoringInputs
     result: ScoringResult
     buybacks_rao: int
+    factory_batches: tuple[FactoryBatch, ...] = ()
 
 
 def version_string(version_key: int) -> str:
@@ -100,14 +106,31 @@ def realized_emission_rao(snapshots: Sequence[SnapshotRow], start_block: int, en
     return math.floor(total)
 
 
-def device_records(rows: Sequence[VerdictRow], metagraph: MetagraphView, current_attest_period: int
-                   ) -> tuple[DeviceRecord, ...]:
+def factory_batches(rows: Sequence[VerdictRow], max_per_hotkey: int) -> tuple[FactoryBatch, ...]:
+    """The factory batch keys behind the ``ok`` verdicts in ``rows``, with the phones and hotkeys each one backs.
+    A batch key behind more than ``max_per_hotkey`` ``device_id`` s of one hotkey, or under several hotkeys, is
+    flagged. Flagged first, then by phone count."""
+    ids: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))  # batch -> hotkey -> device_ids
+    for row in rows:
+        if row.ok and row.device_id is not None:
+            for batch in row.factory_batches:
+                ids[batch][row.miner_hotkey].add(row.device_id)
+    batches = [FactoryBatch(batch=batch, device_ids=len(set().union(*by_hotkey.values())), hotkeys=len(by_hotkey),
+                            flagged=len(by_hotkey) > 1 or max(map(len, by_hotkey.values())) > max_per_hotkey)
+               for batch, by_hotkey in ids.items()]
+    batches.sort(key=lambda b: (not b.flagged, -b.device_ids, b.batch))
+    return tuple(batches)
+
+
+def device_records(rows: Sequence[VerdictRow], metagraph: MetagraphView, current_attest_period: int, *,
+                   flagged_batches: frozenset[str] = frozenset()) -> tuple[DeviceRecord, ...]:
     """One :class:`DeviceRecord` per recently seen ``device_pub`` from its verdict history.
 
     The hotkey is the one with the newest ``ok`` verdict (a ``K_id`` is bound to one hotkey by its enrollment
     challenge). Standing reasons: ``REVOKED`` once a verified certificate shows up on the status list, and the
-    reasons of a rejected bundle newer than the newest ``ok`` one. Devices never verified are reported with a
-    placeholder ``device_id`` (they are never eligible). Devices whose hotkey holds no UID are left out.
+    reasons of a rejected bundle newer than the newest ``ok`` one. A device whose newest ``ok`` bundle hangs off
+    one of ``flagged_batches`` gets the shadow reason ``FACTORY_FANOUT``. Devices never verified are reported with
+    a placeholder ``device_id`` (they are never eligible). Devices whose hotkey holds no UID are left out.
     """
     by_pub: dict[str, list[VerdictRow]] = defaultdict(list)
     for row in rows:
@@ -117,13 +140,14 @@ def device_records(rows: Sequence[VerdictRow], metagraph: MetagraphView, current
     for device_pub, history in sorted(by_pub.items()):
         if max(r.attest_period for r in history) < current_attest_period - 1:
             continue
-        record = _device_record(device_pub, history, metagraph)
+        record = _device_record(device_pub, history, metagraph, flagged_batches)
         if record is not None:
             records.append(record)
     return tuple(records)
 
 
-def _device_record(device_pub: str, history: list[VerdictRow], metagraph: MetagraphView) -> DeviceRecord | None:
+def _device_record(device_pub: str, history: list[VerdictRow], metagraph: MetagraphView,
+                   flagged_batches: frozenset[str]) -> DeviceRecord | None:
     ok_rows = [r for r in history if r.ok and r.device_id is not None]
     if ok_rows:
         newest_ok = max(ok_rows, key=lambda r: r.attest_period)
@@ -139,6 +163,8 @@ def _device_record(device_pub: str, history: list[VerdictRow], metagraph: Metagr
         verified = frozenset(r.attest_period for r in mine if r.ok and not r.revoked)
         demand_class = newest_ok.model_slug or "unknown"
         shadow = {reason for r in mine for reason in _reasons(r.shadow_reasons)}
+        if flagged_batches.intersection(newest_ok.factory_batches):
+            shadow.add(RejectReason.FACTORY_FANOUT)
     else:
         newest = max(history, key=lambda r: (r.attest_period, r.miner_hotkey))
         hotkey, device_id, verified = newest.miner_hotkey, UNVERIFIED_ID_PREFIX + device_pub, frozenset()
@@ -203,12 +229,15 @@ class WeightRunner:
 
     # ------------------------------------------------------------------ inputs
 
-    async def build_inputs(self, window: ScoringWindow) -> tuple[ScoringInputs, int]:
-        """Scoring inputs for ``window`` from the store and pinned chain reads; also the counted buyback rao."""
+    async def build_inputs(self, window: ScoringWindow) -> tuple[ScoringInputs, int, tuple[FactoryBatch, ...]]:
+        """Scoring inputs for ``window`` from the store and pinned chain reads; also the counted buyback rao and
+        the factory batch keys behind the window's devices."""
         metagraph = await self._chain.metagraph(self._settings.netuid, window.end_block)
         rows = await self._store.verdicts(min_period=max(0, window.current_attest_period - DEVICE_HISTORY_PERIODS),
                                           max_period=window.current_attest_period)
-        devices = device_records(rows, metagraph, window.current_attest_period)
+        batches = factory_batches(rows, self._settings.validator.factory_fanout_max)
+        devices = device_records(rows, metagraph, window.current_attest_period,
+                                 flagged_batches=frozenset(b.batch for b in batches if b.flagged))
         periods, headers = await self._periods(window)
         snapshots = await self._snapshots(window)
         tao_usd = snapshots[-1].tao_usd_uusd if snapshots and snapshots[-1].block == window.end_block else None
@@ -223,7 +252,7 @@ class WeightRunner:
             hidden_jobs=await self._hidden_jobs(window), probes=await self._probes(window), periods=periods,
             burns=burns, demand=self._demand(headers, periods), owner_hotkey=metagraph.owner_hotkey,
             gateway_fraud=await self._gateway_fraud(window))
-        return inputs, buyback_rao
+        return inputs, buyback_rao, batches
 
     async def _snapshots(self, window: ScoringWindow) -> list[SnapshotRow]:
         netuid = self._settings.netuid
@@ -321,9 +350,9 @@ class WeightRunner:
         window = await self.window()
         if window is None:
             return None
-        inputs, buyback_rao = await self.build_inputs(window)
+        inputs, buyback_rao, batches = await self.build_inputs(window)
         result = score(inputs)
-        self.last_round = Round(window, inputs, result, buyback_rao)
+        self.last_round = Round(window, inputs, result, buyback_rao, batches)
         U_EFF.set(float(result.u_eff))
         await self._store.set_meta(META_LAST_STATUS, (await self.status()).model_dump_json())
         return self.last_round
@@ -396,7 +425,8 @@ class WeightRunner:
             window_start_period=current.window.first_period if current else None,
             window_end_period=current.window.last_period if current else None,
             gateway_reachable=self._gateway_reachable(), gateway_fraud=fraud, periods=verdicts,
-            buybacks_rao=buybacks, emission_rao=emission, u_eff=u_eff, miners=miners)
+            buybacks_rao=buybacks, emission_rao=emission, u_eff=u_eff, miners=miners,
+            factory_batches=list(current.factory_batches[:MAX_STATUS_BATCHES]) if current is not None else [])
 
 
 def _uusd(rao: int, tao_usd: int | None) -> int:

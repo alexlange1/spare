@@ -63,7 +63,7 @@ class DeviceSetResolver:
 
     async def _candidates(self, row: DeviceSetRow) -> list[frozenset[str]]:
         """Device sets to try: every bundle the miner pushed for the period, then only the verified ones."""
-        pushed = await self._store.bundle_device_pubs(row.miner_hotkey, row.attest_period)
+        pushed = await self._store.pushed_device_pubs(row.miner_hotkey, row.attest_period)
         verified = frozenset(
             v.device_pub for v in await self._store.verdicts(min_period=row.attest_period, max_period=row.attest_period)
             if v.ok and v.miner_hotkey == row.miner_hotkey)

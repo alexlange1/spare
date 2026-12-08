@@ -4,7 +4,8 @@ Every ``probe_interval`` each device with a verified bundle for the current or p
 a fresh random nonce that its ``K_id`` must sign over :func:`spare.protocol.attest.nonce_preimage`. Paths, in
 order, until one answers:
 
-1. the miner's probe link to this validator (``SignNonce`` / ``NonceSigned``);
+1. the miner's probe link to this validator (``SignNonce`` / ``NonceSigned``), only the link of the hotkey whose
+   verified bundle is being tested and only if that link proved the phone (a squatter never receives the nonce);
 2. the gateway relay ``POST /v1/relay/nonce`` (btauth, validator permit);
 3. the miner's optional public endpoint from its on-chain axon (btauth, receiver = miner hotkey,
    :data:`~spare.protocol.hub.PUBLIC_NONCE_PATH`).
@@ -170,7 +171,8 @@ class Prober:
 
     async def _via_link(self, target: ProbeTarget, nonce: str) -> bytes | _Reach:
         try:
-            answer = await self._hub.sign_nonce(target.device_pub, nonce, self._timeout_s)
+            answer = await self._hub.sign_nonce(target.device_pub, nonce, self._timeout_s,
+                                                miner_hotkey=target.miner_hotkey)
         except TimeoutError:
             return _Reach.TIMEOUT
         if answer is None:

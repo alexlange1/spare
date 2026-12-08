@@ -11,7 +11,9 @@ deterministically from chain data, never by who was seen first:
 3. then the lowest UID, then the lowest ``device_pub`` (a total order, so ties cannot depend on input order).
 
 ``KID_CONFLICT``: one ``K_id`` (one ``device_pub``) seen with two ``device_id``s. Both identities are
-rejected: every device with that ``device_pub`` and every device carrying either ``device_id``.
+rejected: every device with that ``device_pub`` and every device carrying either ``device_id``. Only verified
+records take part: a record that never verified carries a placeholder ``device_id``, and anyone can make one
+appear by pushing junk for an abandoned ``device_pub``.
 """
 
 from __future__ import annotations
@@ -54,12 +56,13 @@ def kid_conflicts(
 ) -> tuple[frozenset[str], frozenset[str]]:
     """Return ``(conflicted device_pubs, device_ids involved in a conflict)``.
 
-    A ``device_pub`` is conflicted when the current records and the historic bindings together pair it
-    with more than one ``device_id``.
+    A ``device_pub`` is conflicted when the verified current records (those with a verified attestation period)
+    and the historic bindings together pair it with more than one ``device_id``.
     """
     ids_by_pub: dict[str, set[str]] = defaultdict(set)
     for d in devices:
-        ids_by_pub[d.device_pub].add(d.device_id)
+        if d.verified_attest_periods:
+            ids_by_pub[d.device_pub].add(d.device_id)
     for b in bindings:
         ids_by_pub[b.device_pub].add(b.device_id)
     bad_pubs = {pub for pub, ids in ids_by_pub.items() if len(ids) > 1}

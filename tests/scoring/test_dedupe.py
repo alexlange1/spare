@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -98,6 +100,19 @@ def test_kid_conflicts_helper() -> None:
     assert bad_pubs == {device_pub(1)}
     assert bad_ids == {device_id(1), device_id(5)}
     assert kid_conflicts([record(1, uid=1)], [KidBinding(device_pub(1), device_id(1))]) == (frozenset(), frozenset())
+
+
+def test_a_never_verified_placeholder_plants_no_kid_conflict() -> None:
+    # The phone re-enrolled long ago: device_pub 1 (old K_id) and device_pub 2 (its K_id now) are bound to device_id 7.
+    # A stranger pushes junk for the abandoned device_pub 1: a record with a placeholder id and no verified period.
+    placeholder = record(1, uid=9, periods=frozenset(), reasons=(RejectReason.BAD_CHAIN,))
+    placeholder = replace(placeholder, device_id="unverified:" + device_pub(1))
+    current = record(2, uid=2, dev_id=7)
+    bindings = [KidBinding(device_pub(1), device_id(7)), KidBinding(device_pub(2), device_id(7))]
+    result = dedupe([placeholder, current], [], CUR, bindings)
+    assert result.eligible == {device_pub(2)}
+    assert result.reasons[device_pub(1)] == (RejectReason.BAD_CHAIN, RejectReason.STALE_BUNDLE)
+    assert kid_conflicts([placeholder, current], bindings) == (frozenset(), frozenset())
 
 
 @settings(max_examples=150)

@@ -31,7 +31,7 @@ async def test_buybacks_count_only_the_buyback_coldkey_and_gamma(world: World, s
     await service.ledger.check_once()
     window = await service.runner.window()
     assert window is not None
-    inputs, counted = await service.runner.build_inputs(window)
+    inputs, counted, _batches = await service.runner.build_inputs(window)
     burns = {b.rail: b for b in inputs.burns}
     assert burns[Rail.CARD].rao == 2 * TAO and burns[Rail.CARD].uusd == 2 * TAO_USD_UUSD
     assert burns[Rail.GAMMA].rao == 3 * TAO

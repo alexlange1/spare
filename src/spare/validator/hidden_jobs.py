@@ -205,7 +205,7 @@ class HiddenJobRunner:
         return await self._record(lease, verdict, seed, outcome, reason, closed, started_ms)
 
     async def _expected(self, device_pub: str, verdict: VerdictRow) -> _Expected:
-        spec_json = await self._store.device_spec_json(device_pub)
+        spec_json = await self._store.device_spec_json(device_pub, verdict.miner_hotkey)
         spec = DeviceSpec.model_validate_json(spec_json) if spec_json else None
         if spec is None or verdict.model is None or verdict.android_release is None:
             raise JobAborted("device facts unknown")

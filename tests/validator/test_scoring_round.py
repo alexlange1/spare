@@ -26,8 +26,9 @@ async def _push(world: World, service: ValidatorService, miner: Miner, period: i
         await miner.host.push(bundle)
         pubs.append(bundle.device_pub)
 
-        async def stored(b=bundle) -> bool:  # noqa: ANN001
-            return await service.store.bundle_json(b.device_pub, b.attest_period, b.miner_hotkey) is not None
+        async def stored(b=bundle) -> bool:  # noqa: ANN001 - queued, or (an unproven identity) rejected at once
+            key = (b.device_pub, b.attest_period, b.miner_hotkey)
+            return await service.store.bundle_json(*key) is not None or await service.store.has_verdict(*key)
 
         await eventually(stored)
     return pubs

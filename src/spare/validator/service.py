@@ -50,6 +50,7 @@ STORE_FILE = "validator.sqlite3"
 API_KEY_FILE = "renter_api_key"
 STATUS_LIST_REFRESH_S = 3600.0
 RELAY_BUNDLES_S = 60.0
+DEVICE_TTL_PERIODS = 3  # announcements not refreshed for this many attestation periods are forgotten
 
 
 class ValidatorStartupError(RuntimeError):
@@ -123,7 +124,9 @@ class ValidatorService:
         self.metagraph = MetagraphCache(self.chain, settings.netuid)
         self.gateway = GatewayClient(settings.gateway_url, relay_signer=self.signer,
                                      gateway_hotkey=self._gateway_hotkey, transport=self.options.gateway_transport)
-        self.bundles = BundleService(self.store, self.chain, config=self.config, status=self.status_list)
+        self.bundles = BundleService(
+            self.store, self.chain, config=self.config, status=self.status_list,
+            device_ttl_ms=int(DEVICE_TTL_PERIODS * timing.attest_period_blocks * block_s * 1000))
         self.hub = ProbeHub(validator_hotkey=self.hotkey, netuid=settings.netuid, on_bundle=self.bundles.submit,
                             on_announce=self.bundles.announce, on_gone=self.bundles.gone, ping_s=timing.hub_ping_s)
         self.devicesets = DeviceSetResolver(self.store, attest_period_blocks=timing.attest_period_blocks)

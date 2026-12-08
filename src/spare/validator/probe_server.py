@@ -8,11 +8,17 @@ the subnet are accepted. The validator greets with :class:`ProbeWelcome`, then r
 Rules enforced on every socket (a violation closes it with 1008 and is logged as a host fault):
 
 * the first message is ``Hello`` and ``Hello.miner_hotkey`` is the btauth signer;
-* every announcement and bundle names that hotkey and a ``device_pub`` announced on this socket;
-* a ``device_pub`` live on another miner's socket cannot be announced here;
+* every announcement and bundle names that hotkey and a ``device_pub`` announced on this socket, and at most
+  ``MAX_DEVICES_PER_HOST`` are announced at once;
+* ``Hello``, ``DeviceUpdate`` and ``BundlePush`` stay within their size caps (:mod:`spare.protocol.hub`);
 * only host-to-validator message types are accepted, text frames only.
 
-A new socket from the same hotkey replaces the old one (host reconnects).
+A link **owns** a ``device_pub`` only if its announcement proves it (the announce handler checks the identity chain
+for the link's hotkey, :func:`~spare.attestation.bundle.proves_ownership`). An announcement that proves nothing is
+logged and kept for that link alone (its bundles are still taken and rejected); it never blocks or redirects the
+owner, and it never closes the socket. Nonces go to the link of the hotkey whose verified bundle the probe tests,
+and only if that link owns the phone. A new socket from the same hotkey replaces the old one (host reconnects).
+Bundle handling never closes a socket on an internal error: the bundle is dropped and logged.
 """
 
 from __future__ import annotations
@@ -34,6 +40,10 @@ from ..protocol.attest import AttestationBundle
 from ..protocol.common import b64d
 from ..protocol.devices import DeviceAnnouncement
 from ..protocol.hub import (
+    MAX_BUNDLE_PUSH_BYTES,
+    MAX_DEVICE_UPDATE_BYTES,
+    MAX_DEVICES_PER_HOST,
+    MAX_HELLO_BYTES,
     PROBE_PATH,
     BundlePush,
     DeviceGone,
@@ -51,15 +61,18 @@ logger = logging.getLogger(__name__)
 
 _HOST_MESSAGE = TypeAdapter(HostMessage)
 _PROBE_TYPES = (Hello, DeviceUpdate, DeviceGone, BundlePush, NonceSigned, Pong)
-MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+_MAX_BYTES: dict[type, int] = {DeviceUpdate: MAX_DEVICE_UPDATE_BYTES, BundlePush: MAX_BUNDLE_PUSH_BYTES}
+MAX_MESSAGE_BYTES = MAX_HELLO_BYTES
 HELLO_TIMEOUT_S = 10.0
 
 LINKS = METRICS.gauge("spare_validator_probe_links", "Miner hosts connected on the probe link.")
 VIOLATIONS = METRICS.counter("spare_validator_probe_violations_total", "Probe-link sockets closed for a rule "
                              "violation.", ("reason",))
+UNPROVEN = METRICS.counter("spare_validator_unproven_announcements_total",
+                           "Announcements whose identity chain does not prove their device_pub.")
 
 BundleHandler = Callable[[AttestationBundle, DeviceAnnouncement | None, str], Awaitable[None]]
-AnnounceHandler = Callable[[str, DeviceAnnouncement], Awaitable[None]]
+AnnounceHandler = Callable[[str, DeviceAnnouncement], Awaitable[bool]]  # True: the announcement proves ownership
 GoneHandler = Callable[[str, str], Awaitable[None]]
 
 
@@ -79,7 +92,8 @@ class NonceAnswer:
 class _Link:
     hotkey: str
     websocket: WebSocket
-    devices: dict[str, DeviceAnnouncement] = field(default_factory=dict)
+    devices: dict[str, DeviceAnnouncement] = field(default_factory=dict)  # announced here (proven or not)
+    owned: set[str] = field(default_factory=set)  # announced here with a proof of ownership
     pending: dict[str, tuple[str, str, asyncio.Future[NonceSigned]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
@@ -90,7 +104,7 @@ class _Link:
 
 
 class ProbeHub:
-    """Live probe links by miner hotkey and by announced device."""
+    """Live probe links by miner hotkey, with the phones each one owns."""
 
     def __init__(self, *, validator_hotkey: str, netuid: int, on_bundle: BundleHandler,
                  on_announce: AnnounceHandler, on_gone: GoneHandler, ping_s: float) -> None:
@@ -101,7 +115,6 @@ class ProbeHub:
         self._on_gone = on_gone
         self._ping_s = ping_s
         self._links: dict[str, _Link] = {}
-        self._device_owner: dict[str, str] = {}
 
     # ------------------------------------------------------------------ queries
 
@@ -109,24 +122,21 @@ class ProbeHub:
         return sorted(self._links)
 
     def has_device(self, device_pub: str) -> bool:
-        return device_pub in self._device_owner
+        """True if a live link owns ``device_pub``."""
+        return any(device_pub in link.owned for link in self._links.values())
 
-    def announcement(self, device_pub: str) -> DeviceAnnouncement | None:
-        hotkey = self._device_owner.get(device_pub)
-        link = self._links.get(hotkey) if hotkey else None
-        return link.devices.get(device_pub) if link else None
+    async def sign_nonce(self, device_pub: str, nonce: str, timeout_s: float, *,
+                         miner_hotkey: str) -> NonceAnswer | None:
+        """Ask ``miner_hotkey``'s host to have its phone ``device_pub`` sign ``nonce``.
 
-    async def sign_nonce(self, device_pub: str, nonce: str, timeout_s: float) -> NonceAnswer | None:
-        """Ask the host serving ``device_pub`` to have the phone sign ``nonce``.
-
-        Returns None when no live link serves the device, a :class:`NonceAnswer` otherwise.
+        Returns None when that hotkey has no live link or its link does not own the device, a
+        :class:`NonceAnswer` otherwise.
 
         Raises:
             TimeoutError: the host did not answer within ``timeout_s``.
         """
-        hotkey = self._device_owner.get(device_pub)
-        link = self._links.get(hotkey) if hotkey else None
-        if link is None or link.closed:
+        link = self._links.get(miner_hotkey)
+        if link is None or link.closed or device_pub not in link.owned:
             return None
         req_id = secrets.token_hex(8)
         future: asyncio.Future[NonceSigned] = asyncio.get_running_loop().create_future()
@@ -206,6 +216,8 @@ class ProbeHub:
             raise ProbeViolation(f"bad message: {exc.errors()[0]['msg']}") from None
         if not isinstance(parsed, _PROBE_TYPES):
             raise ProbeViolation(f"message type {parsed.type} is not allowed on the probe link")
+        if len(text) > _MAX_BYTES.get(type(parsed), MAX_MESSAGE_BYTES):
+            raise ProbeViolation(f"{parsed.type} too large")
         return parsed
 
     async def _attach(self, link: _Link, hello: Hello) -> None:
@@ -231,20 +243,28 @@ class ProbeHub:
             if not future.done():
                 future.set_exception(ConnectionError("probe link closed"))
         link.pending.clear()
-        for device_pub in list(link.devices):
-            if self._device_owner.get(device_pub) == link.hotkey:
-                del self._device_owner[device_pub]
         if self._links.get(link.hotkey) is link:
             del self._links[link.hotkey]
         LINKS.set(len(self._links))
 
     async def _announce(self, link: _Link, announcement: DeviceAnnouncement) -> None:
-        owner = self._device_owner.get(announcement.device_pub)
-        if owner is not None and owner != link.hotkey:
-            raise ProbeViolation("device is live on another miner's probe link")
-        link.devices[announcement.device_pub] = announcement
-        self._device_owner[announcement.device_pub] = link.hotkey
-        await self._on_announce(link.hotkey, announcement)
+        pub = announcement.device_pub
+        if pub not in link.devices and len(link.devices) >= MAX_DEVICES_PER_HOST:
+            raise ProbeViolation(f"more than {MAX_DEVICES_PER_HOST} devices on one link")
+        link.devices[pub] = announcement
+        try:
+            proven = await self._on_announce(link.hotkey, announcement)
+        except Exception:  # never let a handler defect close the link
+            logger.exception("announcement failed", extra={"miner_hotkey": link.hotkey, "device_pub": pub})
+            proven = False
+        if proven:
+            link.owned.add(pub)
+            return
+        link.owned.discard(pub)
+        UNPROVEN.inc()
+        logger.warning("host fault: announcement does not prove its device_pub", extra={
+            "event": "host_fault", "miner_hotkey": link.hotkey, "device_pub": pub,
+            "reason": "unproven_announcement"})
 
     async def _dispatch(self, link: _Link,
                         message: Hello | DeviceUpdate | DeviceGone | BundlePush | NonceSigned | Pong) -> None:
@@ -253,14 +273,18 @@ class ProbeHub:
                 await self._announce(link, announcement)
             case DeviceGone(device_pub=device_pub):
                 if link.devices.pop(device_pub, None) is not None:
-                    self._device_owner.pop(device_pub, None)
+                    link.owned.discard(device_pub)
                     await self._on_gone(link.hotkey, device_pub)
             case BundlePush(bundle=bundle):
                 if bundle.miner_hotkey != link.hotkey:
                     raise ProbeViolation("bundle names another miner hotkey")
                 if bundle.device_pub not in link.devices:
                     raise ProbeViolation("bundle for a device not announced on this socket")
-                await self._on_bundle(bundle, link.devices[bundle.device_pub], "probe")
+                try:
+                    await self._on_bundle(bundle, link.devices[bundle.device_pub], "probe")
+                except Exception:  # the bundle is dropped; the link and its other phones stay up
+                    logger.exception("bundle handling failed", extra={"miner_hotkey": link.hotkey,
+                                                                      "device_pub": bundle.device_pub})
             case NonceSigned():
                 self._resolve(link, message)
             case Hello():
