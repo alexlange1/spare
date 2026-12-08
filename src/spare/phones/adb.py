@@ -13,7 +13,9 @@ longer reports drops the session and answers ``not_in_session``, so a renter can
 The agent's abstract socket name can be taken by any app when the agent is not listening, so whatever answers is
 not trusted by its ``hello``: once the identity chain is known (:meth:`AdbPhone.identity_chain`), the agent proves
 after every connect that it holds ``K_id`` by signing a fresh nonce (``sign_nonce`` bound to the miner hotkey),
-checked against the chain's leaf key. A peer that cannot is disconnected and the phone counts as unreachable.
+checked against the chain's leaf key. A peer that cannot is disconnected and the phone counts as unreachable. After a
+host restart the host hands back the identity it enrolled before (:meth:`AdbPhone.expect_identity`, pinned per
+:attr:`AdbPhone.pin_key`), so an app that answers first with an identity of its own is refused, not enrolled.
 """
 
 from __future__ import annotations
@@ -204,7 +206,8 @@ class AdbPhone:
         if self._adb.serial != serial:
             raise ValueError("adb client is bound to a different serial")
         self._serial = serial
-        self._label = "adb:" + hashlib.sha256(serial.encode()).hexdigest()[:10]  # logs never carry serials
+        self._pin_key = hashlib.sha256(serial.encode()).hexdigest()
+        self._label = "adb:" + self._pin_key[:10]  # logs never carry serials
         self._connector = connector or _default_connector
         self._http_transport = http_transport
         self._resolver = resolver or _default_resolver
@@ -217,6 +220,7 @@ class AdbPhone:
         self._abi: str | None = None
         self._session: _Session | None = None
         self._identity: _Identity | None = None
+        self._expected_pub: str | None = None
         self._tree: UiTree | None = None
         self._display: tuple[int, int] | None = None
 
@@ -231,6 +235,16 @@ class AdbPhone:
     def boot_id(self) -> str | None:
         """Boot id last reported by the agent."""
         return self._boot_id
+
+    @property
+    def pin_key(self) -> str:
+        """SHA-256 hex of the serial: the key the host pins this phone's identity under (never the serial itself)."""
+        return self._pin_key
+
+    def expect_identity(self, device_pub: str) -> None:
+        """From now on refuse an identity chain whose ``device_pub`` is not this one (the identity the host enrolled
+        before it restarted)."""
+        self._expected_pub = device_pub
 
     async def open(self) -> None:
         """Forward the agent socket, connect and say hello. Idempotent; reconnects a dropped connection."""
@@ -392,8 +406,8 @@ class AdbPhone:
         holds the chain's key, here and after every later connect.
 
         Raises:
-            AdbPhoneError: the leaf is not a certificate, or the agent cannot prove it holds its key (the connection
-                is closed).
+            AdbPhoneError: the leaf is not a certificate, its key is not the expected identity
+                (:meth:`expect_identity`), or the agent cannot prove it holds it (the connection is closed).
         """
         agent = await self._agent()
         try:
@@ -404,6 +418,11 @@ class AdbPhone:
             log.info("%s enrolling K_id", self._label)
             identity = await agent.enroll(miner_hotkey, timeout_s=self._timeouts.attest_s)
         enrolled = _identity_of(identity.identity_chain, miner_hotkey)
+        if self._expected_pub is not None and enrolled.device_pub != self._expected_pub:
+            log.error("%s: the agent answered with another identity than the phone's", self._label,
+                      extra={"event": "phone_identity_mismatch"})
+            await self.close()
+            raise AdbPhoneError("the agent answered with another identity than the phone's enrolled one")
         try:
             await self._prove(agent, enrolled)
         except AdbPhoneError:

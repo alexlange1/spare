@@ -46,6 +46,11 @@ CERT_B = b"\x30\x82cert-root"
 KID_SPKI = KID.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
 DEVICE_PUB = device_pub_from_spki(KID_SPKI)
 
+# An app squatting the agent's socket name (DT-9) with a key of its own, which it can prove it holds.
+SQUATTER = p256.derive_private_key(b"an app squatting the agent's socket")
+SQUATTER_CERT = _leaf_cert(SQUATTER)
+SQUATTER_PUB = device_pub_from_spki(SQUATTER.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo))
+
 
 def ok(stdout: bytes | str = b"", stderr: bytes | str = b"", returncode: int = 0) -> AdbResult:
     """An adb result with the given output."""
@@ -231,6 +236,15 @@ class FakeAgent:
 
     def handle_policy_apply(self, args: dict[str, Any]) -> dict[str, Any]:
         return {"applied": ["no_factory_reset", "no_safe_boot"]}
+
+    def squat(self) -> None:
+        """From now on answer as an app squatting the agent's socket name: with the squatter's identity, which it
+        proves (``overrides.clear()`` brings the real agent back)."""
+        self.overrides["identity"] = lambda args: {
+            "identity_chain_b64": [base64.b64encode(c).decode() for c in (SQUATTER_CERT, CERT_B)],
+            "device_pub": SQUATTER_PUB}
+        self.overrides["sign_nonce"] = lambda args: {"sig_b64": base64.b64encode(p256.sign(
+            SQUATTER, nonce_preimage(args["nonce_hex"], args["validator_hotkey"], SQUATTER_PUB))).decode()}
 
     # ----------------------------------------------------------- serving
 

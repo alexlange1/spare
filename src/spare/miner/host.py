@@ -5,7 +5,8 @@
 :class:`~spare.chain.fake.FakeChain` and simulated phones.
 
 Startup order: refuse a chain that is not the configured network's
-(:func:`~spare.config.check_chain_matches_network`), open the store, enroll the phones, resume persisted leases,
+(:func:`~spare.config.check_chain_matches_network`), open the store, enroll the phones (an adb phone only with the
+identity pinned in the store when it first enrolled, unless ``reenroll`` names it), resume persisted leases,
 then start the health loop, the attestation loop, the hub link and the probe links (each restarted after a crash,
 :meth:`~spare.miner.link.TaskSet.spawn_supervised`) and the HTTP servers. Shutdown cancels the loops in reverse
 order; running sessions stay open on the phones and in the store, so a restarted host resumes them.
@@ -77,6 +78,7 @@ class HostOptions:
     backoff_base_s: float = 0.5
     backoff_cap_s: float = 30.0
     host_version: str = HOST_VERSION
+    reenroll: frozenset[str] = frozenset()  # transport ids (adb:<serial>) whose pinned identity is forgotten at start
 
 
 class MinerHost:
@@ -97,7 +99,7 @@ class MinerHost:
         health_s = options.health_interval_s or max(0.1, min(2.0, timing.receipt_interval_s))
         self.fleet = Fleet(transports, miner_hotkey=hotkey, host=options.host, health_interval_s=health_s,
                            health_timeout_s=max(1.0, timing.action_timeout_s),
-                           probe_interval_s=timing.probe_interval_s)
+                           probe_interval_s=timing.probe_interval_s, pins=self.store, reenroll=options.reenroll)
         self.sessions = SessionManager(
             self.fleet, self.store, miner_hotkey=hotkey, clock=self.clock,
             receipt_interval_s=timing.receipt_interval_s,

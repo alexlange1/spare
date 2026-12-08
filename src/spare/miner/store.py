@@ -12,9 +12,12 @@ write is an idempotent upsert on a natural key, so replaying an operation after 
   gateway acknowledged it with ``Ack`` (see :mod:`spare.miner.hub_client`).
 * ``device_set_commits``: the ``sd1`` commitment written for each attestation period, so a restarted host does
   not commit twice.
+* ``phone_identities``: the ``device_pub`` first enrolled per pinned phone (an adb phone, keyed by the SHA-256 of
+  its serial, never the serial), so after a restart an app answering on the agent's socket name is not enrolled in
+  its place (DT-9). Forgotten only when the operator re-enrolls the phone.
 
-Schema 2 added ``leases.last_t_ms``: a schema 1 file is migrated on open in one transaction (its leases count their
-start as their last receipt), and a file of a newer schema is refused.
+Schema 2 added ``leases.last_t_ms`` and ``phone_identities``: a schema 1 file is migrated on open in one transaction
+(its leases count their start as their last receipt), and a file of a newer schema is refused.
 """
 
 from __future__ import annotations
@@ -65,9 +68,15 @@ CREATE TABLE IF NOT EXISTS device_set_commits (
     payload TEXT NOT NULL,
     block INTEGER
 );
+CREATE TABLE IF NOT EXISTS phone_identities (
+    pin_key TEXT PRIMARY KEY,
+    device_pub TEXT NOT NULL,
+    pinned_ms INTEGER NOT NULL
+);
 """
 
 # Schema 1 -> 2: the t_ms of each lease's last receipt (a schema 1 lease counts its start as its last receipt).
+# phone_identities is new; _SCHEMA creates it.
 _MIGRATE_1_TO_2 = """
 BEGIN IMMEDIATE;
 ALTER TABLE leases ADD COLUMN last_t_ms INTEGER NOT NULL DEFAULT 0;
@@ -325,6 +334,33 @@ class MinerStore:
         ) as cur:
             row = await cur.fetchone()
         return None if row is None else (str(row[0]), None if row[1] is None else int(row[1]))
+
+    # ------------------------------------------------------------------ identity pins
+
+    async def pinned_identity(self, pin_key: str) -> str | None:
+        """The ``device_pub`` pinned for a phone (``pin_key``: SHA-256 hex of its serial), if any."""
+        async with self._conn().execute(
+            "SELECT device_pub FROM phone_identities WHERE pin_key = ?", (pin_key,)
+        ) as cur:
+            row = await cur.fetchone()
+        return None if row is None else str(row[0])
+
+    async def pin_identity(self, pin_key: str, device_pub: str, pinned_ms: int) -> None:
+        """Pin a phone's first enrolled identity (a phone already pinned keeps its pin)."""
+        async with self._lock:
+            db = self._conn()
+            await db.execute(
+                "INSERT INTO phone_identities (pin_key, device_pub, pinned_ms) VALUES (?, ?, ?) "
+                "ON CONFLICT (pin_key) DO NOTHING", (pin_key, device_pub, pinned_ms))
+            await db.commit()
+
+    async def forget_identity(self, pin_key: str) -> bool:
+        """Drop a phone's pin (the operator re-enrolls it); True if there was one."""
+        async with self._lock:
+            db = self._conn()
+            cursor = await db.execute("DELETE FROM phone_identities WHERE pin_key = ?", (pin_key,))
+            await db.commit()
+            return cursor.rowcount > 0
 
 
 def _lease_row(row: Any) -> LeaseRow:

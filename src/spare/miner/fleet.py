@@ -10,6 +10,13 @@ host does not own.
 Phones the agent reports as unsuitable are refused, never enrolled: not device owner, headless system user,
 or no multi-user support (a lease runs in a throwaway secondary user).
 
+Identity pins (DT-9): an adb phone's agent socket name can be taken by any app while the agent is down, so after a
+host restart the first answer is not trusted to name the phone's identity. For a :class:`PinnedTransport` the host
+keeps the ``device_pub`` it first enrolled (:class:`IdentityPins`, keyed by :attr:`PinnedTransport.pin_key`, the
+SHA-256 of the serial) and hands it to the transport before asking for the chain, so a peer with another identity
+is refused and the phone stays pending until its agent answers. Only the operator replaces a pin (``reenroll``, e.g.
+after a factory reset gave the phone a new ``K_id``).
+
 Concurrency: :attr:`ManagedPhone.action_lock` serializes ``perform``, ``start_session`` and ``end_session`` per
 phone, as the transport contract requires; everything else may run alongside.
 
@@ -26,9 +33,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -79,6 +88,30 @@ PhoneListener = Callable[[PhoneEvent], Awaitable[None]]
 
 class EnrollmentRefused(PhoneError):
     """The phone cannot host Spare leases (the reason is safe to log and show)."""
+
+
+@runtime_checkable
+class PinnedTransport(Protocol):
+    """A transport whose identity answer may come from an impostor until its identity is pinned (an adb phone)."""
+
+    @property
+    def pin_key(self) -> str:
+        """A stable key for the phone that does not reveal it (e.g. the SHA-256 hex of its serial)."""
+        ...
+
+    def expect_identity(self, device_pub: str) -> None:
+        """Refuse identity chains of any other ``device_pub`` from now on."""
+        ...
+
+
+class IdentityPins(Protocol):
+    """Where the host keeps each pinned phone's first enrolled identity (the miner store)."""
+
+    async def pinned_identity(self, pin_key: str) -> str | None: ...
+
+    async def pin_identity(self, pin_key: str, device_pub: str, pinned_ms: int) -> None: ...
+
+    async def forget_identity(self, pin_key: str) -> bool: ...
 
 
 def device_pub_of_chain(identity_chain: Sequence[bytes]) -> str:
@@ -157,13 +190,19 @@ class Fleet:
 
     def __init__(self, transports: Sequence[PhoneTransport], *, miner_hotkey: str, host: HostInfo,
                  health_interval_s: float = 2.0, health_timeout_s: float = 10.0,
-                 enroll_timeout_s: float = 120.0, probe_interval_s: float = 1.0) -> None:
+                 enroll_timeout_s: float = 120.0, probe_interval_s: float = 1.0, pins: IdentityPins | None = None,
+                 reenroll: Collection[str] = ()) -> None:
+        """``pins`` keeps the identity of every :class:`PinnedTransport` (None: nothing is pinned); ``reenroll``
+        names transports (``transport_id``) whose pin :meth:`start` forgets, so they enroll whatever identity they
+        report now."""
         self._phones = [ManagedPhone(transport=t, label=f"phone-{i}") for i, t in enumerate(transports)]
         self._miner_hotkey = miner_hotkey
         self._host = host
         self._health_interval_s = health_interval_s
         self._health_timeout_s = health_timeout_s
         self._enroll_timeout_s = enroll_timeout_s
+        self._pins = pins
+        self._reenroll = frozenset(reenroll)
         self._listeners: list[PhoneListener] = []
         self._nonce_bucket = TokenBucket(NONCES_PER_PROBE_INTERVAL / probe_interval_s, NONCES_PER_PROBE_INTERVAL)
         self._nonces_signing: set[tuple[str, str]] = set()  # (validator hotkey, device_pub) being signed now
@@ -212,8 +251,15 @@ class Fleet:
     # ------------------------------------------------------------------ enrollment
 
     async def start(self) -> None:
-        """Open and enroll every phone concurrently. Phones that fail stay PENDING and are retried by
-        :meth:`run_health`."""
+        """Open and enroll every phone concurrently (after forgetting the pins of the phones to re-enroll). Phones
+        that fail stay PENDING and are retried by :meth:`run_health`."""
+        for phone in self._phones:
+            transport = phone.transport
+            if (self._pins is not None and isinstance(transport, PinnedTransport)
+                    and transport.transport_id in self._reenroll
+                    and await self._pins.forget_identity(transport.pin_key)):
+                log.warning("%s re-enrolls: its pinned identity is forgotten", phone.label,
+                            extra={"event": "phone_identity_forgotten"})
         await asyncio.gather(*(self._try_enroll(p) for p in self._phones))
         log.info("fleet ready: %d of %d phones enrolled", len(self.ready()), len(self._phones),
                  extra={"event": "fleet_started"})
@@ -238,6 +284,11 @@ class Fleet:
         await transport.open()
         check_capabilities(await transport.capabilities())
         spec = await transport.spec()
+        pinned: str | None = None
+        if self._pins is not None and isinstance(transport, PinnedTransport):
+            pinned = await self._pins.pinned_identity(transport.pin_key)
+            if pinned is not None:
+                transport.expect_identity(pinned)  # an impostor's chain is refused: the phone stays pending
         chain = await transport.identity_chain(self._miner_hotkey)
         device_pub = device_pub_of_chain(chain)
         old_pub = phone.device_pub
@@ -248,6 +299,11 @@ class Fleet:
         if other is not None and other is not phone:
             raise EnrollmentRefused("two phones report the same identity key")
         health = await transport.health()
+        if pinned is None and self._pins is not None and isinstance(transport, PinnedTransport):
+            await self._pins.pin_identity(transport.pin_key, device_pub, time.time_ns() // 1_000_000)
+            transport.expect_identity(device_pub)
+            log.info("%s identity pinned", phone.label, extra={"event": "phone_identity_pinned",
+                                                               "device_pub": device_pub})
         first = old_pub != device_pub
         phone.device_pub, phone.identity_chain, phone.spec = device_pub, list(chain), spec
         phone.health, phone.boot_id = health, health.boot_id

@@ -9,6 +9,9 @@ Settings come from ``SPARE_*`` environment variables (and ``.env``), e.g.::
 Validators to dial besides those found on the metagraph: ``SPARE_MINER__VALIDATORS='{"<hotkey>": "<url>"}'``
 (``ws(s)://``, ``http(s)://`` or ``host:port``), extended on the CLI with ``--validator <hotkey>=<url>``;
 ``--no-discover`` (``SPARE_MINER__DISCOVER_VALIDATORS=false``) dials only those.
+
+An adb phone's identity is pinned the first time it enrolls; ``--reenroll adb:<serial>`` (repeatable) accepts the
+identity it reports at this start instead, e.g. after a factory reset gave it a new ``K_id``.
 """
 
 from __future__ import annotations
@@ -95,9 +98,13 @@ def apply_cli(settings: Settings, validators: Sequence[str] = (), *, no_discover
     return settings.model_copy(update={"miner": miner.model_copy(update=update)})
 
 
-def host_options(settings: Settings, signer: KeyBundle) -> HostOptions:
-    """Host options from the settings (static probe links from ``MinerConfig.validators``)."""
+def host_options(settings: Settings, signer: KeyBundle, *, reenroll: Sequence[str] = ()) -> HostOptions:
+    """Host options from the settings (static probe links from ``MinerConfig.validators``); ``reenroll`` names
+    configured ``adb:<serial>`` phones whose pinned identity is forgotten at start."""
     miner = settings.miner
+    unknown = sorted(set(reenroll) - set(miner.phones))
+    if unknown:
+        raise ConfigError(f"--reenroll names {len(unknown)} phone(s) that are not in miner.phones")
     return HostOptions(
         signer=signer, network=settings.network, netuid=settings.netuid, timing=settings.timing,
         gateway_url=settings.gateway_url, host=HostInfo(country=miner.country, network=miner.network),
@@ -105,14 +112,14 @@ def host_options(settings: Settings, signer: KeyBundle) -> HostOptions:
         plaintext_bundles=miner.plaintext_bundles, status_listen=miner.status_listen,
         metrics_token=miner.metrics_token,
         public_listen=miner.public_listen, public_url=miner.public_url, static_validators=dict(miner.validators),
-        discover_validators=miner.discover_validators,
+        discover_validators=miner.discover_validators, reenroll=frozenset(reenroll),
     )
 
 
-async def run(settings: Settings) -> None:
-    """Run one host until SIGTERM or SIGINT."""
+async def run(settings: Settings, *, reenroll: Sequence[str] = ()) -> None:
+    """Run one host until SIGTERM or SIGINT (``reenroll``: see :func:`host_options`)."""
     signer = load_signer(settings.miner.key, settings)
-    options = host_options(settings, signer)
+    options = host_options(settings, signer, reenroll=reenroll)
     transports = build_transports(settings, options.state_dir)
     chain = chain_from_settings(settings)
     await chain.connect()
@@ -134,12 +141,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="extra validator probe link, added to SPARE_MINER__VALIDATORS (repeatable)")
     parser.add_argument("--no-discover", action="store_true",
                         help="do not dial validators from the metagraph (SPARE_MINER__DISCOVER_VALIDATORS=false)")
+    parser.add_argument("--reenroll", action="append", default=[], metavar="adb:SERIAL",
+                        help="accept the identity this phone reports now instead of the one pinned when it first "
+                             "enrolled, e.g. after a factory reset (repeatable)")
     parser.add_argument("--text-logs", action="store_true", help="human-readable logs instead of JSON lines")
     args = parser.parse_args(argv)
     settings = load_settings()
     setup_logging("miner", settings.instance, json=not args.text_logs)
     try:
-        asyncio.run(run(apply_cli(settings, args.validator, no_discover=args.no_discover)))
+        asyncio.run(run(apply_cli(settings, args.validator, no_discover=args.no_discover), reenroll=args.reenroll))
     except (ConfigError, NetworkMismatch) as exc:
         log.error("configuration error: %s", exc, extra={"event": "config_error"})
         return 2

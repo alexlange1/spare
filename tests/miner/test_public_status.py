@@ -249,6 +249,12 @@ def test_cli_helpers(tmp_path: Path) -> None:
     sims = build_transports(Settings(network=Network.MOCK, miner=MinerConfig(
         phones=["adb:R58NTEST"], sim_phones=[SimPhoneSpec(index=0)])), tmp_path)
     assert [t.transport_id for t in sims] == ["adb:R58NTEST", "sim:0"]
+    with_phone = Settings(network=Network.MOCK, miner=MinerConfig(phones=["adb:R58NTEST"]))
+    assert host_options(with_phone, signer, reenroll=["adb:R58NTEST"]).reenroll == {"adb:R58NTEST"}
+    assert host_options(with_phone, signer).reenroll == frozenset()
+    with pytest.raises(ConfigError, match="not in miner.phones") as refused:
+        host_options(with_phone, signer, reenroll=["adb:OTHERSERIAL"])
+    assert "OTHERSERIAL" not in str(refused.value)  # serials never reach the logs
 
 
 def test_validators_come_from_settings_and_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -82,6 +82,20 @@ async def test_store_drop_and_forget(tmp_path: Path) -> None:
         assert await store.ack([]) == []
 
 
+async def test_store_pins_a_phones_first_identity(tmp_path: Path) -> None:
+    """INC-DT-9: the first pinned identity stays until the operator forgets it; it survives a restart."""
+    path = tmp_path / "s.sqlite3"
+    async with MinerStore(path) as store:
+        assert await store.pinned_identity("k" * 64) is None
+        await store.pin_identity("k" * 64, "ab" * 32, 1)
+        await store.pin_identity("k" * 64, "cd" * 32, 2)  # a second enrollment never replaces it
+    async with MinerStore(path) as store:
+        assert await store.pinned_identity("k" * 64) == "ab" * 32
+        assert await store.forget_identity("k" * 64) and not await store.forget_identity("k" * 64)
+        await store.pin_identity("k" * 64, "cd" * 32, 3)
+        assert await store.pinned_identity("k" * 64) == "cd" * 32
+
+
 async def test_store_refuses_other_schema_and_closed_use(tmp_path: Path) -> None:
     path = tmp_path / "s.sqlite3"
     async with MinerStore(path):
