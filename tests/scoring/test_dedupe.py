@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import replace
 
 from hypothesis import given, settings
@@ -11,7 +12,7 @@ from spare.protocol.status import RejectReason
 from spare.scoring import DeviceSetCommit, KidBinding, commitment_run, dedupe, kid_conflicts
 from spare.scoring.dedupe import _commit_index
 
-from .builders import CUR, commits_for, device_id, device_pub, device_records, hotkey, record
+from .builders import CUR, commits_for, device_id, device_pub, device_records, hotkey, kid_bindings_for, record
 
 ALL = frozenset(range(CUR - 5, CUR + 1))
 
@@ -84,35 +85,101 @@ def test_previous_period_bundle_is_enough() -> None:
     assert dedupe([record(1, uid=1, periods=frozenset({CUR - 1}))], [], CUR).eligible == {device_pub(1)}
 
 
-def test_kid_conflict_rejects_both_identities() -> None:
-    # device_pub 1 shows up with device_id 1 now and with device_id 2 in history.
-    a = record(1, uid=1, dev_id=1)
-    other_phone = record(2, uid=2, dev_id=2)
+def binding(pub: int, dev_id: int, period: int) -> KidBinding:
+    return KidBinding(device_pub(pub), device_id(dev_id), period)
+
+
+def test_a_kid_bound_to_two_device_ids_is_rejected() -> None:
+    # device_pub 1 attested device_id 1, later device_id 2: rejected, whatever else holds.
+    kid = record(1, uid=1, dev_id=2)
     bystander = record(3, uid=3, dev_id=3)
-    result = dedupe([a, other_phone, bystander], [], CUR, [KidBinding(device_pub(1), device_id(2))])
+    bindings = [binding(1, 1, CUR - 2), binding(1, 2, CUR), binding(3, 3, CUR)]
+    result = dedupe([kid, bystander], [], CUR, bindings)
     assert result.eligible == {device_pub(3)}
-    assert RejectReason.KID_CONFLICT in result.reasons[device_pub(1)]
-    assert RejectReason.KID_CONFLICT in result.reasons[device_pub(2)]
+    assert result.reasons[device_pub(1)] == (RejectReason.KID_CONFLICT,)
+
+
+def test_a_keybox_kid_cannot_take_the_device_id_of_a_phone_that_attested_it_first() -> None:
+    """DT2-3: one software K_id from a leaked keybox attests its own serial, then a victim's; every phone carrying
+    either device_id used to be rejected, at every validator. The victim, bound to its device_id before, stays."""
+    victim = record(1, uid=1, dev_id=7)
+    keybox = record(9, uid=9, dev_id=7)  # its newest verdict carries the victim's serial
+    bindings = [binding(1, 7, p) for p in range(CUR - 3, CUR + 1)] + [binding(9, 99, CUR - 1), binding(9, 7, CUR)]
+    result = dedupe([victim, keybox], [], CUR, bindings)
+    assert result.eligible == {device_pub(1)}
+    assert result.reasons[device_pub(9)] == (RejectReason.KID_CONFLICT,)
+
+
+def test_a_phone_newer_than_the_conflicting_binding_or_without_one_of_its_own_is_rejected() -> None:
+    # K_id 1 was bound to device_id 5 (CUR - 3), then to 6 (CUR - 1). Phone 2 shows device_id 5 only from CUR on:
+    # newer, rejected. Phone 3 carries device_id 6 without a binding of its own: rejected. Phone 4 showed device_id 6
+    # at CUR - 1 like the K_id: not newer, so the keeper rule decides (it is the only candidate left).
+    kid = record(1, uid=1, dev_id=6)
+    newer = record(2, uid=2, dev_id=5)
+    unbound = record(3, uid=3, dev_id=6)
+    as_old = record(4, uid=4, dev_id=6)
+    bindings = [binding(1, 5, CUR - 3), binding(1, 6, CUR - 1), binding(2, 5, CUR), binding(4, 6, CUR - 1)]
+    result = dedupe([kid, newer, unbound, as_old], [], CUR, bindings)
+    assert result.eligible == {device_pub(4)}
+    for pub in (1, 2, 3):
+        assert result.reasons[device_pub(pub)] == (RejectReason.KID_CONFLICT,)
 
 
 def test_kid_conflicts_helper() -> None:
-    bad_pubs, bad_ids = kid_conflicts([record(1, uid=1, dev_id=1)], [KidBinding(device_pub(1), device_id(5))])
-    assert bad_pubs == {device_pub(1)}
-    assert bad_ids == {device_id(1), device_id(5)}
-    assert kid_conflicts([record(1, uid=1)], [KidBinding(device_pub(1), device_id(1))]) == (frozenset(), frozenset())
+    bindings = [binding(1, 1, CUR - 1), binding(1, 5, CUR)]
+    assert kid_conflicts([record(1, uid=1, dev_id=1)], bindings) == {device_pub(1)}
+    assert kid_conflicts([record(1, uid=1)], [binding(1, 1, CUR - 1), binding(1, 1, CUR)]) == frozenset()
 
 
 def test_a_never_verified_placeholder_plants_no_kid_conflict() -> None:
-    # The phone re-enrolled long ago: device_pub 1 (old K_id) and device_pub 2 (its K_id now) are bound to device_id 7.
+    # The phone re-enrolled: device_pub 1 (old K_id) and device_pub 2 (its K_id now) are both bound to device_id 7.
     # A stranger pushes junk for the abandoned device_pub 1: a record with a placeholder id and no verified period.
     placeholder = record(1, uid=9, periods=frozenset(), reasons=(RejectReason.BAD_CHAIN,))
     placeholder = replace(placeholder, device_id="unverified:" + device_pub(1))
     current = record(2, uid=2, dev_id=7)
-    bindings = [KidBinding(device_pub(1), device_id(7)), KidBinding(device_pub(2), device_id(7))]
+    bindings = [binding(1, 7, CUR - 5), binding(2, 7, CUR - 1), binding(2, 7, CUR)]
     result = dedupe([placeholder, current], [], CUR, bindings)
     assert result.eligible == {device_pub(2)}
     assert result.reasons[device_pub(1)] == (RejectReason.BAD_CHAIN, RejectReason.STALE_BUNDLE)
-    assert kid_conflicts([placeholder, current], bindings) == (frozenset(), frozenset())
+    assert kid_conflicts([placeholder, current], bindings) == frozenset()
+
+
+@settings(max_examples=200)
+@given(st.data())
+def test_a_kid_bound_to_two_device_ids_is_never_eligible(data: st.DataObject) -> None:
+    devices = data.draw(device_records(max_devices=9))
+    bindings = data.draw(kid_bindings_for(devices))
+    result = dedupe(devices, data.draw(commits_for(devices)), CUR, bindings)
+    ids: dict[str, set[str]] = defaultdict(set)
+    for b in bindings:
+        ids[b.device_pub].add(b.device_id)
+    for d in devices:
+        if len(ids[d.device_pub]) > 1:
+            assert d.device_pub not in result.eligible
+            assert RejectReason.KID_CONFLICT in result.reasons[d.device_pub]
+
+
+@settings(max_examples=200)
+@given(st.data())
+def test_no_kid_takes_a_device_id_from_the_phone_that_attested_it_first(data: st.DataObject) -> None:
+    """DT2-3: whatever K_ids attest a phone's serial after the phone first did (keyboxes attest any serial), the phone
+    is never KID_CONFLICT and, fresh and alone with its device_id, it stays eligible."""
+    devices = data.draw(device_records(max_devices=6))
+    victim = record(50, uid=1, dev_id=50)
+    first = data.draw(st.integers(CUR - 8, CUR - 1))
+    bindings = [*data.draw(kid_bindings_for(devices)), *(binding(50, 50, p) for p in range(first, CUR + 1))]
+    keyboxes = []
+    for k in range(data.draw(st.integers(1, 3))):  # each attests a serial of its own, and the victim's
+        dev_id = data.draw(st.sampled_from([50, 60 + k]))  # its newest verdict: either serial
+        keyboxes.append(record(60 + k, uid=data.draw(st.integers(0, 3)), dev_id=dev_id))
+        bindings += [binding(60 + k, 60 + k, data.draw(st.integers(CUR - 8, CUR))),
+                     binding(60 + k, 50, data.draw(st.integers(first, CUR)))]
+    phones = (*devices, victim, *keyboxes)
+    result = dedupe(data.draw(st.permutations(phones)), data.draw(commits_for(phones)), CUR,
+                    data.draw(st.permutations(bindings)))
+    assert result.reasons[victim.device_pub] == ()
+    assert victim.device_pub in result.eligible
+    assert all(RejectReason.KID_CONFLICT in result.reasons[k.device_pub] for k in keyboxes)
 
 
 @settings(max_examples=150)
@@ -120,7 +187,7 @@ def test_a_never_verified_placeholder_plants_no_kid_conflict() -> None:
 def test_dedupe_is_permutation_invariant(data: st.DataObject) -> None:
     devices = data.draw(device_records(max_devices=9))
     commits = data.draw(commits_for(devices))
-    bindings = [KidBinding(d.device_pub, device_id(42)) for d in devices[:1]] if data.draw(st.booleans()) else []
+    bindings = list(data.draw(kid_bindings_for(devices)))
     expected = dedupe(devices, commits, CUR, bindings)
     again = dedupe(
         data.draw(st.permutations(list(devices))), data.draw(st.permutations(list(commits))), CUR,

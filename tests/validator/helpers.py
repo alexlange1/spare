@@ -11,20 +11,31 @@ import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 import websockets
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI
 
-from spare.attestation.simca import SimCA
+from spare.attestation.simca import ChainOptions, SimCA, SimDevice
 from spare.chain.fake import FakeChain
 from spare.chain.keys import KeyBundle, dev_bundle, keypair_from_dev_uri
 from spare.config import Network, Profile, Settings, SimPhoneSpec, ValidatorConfig
 from spare.net.btauth import websocket_headers
 from spare.phones.sim import PageLoadError, SimPhone, SimPhoneTimeouts, build_sim_phones
-from spare.protocol.attest import AttestationBundle, anchor_block, device_pub_from_spki
+from spare.protocol.attest import (
+    AttestationBundle,
+    anchor_block,
+    bundle_preimage,
+    device_pub_from_spki,
+    enroll_challenge,
+    serial_challenge,
+)
 from spare.protocol.common import RAO_PER_TAO, b64e
 from spare.protocol.devices import DeviceAnnouncement, DeviceStatus, HostInfo
 from spare.protocol.hub import BundlePush, Hello, NonceSigned, ProbeWelcome, SignNonce
@@ -164,9 +175,6 @@ class World:
 
 
 def _leaf_spki(cert_der: bytes) -> bytes:
-    from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
-
     cert = x509.load_der_x509_certificate(cert_der)
     return cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 
@@ -226,6 +234,33 @@ async def make_bundle(world: World, miner: Miner, phone: SimPhone, period: int) 
         anchor_block=anchor, anchor_block_hash=anchor_hash, identity_chain=[b64e(c) for c in identity],
         serial_chain=[b64e(c) for c in proof.serial_chain], identity_sig=b64e(proof.identity_sig),
         host=HostInfo(country="DE"), created_ms=world.clock())
+
+
+async def keybox_bundle(world: World, hotkey: str, serial: str, period: int, *,
+                        identity_key: ec.EllipticCurvePrivateKey | None = None) -> AttestationBundle:
+    """A keybox-style bundle (both chains hang off the sim CA's one factory batch key) attesting any ``serial``, with
+    ``identity_key`` as its K_id (a new one unless given)."""
+    identity_key = identity_key or ec.generate_private_key(ec.SECP256R1())
+    serial_key = ec.generate_private_key(ec.SECP256R1())
+    device = SimDevice(serial=serial)
+    keybox = ChainOptions(factory=True)
+    now = datetime.now(UTC)
+    identity = SIM_CA.make_identity_chain(identity_key.public_key(), challenge=enroll_challenge(hotkey),
+                                          device=device, now=now, options=keybox)
+    anchor = anchor_block(period, world.apb)
+    anchor_hash = await world.chain.block_hash(anchor)
+    identity_spki = _spki(identity_key)
+    serial_chain = SIM_CA.make_serial_chain(serial_key.public_key(), device=device, now=now, options=keybox,
+                                            challenge=serial_challenge(anchor_hash, hotkey, identity_spki))
+    signature = identity_key.sign(bundle_preimage(anchor_hash, hotkey, _spki(serial_key)), ec.ECDSA(hashes.SHA256()))
+    return AttestationBundle(miner_hotkey=hotkey, device_pub=device_pub_from_spki(identity_spki), attest_period=period,
+                             anchor_block=anchor, anchor_block_hash=anchor_hash,
+                             identity_chain=[b64e(c) for c in identity], serial_chain=[b64e(c) for c in serial_chain],
+                             identity_sig=b64e(signature), host=HostInfo(country="DE"), created_ms=world.clock())
+
+
+def _spki(key: ec.EllipticCurvePrivateKey) -> bytes:
+    return key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 
 
 async def announcement(miner: Miner, phone: SimPhone) -> DeviceAnnouncement:

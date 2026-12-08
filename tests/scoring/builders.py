@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+from collections.abc import Iterable
 from dataclasses import replace
 from fractions import Fraction
 
@@ -170,6 +171,23 @@ def device_records(draw: st.DrawFn, max_devices: int = 7, n_miners: int = 4) -> 
     return tuple(out)
 
 
+def bindings_of(devices: Iterable[DeviceRecord]) -> tuple[KidBinding, ...]:
+    """The ``K_id`` bindings a validator passes for ``devices``: one per verified attestation period."""
+    return tuple(KidBinding(d.device_pub, d.device_id, p) for d in devices for p in sorted(d.verified_attest_periods))
+
+
+@st.composite
+def kid_bindings_for(draw: st.DrawFn, devices: tuple[DeviceRecord, ...]) -> tuple[KidBinding, ...]:
+    """The devices' bindings and, now and then, a ``K_id`` (one of theirs or a stranger's) bound to another
+    ``device_id`` (one of theirs or a new one) in some recent period."""
+    out = list(bindings_of(devices))
+    pubs = [d.device_pub for d in devices] + [device_pub(98)]
+    for _ in range(draw(st.integers(0, 2))):
+        out.append(KidBinding(draw(st.sampled_from(pubs)), device_id(draw(st.integers(0, 5))),
+                              draw(st.integers(CUR - 5, CUR))))
+    return tuple(out)
+
+
 @st.composite
 def commits_for(draw: st.DrawFn, devices: tuple[DeviceRecord, ...]) -> tuple[DeviceSetCommit, ...]:
     out = []
@@ -245,9 +263,7 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
                         if p.verdict is PeriodVerdict.GOOD and first <= p.period <= last)
             card_burns.append(CardBurn(hotkey(uid), draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)),
                                        first, last, shown + draw(st.integers(0, 50_000_000))))
-    bindings = ()
-    if devices and draw(st.integers(0, 4)) == 0:
-        bindings = (KidBinding(devices[0].device_pub, device_id(99)),)
+    bindings = draw(kid_bindings_for(devices))
     owner = draw(st.sampled_from([None, hotkey(3)]))
     return ScoringInputs(
         economics=ECON,

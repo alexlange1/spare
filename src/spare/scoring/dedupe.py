@@ -10,10 +10,14 @@ deterministically from chain data, never by who was seen first:
 2. then the earliest block of the commitment that starts that run;
 3. then the lowest UID, then the lowest ``device_pub`` (a total order, so ties cannot depend on input order).
 
-``KID_CONFLICT``: one ``K_id`` (one ``device_pub``) seen with two ``device_id``s. Both identities are
-rejected: every device with that ``device_pub`` and every device carrying either ``device_id``. Only verified
-records take part: a record that never verified carries a placeholder ``device_id``, and anyone can make one
-appear by pushing junk for an abandoned ``device_pub``.
+``KID_CONFLICT`` (lead decision P, amending D5): the bindings are the ``(device_pub, device_id, attest_period)`` of the
+validator's ``ok``, unrevoked verdicts within its history, so a revoked or aged-out verdict binds nothing. A ``K_id``
+(one ``device_pub``) bound to two ``device_id`` s is always rejected. A phone carrying one of those ``device_id`` s is
+rejected only if its own bindings do not show it (no verified history of its own) or show it first later than the
+conflicting ``K_id`` did; otherwise the keeper rule decides among the phones that carry it. So a leaked keybox that
+attests a victim's serial cannot take the ``device_id`` from a phone that attested it before. A record that never
+verified carries a placeholder ``device_id`` and no binding: anyone can make one appear by pushing junk for an
+abandoned ``device_pub``, so it takes no part.
 """
 
 from __future__ import annotations
@@ -51,23 +55,30 @@ class DedupeResult:
     runs: Mapping[str, RunInfo]
 
 
-def kid_conflicts(
-    devices: Iterable[DeviceRecord], bindings: Iterable[KidBinding] = ()
-) -> tuple[frozenset[str], frozenset[str]]:
-    """Return ``(conflicted device_pubs, device_ids involved in a conflict)``.
-
-    A ``device_pub`` is conflicted when the verified current records (those with a verified attestation period)
-    and the historic bindings together pair it with more than one ``device_id``.
-    """
-    ids_by_pub: dict[str, set[str]] = defaultdict(set)
-    for d in devices:
-        if d.verified_attest_periods:
-            ids_by_pub[d.device_pub].add(d.device_id)
+def kid_conflicts(devices: Iterable[DeviceRecord], bindings: Iterable[KidBinding] = ()) -> frozenset[str]:
+    """The ``device_pub`` s rejected with ``KID_CONFLICT`` (see the module docstring): every ``K_id`` the bindings
+    bind to two ``device_id`` s, and every other device that carries one of those ``device_id`` s without a binding
+    of its own to it at least as old as the conflicting ``K_id``'s."""
+    first: dict[tuple[str, str], int] = {}  # (device_pub, device_id) -> the earliest attestation period binding them
     for b in bindings:
-        ids_by_pub[b.device_pub].add(b.device_id)
-    bad_pubs = {pub for pub, ids in ids_by_pub.items() if len(ids) > 1}
-    bad_ids = {i for pub in bad_pubs for i in ids_by_pub[pub]}
-    return frozenset(bad_pubs), frozenset(bad_ids)
+        key = (b.device_pub, b.device_id)
+        first[key] = min(b.attest_period, first.get(key, b.attest_period))
+    ids_by_pub: dict[str, set[str]] = defaultdict(set)
+    for pub, device_id in first:
+        ids_by_pub[pub].add(device_id)
+    conflicted = {pub for pub, ids in ids_by_pub.items() if len(ids) > 1}
+    claimed: dict[str, int] = {}  # device_id -> the earliest binding of a conflicted K_id to it
+    for pub in conflicted:
+        for device_id in ids_by_pub[pub]:
+            period = first[(pub, device_id)]
+            claimed[device_id] = min(period, claimed.get(device_id, period))
+    rejected = set(conflicted)
+    for d in devices:
+        if d.device_pub not in conflicted and d.device_id in claimed:
+            own = first.get((d.device_pub, d.device_id))
+            if own is None or own > claimed[d.device_id]:
+                rejected.add(d.device_pub)
+    return frozenset(rejected)
 
 
 def _commit_index(commits: Iterable[DeviceSetCommit]) -> dict[tuple[str, int, str], int]:
@@ -116,12 +127,12 @@ def has_fresh_bundle(device: DeviceRecord, current_attest_period: int) -> bool:
 
 
 def _pre_dedupe_reasons(
-    device: DeviceRecord, current_attest_period: int, bad_pubs: frozenset[str], bad_ids: frozenset[str]
+    device: DeviceRecord, current_attest_period: int, conflicted: frozenset[str]
 ) -> set[RejectReason]:
     reasons = set(device.reasons)
     if not has_fresh_bundle(device, current_attest_period):
         reasons.add(RejectReason.STALE_BUNDLE)
-    if device.device_pub in bad_pubs or device.device_id in bad_ids:
+    if device.device_pub in conflicted:
         reasons.add(RejectReason.KID_CONFLICT)
     return reasons
 
@@ -134,13 +145,13 @@ def dedupe(
 ) -> DedupeResult:
     """Decide which devices count. The result does not depend on the order of any input."""
     ordered = sorted(devices, key=lambda d: d.device_pub)
-    bad_pubs, bad_ids = kid_conflicts(ordered, bindings)
+    conflicted = kid_conflicts(ordered, bindings)
     index = _commit_index(commits)
 
     reasons: dict[str, set[RejectReason]] = {}
     candidates: dict[str, list[DeviceRecord]] = defaultdict(list)
     for d in ordered:
-        reasons[d.device_pub] = _pre_dedupe_reasons(d, current_attest_period, bad_pubs, bad_ids)
+        reasons[d.device_pub] = _pre_dedupe_reasons(d, current_attest_period, conflicted)
         if not reasons[d.device_pub]:
             candidates[d.device_id].append(d)
 

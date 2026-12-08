@@ -15,35 +15,38 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 
 from spare.attestation.bundle import IdentityVerdict, VerifierConfig
 from spare.attestation.cache import IdentityCache
-from spare.attestation.simca import ChainOptions, SimDevice
 from spare.attestation.status import StatusListClient
 from spare.config import SimPhoneSpec
 from spare.protocol.attest import (
     AttestationBundle,
     anchor_block,
-    bundle_preimage,
-    device_pub_from_spki,
-    enroll_challenge,
-    serial_challenge,
 )
 from spare.protocol.common import b64d, b64e
-from spare.protocol.devices import DeviceAnnouncement, HostInfo
+from spare.protocol.devices import DeviceAnnouncement
 from spare.protocol.hub import PROBE_PATH
 from spare.protocol.ledger import AvailableEntry
 from spare.protocol.status import RejectReason
+from spare.scoring import KidBinding
 from spare.validator import bundles as bundle_module
 from spare.validator import chainwatch
 from spare.validator import store as store_module
-from spare.validator.runner import device_records, factory_batches
+from spare.validator.runner import device_records, factory_batches, kid_bindings
 from spare.validator.service import ValidatorService
-from spare.validator.store import SCHEMA_VERSION, BuybackRow, StoreSchemaError, ValidatorStore
+from spare.validator.store import SCHEMA_VERSION, BuybackRow, StoreSchemaError, ValidatorStore, VerdictRow
 
-from .helpers import SIM_CA, ProbeHost, World, announcement, eventually, make_bundle, serve, validator_service
+from .helpers import (
+    ProbeHost,
+    World,
+    announcement,
+    eventually,
+    keybox_bundle,
+    make_bundle,
+    serve,
+    validator_service,
+)
 
 EC_PUBLIC_KEY = bytes.fromhex("06072a8648ce3d0201")
 
@@ -369,7 +372,7 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "5"
+        assert await store.get_meta("schema_version") == str(SCHEMA_VERSION)
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
         assert await store.put_device("aa", "hotkey-2", '{"spec": 2}', "{}", 9) is None  # its own row per hotkey
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
@@ -432,7 +435,7 @@ async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     await store.put_period_verdict(7, "good", "ab" * 32, 1)
     await store.set_meta("ledger_from_period", "5")
     await store.set_meta("first_ledger_period", "5")
-    await store.put_kid_binding("aa", "id", 1)
+    await store.put_verdict(_ok_verdict("aa", 3, "id"), 1)
     await store.close()
     with sqlite3.connect(path) as db:  # back to the schema 2 layout
         db.executescript("""
@@ -445,11 +448,11 @@ async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "5"
+        assert await store.get_meta("schema_version") == str(SCHEMA_VERSION)
         assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
         assert [await store.get_meta(key) for key in ("ledger_from_period", "first_ledger_period")] == [None, None]
         assert await store.available_checked(7) is None and await store.verified_available(0, 10) == {}
-        assert await store.kid_bindings() == [("aa", "id")]
+        assert await store.verdicts() == [_ok_verdict("aa", 3, "id")]
         await store.put_available(7, [AvailableEntry("aa" * 32, 900, 1, 0)], True)
         assert await store.verified_available(0, 10) == {7: (AvailableEntry("aa" * 32, 900, 1, 0),)}
     finally:
@@ -458,7 +461,7 @@ async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) ->
 
 async def test_a_schema_3_store_starts_its_ledger_checks_over(tmp_path: Path) -> None:
     """Period files from before gamma_spent_cum_uusd and buyback hotkeys cannot be read: schema 4 drops them and
-    what was derived from them, and keeps everything else (buyback events, bindings)."""
+    what was derived from them, and keeps everything else (buyback events, verdicts)."""
     path = tmp_path / "validator.sqlite3"
     store = ValidatorStore(path)
     await store.open()
@@ -466,7 +469,7 @@ async def test_a_schema_3_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     await store.put_period_verdict(7, "good", "ab" * 32, 1)
     await store.put_available(7, [AvailableEntry("aa" * 32, 900, 1, 0)], True)
     await store.set_meta("ledger_from_period", "5")
-    await store.put_kid_binding("aa", "id", 1)
+    await store.put_verdict(_ok_verdict("aa", 3, "id"), 1)
     await store.put_buybacks([BuybackRow(9, 1, "stake_burn", "cold", "hot", 5)])
     await store.close()
     with sqlite3.connect(path) as db:
@@ -474,10 +477,39 @@ async def test_a_schema_3_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "5"
+        assert await store.get_meta("schema_version") == str(SCHEMA_VERSION)
         assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
         assert await store.get_meta("ledger_from_period") is None and await store.verified_available(0, 10) == {}
-        assert await store.kid_bindings() == [("aa", "id")] and len(await store.buybacks(0, 10)) == 1
+        assert await store.verdicts() == [_ok_verdict("aa", 3, "id")] and len(await store.buybacks(0, 10)) == 1
+    finally:
+        await store.close()
+
+
+def _ok_verdict(device_pub: str, period: int, device_id: str) -> VerdictRow:
+    return VerdictRow(device_pub, period, "hotkey-1", True, (), (), device_id, b"k", "Pixel 8a", "pixel-8a", "16", (),
+                      False)
+
+
+async def test_a_schema_5_store_drops_its_binding_table_and_keeps_its_verdicts(tmp_path: Path) -> None:
+    """DT2-3: a K_id binding is an ok, unrevoked verdict with its attestation period now; schema 6 drops the all-time
+    binding table (whose rows outlived revocations) and keeps the verdicts."""
+    path = tmp_path / "validator.sqlite3"
+    store = ValidatorStore(path)
+    await store.open()
+    await store.put_verdict(_ok_verdict("aa", 3, "id"), 1)
+    await store.close()
+    with sqlite3.connect(path) as db:  # back to the schema 5 layout, with a binding no verdict shows any more
+        db.executescript("""
+            CREATE TABLE kid_bindings (device_pub TEXT NOT NULL, device_id TEXT NOT NULL,
+                                       first_seen_ms INTEGER NOT NULL, PRIMARY KEY (device_pub, device_id));
+            INSERT INTO kid_bindings VALUES ('aa', 'revoked-id', 1);
+            UPDATE meta SET value = '5' WHERE key = 'schema_version';""")
+    store = ValidatorStore(path)
+    await store.open()
+    try:
+        assert await store.get_meta("schema_version") == "6"
+        assert await store._one("SELECT name FROM sqlite_master WHERE name = 'kid_bindings'") is None  # noqa: SLF001
+        assert kid_bindings(await store.verdicts()) == (KidBinding("aa", "id", 3),)
     finally:
         await store.close()
 
@@ -485,36 +517,12 @@ async def test_a_schema_3_store_starts_its_ledger_checks_over(tmp_path: Path) ->
 # ---------------------------------------------------------------------------------------------- factory fan-out
 
 
-async def _factory_bundle(world: World, hotkey: str, serial: str, period: int) -> AttestationBundle:
-    """A keybox-style bundle: both chains hang off the sim CA's one factory batch key."""
-    identity_key, serial_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
-    device = SimDevice(serial=serial)
-    keybox = ChainOptions(factory=True)
-    now = datetime.now(UTC)
-    identity = SIM_CA.make_identity_chain(identity_key.public_key(), challenge=enroll_challenge(hotkey),
-                                          device=device, now=now, options=keybox)
-    anchor = anchor_block(period, world.apb)
-    anchor_hash = await world.chain.block_hash(anchor)
-    identity_spki = _spki(identity_key)
-    serial_chain = SIM_CA.make_serial_chain(serial_key.public_key(), device=device, now=now, options=keybox,
-                                            challenge=serial_challenge(anchor_hash, hotkey, identity_spki))
-    signature = identity_key.sign(bundle_preimage(anchor_hash, hotkey, _spki(serial_key)), ec.ECDSA(hashes.SHA256()))
-    return AttestationBundle(miner_hotkey=hotkey, device_pub=device_pub_from_spki(identity_spki), attest_period=period,
-                             anchor_block=anchor, anchor_block_hash=anchor_hash,
-                             identity_chain=[b64e(c) for c in identity], serial_chain=[b64e(c) for c in serial_chain],
-                             identity_sig=b64e(signature), host=HostInfo(country="DE"), created_ms=world.clock())
-
-
-def _spki(key: ec.EllipticCurvePrivateKey) -> bytes:
-    return key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-
-
 async def test_factory_fanout_is_counted_and_flagged(world: World, service: ValidatorService) -> None:
     keybox = await world.add_miner(1, [])
     other = await world.add_miner(2, [])
     period = await world.current_attest_period()
     await world.enter_attest_period(period)
-    bundles = [await _factory_bundle(world, keybox.hotkey, f"KEYBOX{i:04d}", period) for i in range(3)]
+    bundles = [await keybox_bundle(world, keybox.hotkey, f"KEYBOX{i:04d}", period) for i in range(3)]
     for bundle in bundles:
         await service.bundles.submit(bundle, None, "relay")
     await service.bundles.verify_pending()
@@ -528,7 +536,7 @@ async def test_factory_fanout_is_counted_and_flagged(world: World, service: Vali
     records = device_records(rows, metagraph, period, flagged_batches=frozenset({flagged.batch}))
     assert all(RejectReason.FACTORY_FANOUT in r.shadow_reasons and not r.reasons for r in records)
     # The same batch key under a second hotkey is flagged whatever the count.
-    await service.bundles.submit(await _factory_bundle(world, other.hotkey, "KEYBOX9999", period), None, "relay")
+    await service.bundles.submit(await keybox_bundle(world, other.hotkey, "KEYBOX9999", period), None, "relay")
     await service.bundles.verify_pending()
     (shared,) = factory_batches(await service.store.verdicts(), max_per_hotkey=16)
     assert (shared.device_ids, shared.hotkeys, shared.flagged) == (4, 2, True)

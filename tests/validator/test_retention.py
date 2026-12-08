@@ -15,6 +15,7 @@ from spare.validator.devicesets import DeviceSetResolver
 from spare.validator.retention import prune_floors
 from spare.validator.service import ValidatorService
 from spare.validator.store import (
+    SCHEMA_VERSION,
     BuybackRow,
     DeviceSetRow,
     GapRow,
@@ -72,7 +73,6 @@ async def _two_of_everything(store: ValidatorStore) -> None:
         await store.put_probe(ProbeRow(f"{period:064x}", "aa" * 32, "hk", "ok", "link", period, 1))
         await store.put_verdict(VerdictRow(f"{period:02x}" * 32, period, "hk", True, (), (), f"id{period}", b"k",
                                            "Pixel", "pixel", "16", (), False), 1)
-        await store.put_kid_binding(f"{period:02x}" * 32, f"id{period}", 1)
         await store.put_device_set_commitment(DeviceSetRow("hk", period, period, 1, "ab" * 32, None))
     for ended in (1, 10**9):
         await store.put_hidden_job(HiddenJobRow(f"ls_{ended:024x}", "aa" * 32, "id", "hk", "seed", JobOutcome.PASSED,
@@ -86,14 +86,13 @@ async def test_prune_drops_only_what_is_below_the_floors(store: ValidatorStore) 
         "blocks", "chain_snapshots", "buyback_events", "scan_gaps", "commitment_watch", "weight_sets", "commitments",
         "period_files", "period_verdicts", "period_available", "period_available_checked", "leaf_audits",
         "withheld_audits", "fraud_evidence", "card_indexed", "probes", "hidden_jobs", "bundle_verdicts",
-        "device_set_commitments", "kid_bindings", "card_leases", "card_adjustments")}
+        "device_set_commitments", "card_leases", "card_adjustments")}
     assert await store.block_time(50) == 2 and await store.block_time(5) is None
     assert [g.start for g in await store.scan_gaps()] == [8]
     assert [w[0] for w in await store.weight_sets()] == [3, 50]  # the newest successful weight set stays
     assert await store.last_successful_weight_block() == 4
     assert await store.period_file_periods() == [30] and list(await store.period_verdicts()) == [30]
     assert [row.attest_period for row in await store.verdicts()] == [30]
-    assert await store.kid_bindings() == [("1e" * 32, "id30")]  # a binding goes with its phone's last verdict
     assert list(await store.card_leases([lease_id(1), lease_id(30)])) == [lease_id(30)]
     assert await store.get_meta("ledger_from_period") == "20" and await store.get_meta("scan_floor") == "10"
     assert await store.prune(FLOORS) == {}  # nothing left to drop
@@ -180,7 +179,7 @@ async def test_a_schema_4_store_keeps_its_first_verified_period(tmp_path: Path) 
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "5"
+        assert await store.get_meta("schema_version") == str(SCHEMA_VERSION)
         assert await store.meta_int("first_verified_period") == 7  # refunds of older leases cannot be checked
         await store.note_verified_period(9)
         await store.note_verified_period(6)

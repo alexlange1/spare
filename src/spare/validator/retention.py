@@ -17,9 +17,8 @@ evidence, ``sp1`` commitments                     scoring reads the period befor
 probes                                            the period before the window
 hidden jobs                                       :data:`~spare.validator.runner.RELIABILITY_LOOKBACK_WINDOWS`
                                                   windows (reliability)
-bundle verdicts, ``sd1`` commitments, ``K_id``    :data:`~spare.validator.runner.DEVICE_HISTORY_PERIODS`
-bindings                                          attestation periods (keeper runs); a binding goes with its
-                                                  phone's last verdict
+bundle verdicts (an ``ok`` one is a ``K_id``      :data:`~spare.validator.runner.DEVICE_HISTORY_PERIODS`
+binding), ``sd1`` commitments                     attestation periods (keeper runs, ``KID_CONFLICT``)
 card lease index                                  :data:`~spare.validator.adjustments.CARD_INDEX_DAYS` days (refund
                                                   checks, the debt lookback, the revenue of burn ranges)
 ================================================  ============================================================

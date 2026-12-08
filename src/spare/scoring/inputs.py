@@ -70,10 +70,12 @@ class DeviceSetCommit:
 
 @dataclass(frozen=True)
 class KidBinding:
-    """A historic ``(device_pub, device_id)`` pair the validator has seen in a verified serial chain."""
+    """A ``K_id`` (``device_pub``) bound to a ``device_id`` by an ``ok``, unrevoked verdict for ``attest_period``:
+    the validator passes one per such verdict within its history (lead decision P)."""
 
     device_pub: str
     device_id: str
+    attest_period: int
 
 
 @dataclass(frozen=True)

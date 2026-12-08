@@ -378,7 +378,7 @@ class WeightRunner:
             miner_emission_rao=realized_emission_rao(snapshots, window.start_block, window.end_block),
             tao_usd_uusd=tao_usd, devices=devices,
             device_set_commits=await self._devicesets.commits(up_to_block=window.end_block),
-            kid_bindings=tuple(KidBinding(p, i) for p, i in await self._store.kid_bindings()),
+            kid_bindings=kid_bindings(rows),
             hidden_jobs=await self._hidden_jobs(window), probes=await self._probes(window), periods=periods,
             card_periods=card_periods, burns=burns, card_burns=card_burns, refunds=refunds,
             device_ids=phone_ids(rows), hotkey_uids={n.hotkey: n.uid for n in metagraph.neurons},
@@ -691,6 +691,13 @@ def _card_revenue(period: PeriodLedger, hotkey: str) -> int:
         return 0
     return sum(leaf.amount_uusd for leaf in period.leaves
                if leaf.kind is LeafKind.LEASE and leaf.rail is Rail.CARD and leaf.miner_hotkey == hotkey)
+
+
+def kid_bindings(rows: Sequence[VerdictRow]) -> tuple[KidBinding, ...]:
+    """The ``K_id`` bindings ``KID_CONFLICT`` counts (lead decision P): the ``(device_pub, device_id, attest_period)``
+    of every ``ok``, unrevoked verdict in ``rows`` (the verdict history scoring reads)."""
+    return tuple(KidBinding(r.device_pub, r.device_id, r.attest_period) for r in rows
+                 if r.ok and not r.revoked and r.device_id is not None)
 
 
 def phone_ids(rows: Sequence[VerdictRow]) -> dict[str, str]:

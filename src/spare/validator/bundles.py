@@ -27,9 +27,10 @@ stored bundle from two periods back to the next one that has no verdict yet:
   refresh, bundles refused only for a stale list are verified again.
 
 No input can stop the queue: a bundle that cannot be checked gets a ``bad_chain`` verdict and the loop goes on.
-Verdicts and ``(device_pub, device_id)`` bindings are persisted. After every status-list refresh the stored
-certificate serials of recent ``ok`` verdicts are re-checked and newly revoked devices are marked. Stored bundles
-older than :data:`BUNDLE_KEEP_PERIODS` periods and announcements not refreshed for ``device_ttl_ms`` are pruned.
+Verdicts are persisted (an ``ok`` one binds its ``device_pub`` to its ``device_id`` for its period, the ``K_id``
+binding ``KID_CONFLICT`` reads). After every status-list refresh the stored certificate serials of recent ``ok``
+verdicts are re-checked and newly revoked devices are marked. Stored bundles older than :data:`BUNDLE_KEEP_PERIODS`
+periods and announcements not refreshed for ``device_ttl_ms`` are pruned.
 """
 
 from __future__ import annotations
@@ -285,10 +286,7 @@ class BundleService:
             factory_batches=verdict.factory_batches))
 
     async def _persist_row(self, row: VerdictRow) -> None:
-        stamp = now_ms()
-        await self._store.put_verdict(row, stamp)
-        if row.ok and row.device_id is not None:
-            await self._store.put_kid_binding(row.device_pub, row.device_id, stamp)
+        await self._store.put_verdict(row, now_ms())
         self.verdicts_stored += 1
         VERDICTS.inc(ok=str(row.ok).lower())
         logger.info("bundle verdict", extra={"event": "bundle_verdict", "device_pub": row.device_pub,

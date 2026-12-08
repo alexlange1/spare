@@ -16,8 +16,9 @@ in-memory counters, so a restart (or a repeated scan) cannot double count:
 * ``buyback_events``          ``AddStakeBurn`` and ``GammaMinted`` events keyed by ``(block, idx)``;
 * ``devices``                 announcements that proved their ``device_pub``, per ``(device_pub, miner_hotkey)``;
 * ``bundles``                 raw attestation bundles (the verification queue, pruned by period),
-                              ``bundle_verdicts`` the verdicts per ``(device_pub, attest_period, miner_hotkey)``,
-                              ``kid_bindings`` every verified ``(device_pub, device_id)``;
+                              ``bundle_verdicts`` the verdicts per ``(device_pub, attest_period, miner_hotkey)`` (an
+                              ``ok`` one binds its ``device_pub`` to its ``device_id`` for that period: the ``K_id``
+                              bindings);
 * ``probes``                  liveness probes keyed by nonce;
 * ``hidden_jobs``             hidden-job leases keyed by ``lease_id`` (``LeaseClosed`` JSON, seed, outcome);
 * ``period_files``, ``period_available`` (each phone's admitted time and lease ends of a period whose available
@@ -51,7 +52,7 @@ from ..protocol.ledger import AvailableEntry, LeafKind, LedgerLeaf, Rail
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -89,9 +90,6 @@ CREATE TABLE IF NOT EXISTS bundle_verdicts (
     PRIMARY KEY (device_pub, attest_period, miner_hotkey));
 CREATE INDEX IF NOT EXISTS bundle_verdicts_by_hotkey ON bundle_verdicts (miner_hotkey, attest_period);
 CREATE INDEX IF NOT EXISTS bundle_verdicts_by_period ON bundle_verdicts (attest_period);
-CREATE TABLE IF NOT EXISTS kid_bindings (
-    device_pub TEXT NOT NULL, device_id TEXT NOT NULL, first_seen_ms INTEGER NOT NULL,
-    PRIMARY KEY (device_pub, device_id));
 CREATE TABLE IF NOT EXISTS probes (
     nonce TEXT PRIMARY KEY, device_pub TEXT NOT NULL, miner_hotkey TEXT NOT NULL, outcome TEXT NOT NULL,
     path TEXT NOT NULL, period INTEGER NOT NULL, sent_ms INTEGER NOT NULL);
@@ -196,7 +194,17 @@ UPDATE meta SET value = '5' WHERE key = 'schema_version';
 COMMIT;
 """
 
-_MIGRATIONS = {1: _MIGRATE_1_TO_2, 2: _MIGRATE_2_TO_3, 3: _MIGRATE_3_TO_4, 4: _MIGRATE_4_TO_5}  # from schema n
+# Schema 5 -> 6: a K_id binding is an ok verdict (lead decision P: only ok, unrevoked verdicts within the history count,
+# each with its attestation period), so the all-time binding table goes.
+_MIGRATE_5_TO_6 = """
+BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS kid_bindings;
+UPDATE meta SET value = '6' WHERE key = 'schema_version';
+COMMIT;
+"""
+
+_MIGRATIONS = {1: _MIGRATE_1_TO_2, 2: _MIGRATE_2_TO_3, 3: _MIGRATE_3_TO_4, 4: _MIGRATE_4_TO_5,  # from schema n
+               5: _MIGRATE_5_TO_6}
 
 META_CHAIN_CURSOR = "chain_cursor"
 META_SCAN_FLOOR = "scan_floor"
@@ -355,7 +363,7 @@ class PruneFloors:
     period: int  # ledger periods: files, verdicts, available sets, audits, fraud evidence, sp1 commitments
     probe_period: int  # probes
     job_ms: int  # hidden jobs, by end time
-    attest_period: int  # bundle verdicts and sd1 commitments; kid bindings go with their device's verdicts
+    attest_period: int  # bundle verdicts (with them the K_id bindings) and sd1 commitments
     card_period: int  # card lease index
 
 
@@ -799,14 +807,6 @@ class ValidatorStore:
                                "identity_spki IS NOT NULL GROUP BY device_pub")
         return {str(pub): bytes.fromhex(spki) for pub, spki in rows}
 
-    async def put_kid_binding(self, device_pub: str, device_id: str, now_ms: int) -> None:
-        await self._write("INSERT OR IGNORE INTO kid_bindings (device_pub, device_id, first_seen_ms) VALUES (?, ?, ?)",
-                          (device_pub, device_id, now_ms))
-
-    async def kid_bindings(self) -> list[tuple[str, str]]:
-        rows = await self._all("SELECT device_pub, device_id FROM kid_bindings ORDER BY device_pub, device_id")
-        return [(str(p), str(i)) for p, i in rows]
-
     # ------------------------------------------------------------------ probes
 
     async def put_probe(self, row: ProbeRow) -> None:
@@ -1032,7 +1032,6 @@ class ValidatorStore:
             ("hidden_jobs", "ended_ms < ?", (floors.job_ms,)),
             ("bundle_verdicts", "attest_period < ?", (floors.attest_period,)),
             ("device_set_commitments", "attest_period < ?", (floors.attest_period,)),
-            ("kid_bindings", "device_pub NOT IN (SELECT device_pub FROM bundle_verdicts)", ()),
             ("card_leases", "period < ?", (floors.card_period,)),
             ("card_adjustments", "period < ?", (floors.card_period,)),
         ]

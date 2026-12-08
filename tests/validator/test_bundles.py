@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric import ec
+
 from spare.attestation.status import StatusListClient
 from spare.config import SimPhoneSpec
 from spare.protocol.attest import AttestationBundle, anchor_block
@@ -12,10 +14,11 @@ from spare.protocol.common import b64e
 from spare.protocol.status import RejectReason
 from spare.scoring.dedupe import dedupe
 from spare.scoring.inputs import KidBinding
-from spare.validator.runner import device_records
+from spare.validator.runner import device_records, kid_bindings
 from spare.validator.service import ValidatorService
+from spare.validator.store import VerdictRow
 
-from .helpers import World, announcement, make_bundle, validator_service
+from .helpers import World, announcement, keybox_bundle, make_bundle, validator_service
 
 
 async def _admit(world: World, service: ValidatorService, bundle: AttestationBundle, miner_index: int = 0,
@@ -43,7 +46,7 @@ async def test_honest_bundle_is_admitted_and_bound(world: World, service: Valida
     row = await _verdict(service, bundle.device_pub, period)
     assert row.ok and row.reasons == () and row.device_id
     assert row.model == "Pixel 8a" and row.model_slug == "pixel-8a" and row.android_release == "16"
-    assert (bundle.device_pub, row.device_id) in await service.store.kid_bindings()
+    assert KidBinding(bundle.device_pub, row.device_id, period) in kid_bindings(await service.store.verdicts())
     # re-sending the identical bundle neither re-verifies nor duplicates anything
     await _admit(world, service, bundle)
     assert len(await service.store.verdicts()) == 1
@@ -153,37 +156,63 @@ async def test_status_list_refresh_revokes_stored_devices(world: World, tmp_path
         await svc.close()
 
 
-async def test_kid_conflict_rejects_both_identities(world: World, service: ValidatorService) -> None:
-    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=10)])
-    period = await world.current_attest_period()
+async def test_a_keybox_kid_cannot_take_a_victims_device_id(world: World, service: ValidatorService) -> None:
+    """DT2-3: one software K_id from a leaked keybox attests its own serial, then a victim's (serial chains cross
+    plaintext probe links). Both bundles verify; the K_id is KID_CONFLICT, and the victim, whose binding is older,
+    stays eligible instead of losing its device_id at every validator."""
+    serial = "SPAREVICTIM00001"
+    victim = await world.add_miner(1, [SimPhoneSpec(index=0, seed=10, serial=serial)])
+    attacker = await world.add_miner(2, [])
+    period = await world.current_attest_period() + 1
+    keybox = ec.generate_private_key(ec.SECP256R1())
     await world.enter_attest_period(period)
-    bundle = await make_bundle(world, miner, miner.phones[0], period)
-    await _admit(world, service, bundle)
-    await service.store.put_kid_binding(bundle.device_pub, "f" * 64, 0)
+    await _admit(world, service, await make_bundle(world, victim, victim.phones[0], period))
+    await service.bundles.submit(await keybox_bundle(world, attacker.hotkey, "KEYBOX00000001", period,
+                                                     identity_key=keybox), None, "probe")
+    await world.enter_attest_period(period + 1)
+    honest = await make_bundle(world, victim, victim.phones[0], period + 1)
+    await _admit(world, service, honest)
+    stolen = await keybox_bundle(world, attacker.hotkey, serial, period + 1, identity_key=keybox)
+    await service.bundles.submit(stolen, None, "probe")
+    await service.bundles.verify_pending()
+    rows = await service.store.verdicts()
+    assert all(r.ok for r in rows) and len(rows) == 4
+    assert (await _verdict(service, stolen.device_pub, period + 1)).device_id == \
+        (await _verdict(service, honest.device_pub, period + 1)).device_id
     metagraph = await world.chain.metagraph(world.netuid)
-    records = device_records(await service.store.verdicts(), metagraph, period)
-    bindings = [KidBinding(p, i) for p, i in await service.store.kid_bindings()]
-    result = dedupe(records, (), period, bindings)
-    assert result.eligible == frozenset()
-    assert RejectReason.KID_CONFLICT in result.reasons[bundle.device_pub]
+    result = dedupe(device_records(rows, metagraph, period + 1), (), period + 1, kid_bindings(rows))
+    assert result.eligible == {honest.device_pub}
+    assert result.reasons[stolen.device_pub] == (RejectReason.KID_CONFLICT,)
+
+
+def test_only_ok_unrevoked_verdicts_bind_a_kid() -> None:
+    """DT2-3: the all-time binding table outlived revocations; a binding now stands only while its verdict is ok and
+    unrevoked (and in the verdict history scoring reads)."""
+
+    def row(period: int, *, ok: bool = True, revoked: bool = False, device_id: str | None = "id-a") -> VerdictRow:
+        return VerdictRow("aa" * 32, period, "hk", ok, (), (), device_id, b"k", "Pixel 8a", "pixel-8a", "16", (),
+                          revoked)
+
+    rows = [row(3), row(4, revoked=True, device_id="id-b"), row(5, ok=False, device_id=None)]
+    assert kid_bindings(rows) == (KidBinding("aa" * 32, "id-a", 3),)
 
 
 async def test_junk_for_an_abandoned_device_pub_plants_no_kid_conflict(world: World,
                                                                        service: ValidatorService) -> None:
     owner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=11)])
     stranger = await world.add_miner(2, [SimPhoneSpec(index=0, seed=12)])
-    period = await world.current_attest_period()
+    period = await world.current_attest_period() + 2
     await world.enter_attest_period(period)
     bundle = await make_bundle(world, owner, owner.phones[0], period)
     await _admit(world, service, bundle)
     device_id = (await _verdict(service, bundle.device_pub, period)).device_id
-    abandoned = "ab" * 32  # the phone's device_pub before it re-enrolled, long out of the verdict history
-    await service.store.put_kid_binding(abandoned, device_id, 0)
+    abandoned = "ab" * 32  # the phone's device_pub before it re-enrolled
+    await service.store.put_verdict(VerdictRow(abandoned, period - 2, owner.hotkey, True, (), (), device_id, b"k",
+                                               "Pixel 8a", "pixel-8a", "16", (), False), 0)
     junk = await make_bundle(world, stranger, stranger.phones[0], period)
     await service.bundles.submit(junk.model_copy(update={"device_pub": abandoned}), None, "probe")
     assert not (await _verdict(service, abandoned, period)).ok  # the stranger's rejected record exists
     metagraph = await world.chain.metagraph(world.netuid)
-    records = device_records(await service.store.verdicts(), metagraph, period)
-    bindings = [KidBinding(p, i) for p, i in await service.store.kid_bindings()]
-    result = dedupe(records, (), period, bindings)
+    rows = await service.store.verdicts()
+    result = dedupe(device_records(rows, metagraph, period), (), period, kid_bindings(rows))
     assert result.eligible == {bundle.device_pub}
