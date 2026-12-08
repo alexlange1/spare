@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+import tracemalloc
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from typing import Any
 import pytest
 import websockets
 from fastapi import Depends, FastAPI
+from fastapi.responses import StreamingResponse
 
 from spare.chain.keys import dev_bundle
 from spare.config import SimPhoneSpec
@@ -30,12 +33,25 @@ from spare.protocol.hub import (
 )
 from spare.protocol.renter import ErrorCode
 from spare.protocol.status import ProbeOutcome
+from spare.validator import probes
 from spare.validator.chainwatch import MetagraphCache
 from spare.validator.hidden_jobs import JobTarget
-from spare.validator.probes import ProbeTarget, active_devices
+from spare.validator.probe_server import LINK_CLOSED, NonceAnswer
+from spare.validator.probes import ProbeTarget, active_devices, public_wait_s
 from spare.validator.service import ValidatorService
 
-from .helpers import MOCK, Miner, ProbeHost, World, eventually, make_bundle, serve, validator_service
+from .helpers import (
+    MOCK,
+    Miner,
+    ProbeHost,
+    World,
+    build_world,
+    device_pub_of,
+    eventually,
+    make_bundle,
+    serve,
+    validator_service,
+)
 
 
 @pytest.fixture
@@ -457,3 +473,201 @@ async def test_a_foreign_spec_never_rejects_the_owners_relayed_bundle(world: Wor
     await service.bundles.verify_pending()
     (row,) = [r for r in await service.store.verdicts() if r.device_pub == bundle.device_pub]
     assert row.ok and row.miner_hotkey == victim.hotkey
+
+
+# ---------------------------------------------------------------------------------------------- deadlines (SEC2-1)
+
+
+async def _public_target(world: World, service: ValidatorService, miner: Miner, port: int, period: int) -> ProbeTarget:
+    """``miner``'s phone, reachable only through its axon at ``port``."""
+    world.gateway.relay_up = False
+    assert (await world.chain.serve_endpoint(world.netuid, "127.0.0.1", port, miner.keys)).success
+    await service.metagraph.get(force=True)
+    return await _target(service, world, miner, period)
+
+
+async def test_a_dripping_public_endpoint_is_a_timeout_within_its_deadline(world: World,
+                                                                          service: ValidatorService) -> None:
+    """SEC2-1: httpx's timeouts bound each socket read only, so an axon that sends its answer a byte at a time held
+    the probe (and with it every probe round) for as long as it liked."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=21)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    app = FastAPI()
+
+    @app.post(PUBLIC_NONCE_PATH)
+    async def drip() -> StreamingResponse:
+        async def body() -> AsyncIterator[bytes]:
+            for _ in range(600):
+                yield b" "
+                await asyncio.sleep(0.05)
+
+        return StreamingResponse(body(), media_type="application/json")
+
+    async with serve(app) as port:
+        target = await _public_target(world, service, miner, port, period)
+        started = time.monotonic()
+        row = await asyncio.wait_for(service.prober.probe(target), timeout=10)
+    assert (row.outcome, row.path) == (ProbeOutcome.TIMEOUT.value, "public")
+    assert time.monotonic() - started < public_wait_s(world.settings.timing.probe_timeout_s) + 1
+
+
+@pytest.mark.parametrize("declared", [False, True])
+async def test_a_huge_public_answer_is_never_read(world: World, service: ValidatorService, declared: bool) -> None:
+    """SEC2-1: the prober reads at most MAX_PUBLIC_ANSWER_BYTES of a public answer (a declared longer one not at
+    all), so a miner cannot make every validator that probes it buffer an answer of any size."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=22)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    chunk, chunks = b"x" * 65536, 512  # 32 MiB
+    app = FastAPI()
+
+    @app.post(PUBLIC_NONCE_PATH)
+    async def huge() -> StreamingResponse:
+        async def body() -> AsyncIterator[bytes]:
+            for _ in range(chunks):
+                yield chunk
+
+        headers = {"content-length": str(len(chunk) * chunks)} if declared else None
+        return StreamingResponse(body(), media_type="application/json", headers=headers)
+
+    async with serve(app) as port:
+        target = await _public_target(world, service, miner, port, period)
+        tracemalloc.start()
+        try:
+            row = await service.prober.probe(target)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert (row.outcome, row.path) == (ProbeOutcome.TIMEOUT.value, "public")
+    assert peak < 2 * 1024 * 1024
+
+
+async def test_a_probe_that_hangs_never_holds_the_round(world: World, service: ValidatorService, url: str,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC2-1: a whole probe is cut off after probe_deadline_s, so a target that hangs somewhere no path deadline
+    covers never holds the round (the probe loop waits for every probe of a round)."""
+    stuck = await world.add_miner(1, [SimPhoneSpec(index=0, seed=23)])
+    honest = await world.add_miner(2, [SimPhoneSpec(index=0, seed=24)])
+    await _connected(world, service, url, stuck)
+    await _connected(world, service, url, honest)
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    stuck_pub = (await _target(service, world, stuck, period)).device_pub
+    honest_pub = (await _target(service, world, honest, period)).device_pub
+    sign_nonce = service.hub.sign_nonce
+
+    async def hang(device_pub: str, nonce: str, timeout_s: float, *, miner_hotkey: str) -> NonceAnswer | None:
+        if device_pub == stuck_pub:
+            await asyncio.Event().wait()
+        return await sign_nonce(device_pub, nonce, timeout_s, miner_hotkey=miner_hotkey)
+
+    monkeypatch.setattr(service.hub, "sign_nonce", hang)
+    monkeypatch.setattr(probes, "probe_deadline_s", lambda timeout_s: 0.5)
+    rows = await asyncio.wait_for(service.prober.probe_all(), timeout=5)
+    assert [(r.device_pub, r.outcome) for r in rows] == [(honest_pub, ProbeOutcome.OK.value)]
+
+
+async def test_readiness_reports_a_probe_loop_that_ends_no_round(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC2-1: /readyz says when no probe round ended for three probe intervals."""
+    world = await build_world(tmp_path, timing={"probe_interval_s": 0.2, "probe_timeout_s": 0.1})
+    service = validator_service(world, tmp_path / "v")
+    await service.start()
+    try:
+        assert (await service.ready())["probes"]  # no round began yet
+        await service.prober.probe_all()
+        assert (await service.ready())["probes"]
+
+        async def never() -> list[ProbeTarget]:
+            await asyncio.Event().wait()
+            return []
+
+        monkeypatch.setattr(service.prober, "targets", never)
+        stuck = asyncio.create_task(service.prober.probe_all())
+        await asyncio.sleep(0.4)
+        assert (await service.ready())["probes"]
+        await asyncio.sleep(0.4)
+        assert not (await service.ready())["probes"]
+        stuck.cancel()
+    finally:
+        await service.close()
+        await world.gateway.aclose()
+
+
+# ---------------------------------------------------------------------------------------------- links the host closes
+
+
+async def _asked(host: ProbeHost) -> bool:
+    return host.sign_requests > 0
+
+
+async def test_a_link_closed_on_a_pending_nonce_is_a_failed_probe(world: World, service: ValidatorService,
+                                                                  url: str) -> None:
+    """K.2 (INC-ECO-2): a host that closes its probe link when a nonce for a phone that cannot sign arrives made the
+    probe UNKNOWN (never counted); now the closed link answers it as a failed probe."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=25)])
+    host = await _connected(world, service, url, miner, mode="dodge")
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    target = await _target(service, world, miner, period)
+    world.gateway.relay_up = False
+    row = await service.prober.probe(target)
+    assert (row.outcome, row.path) == (ProbeOutcome.TIMEOUT.value, "link") and host.sign_requests == 1
+
+
+async def test_a_link_replaced_on_a_pending_nonce_answers_it_unsigned(world: World, service: ValidatorService,
+                                                                      url: str) -> None:
+    """K.2: a host that reconnects while a nonce is pending has replaced the link it was asked on."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=26)])
+    silent = await _connected(world, service, url, miner, mode="silent")
+    pub = await device_pub_of(miner, miner.phones[0])
+    pending = asyncio.create_task(service.hub.sign_nonce(pub, "0" * 64, 10.0, miner_hotkey=miner.hotkey))
+    await eventually(lambda: _asked(silent))
+    again = ProbeHost(url, miner, service.hotkey)
+    await again.connect()
+    assert await asyncio.wait_for(pending, 5) == NonceAnswer(signature=None, error=LINK_CLOSED)
+    await again.close()
+
+
+async def test_a_validator_shutdown_leaves_a_pending_nonce_unreachable(world: World, service: ValidatorService,
+                                                                       url: str) -> None:
+    """K.2: links this validator closes itself reached no phone: their pending nonces never count."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=27)])
+    silent = await _connected(world, service, url, miner, mode="silent")
+    pub = await device_pub_of(miner, miner.phones[0])
+    pending = asyncio.create_task(service.hub.sign_nonce(pub, "0" * 64, 10.0, miner_hotkey=miner.hotkey))
+    await eventually(lambda: _asked(silent))
+    await service.hub.close_all()
+    assert await asyncio.wait_for(pending, 5) is None
+
+
+async def test_a_replaced_link_stops_working_through_its_hello(world: World, service: ValidatorService, url: str,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """DT2-1 / INC-DT-8: a link replaced while its Hello is checked stops there and owns nothing, so a host that
+    reconnects (or reconnects on purpose, again and again) never stacks identity checks of replaced links."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=28), SimPhoneSpec(index=1, seed=29)])
+    announce = service.hub._on_announce  # noqa: SLF001 - the identity check behind every announcement
+    checked: list[str] = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def held_first(hotkey: str, ann: DeviceAnnouncement) -> bool:
+        checked.append(ann.device_pub)
+        if len(checked) == 1:
+            started.set()
+            await release.wait()
+        return await announce(hotkey, ann)
+
+    monkeypatch.setattr(service.hub, "_on_announce", held_first)
+    stale = ProbeHost(url, miner, service.hotkey, mode="silent")
+    await stale.connect()
+    await asyncio.wait_for(started.wait(), 5)
+    live = await _connected(world, service, url, miner)
+    assert await stale.wait_closed() == 1000
+    release.set()
+    await asyncio.sleep(0.2)
+    assert len(checked) == 3  # the stale link's first announcement, then the live link's two
+    answer = await service.hub.sign_nonce(await device_pub_of(miner, miner.phones[0]), "0" * 64, 2.0,
+                                          miner_hotkey=miner.hotkey)
+    assert answer is not None and answer.signature is not None and stale.sign_requests == 0
+    await live.close()

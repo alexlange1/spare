@@ -19,8 +19,14 @@ A link **owns** a ``device_pub`` only if its announcement proves it (the announc
 for the link's hotkey, :func:`~spare.attestation.bundle.proves_ownership`). An announcement that proves nothing is
 logged and kept for that link alone (its bundles are still taken and rejected); it never blocks or redirects the
 owner, and it never closes the socket. Nonces go to the link of the hotkey whose verified bundle the probe tests,
-and only if that link owns the phone. A new socket from the same hotkey replaces the old one (host reconnects).
+and only if that link owns the phone. A new socket from the same hotkey replaces the old one (host reconnects); the
+replaced link stops working through its ``Hello`` and owns nothing, so reconnecting never stacks identity checks.
 Bundle handling never closes a socket on an internal error: the bundle is dropped and logged.
+
+A nonce is sent within the probe timeout, so a host that stops reading cannot hold a probe. A link the host closes or
+replaces while a nonce is pending answers that nonce without a signature (a failed probe, lead decision K.2): closing
+the link is no way out of a probe the phone would fail. Only links this validator closes itself (shutdown) leave
+their pending nonces unanswered.
 """
 
 from __future__ import annotations
@@ -69,6 +75,7 @@ _PROBE_TYPES = (Hello, DeviceUpdate, DeviceGone, BundlePush, NonceSigned, Pong)
 _MAX_BYTES: dict[type, int] = {DeviceUpdate: MAX_DEVICE_UPDATE_BYTES, BundlePush: MAX_BUNDLE_PUSH_BYTES}
 MAX_MESSAGE_BYTES = MAX_HELLO_BYTES
 HELLO_TIMEOUT_S = 10.0
+LINK_CLOSED = "link closed during the nonce"  # the error of a nonce whose link the host closed or replaced
 
 LINKS = METRICS.gauge("spare_validator_probe_links", "Miner hosts connected on the probe link.")
 VIOLATIONS = METRICS.counter("spare_validator_probe_violations_total", "Probe-link sockets closed for a rule "
@@ -99,7 +106,8 @@ class _Link:
     websocket: WebSocket
     devices: dict[str, DeviceAnnouncement] = field(default_factory=dict)  # announced here (proven or not)
     owned: set[str] = field(default_factory=set)  # announced here with a proof of ownership
-    pending: dict[str, tuple[str, str, asyncio.Future[NonceSigned]]] = field(default_factory=dict)
+    # req_id -> (device_pub, nonce, answer); an answer of None means the link closed while the nonce was pending
+    pending: dict[str, tuple[str, str, asyncio.Future[NonceSigned | None]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
 
@@ -121,6 +129,7 @@ class ProbeHub:
         self._on_gone = on_gone
         self._ping_s = ping_s
         self._links: dict[str, _Link] = {}
+        self._closing = False  # this validator is shutting down: it closes the links itself
 
     # ------------------------------------------------------------------ queries
 
@@ -133,10 +142,13 @@ class ProbeHub:
 
     async def sign_nonce(self, device_pub: str, nonce: str, timeout_s: float, *,
                          miner_hotkey: str) -> NonceAnswer | None:
-        """Ask ``miner_hotkey``'s host to have its phone ``device_pub`` sign ``nonce``.
+        """Ask ``miner_hotkey``'s host to have its phone ``device_pub`` sign ``nonce``, all within ``timeout_s``
+        (sending included).
 
-        Returns None when that hotkey has no live link or its link does not own the device, a
-        :class:`NonceAnswer` otherwise.
+        Returns None when the nonce did not reach a phone: that hotkey has no live link, its link does not own the
+        device, the send failed, or this validator closed the link (shutdown). A link the host closes or replaces
+        while the nonce is pending gives an answer without a signature (:data:`LINK_CLOSED`); otherwise the host's
+        :class:`NonceAnswer`.
 
         Raises:
             TimeoutError: the host did not answer within ``timeout_s``.
@@ -145,19 +157,27 @@ class ProbeHub:
         if link is None or link.closed or device_pub not in link.owned:
             return None
         req_id = secrets.token_hex(8)
-        future: asyncio.Future[NonceSigned] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[NonceSigned | None] = asyncio.get_running_loop().create_future()
         link.pending[req_id] = (device_pub, nonce, future)
         try:
-            await link.send(SignNonce(req_id=req_id, device_pub=device_pub, nonce=nonce,
-                                      validator_hotkey=self._validator_hotkey))
             async with asyncio.timeout(timeout_s):
+                try:
+                    await link.send(SignNonce(req_id=req_id, device_pub=device_pub, nonce=nonce,
+                                              validator_hotkey=self._validator_hotkey))
+                except (WebSocketDisconnect, RuntimeError, ConnectionError) as exc:
+                    logger.info("probe link failed during a nonce: %s", type(exc).__name__,
+                                extra={"miner_hotkey": link.hotkey})
+                    return None
                 answer = await future
-        except (WebSocketDisconnect, RuntimeError, ConnectionError) as exc:
-            logger.info("probe link failed during a nonce: %s", type(exc).__name__,
-                        extra={"miner_hotkey": link.hotkey})
-            return None
         finally:
             link.pending.pop(req_id, None)
+        if answer is None:
+            if self._closing:
+                return None
+            logger.info("probe link closed during a nonce", extra={"event": "probe_link_closed_on_nonce",
+                                                                    "miner_hotkey": link.hotkey,
+                                                                    "device_pub": device_pub})
+            return NonceAnswer(signature=None, error=LINK_CLOSED)
         if answer.signature is None:
             return NonceAnswer(signature=None, error=answer.error or "no signature")
         try:
@@ -184,6 +204,8 @@ class ProbeHub:
             if not isinstance(first, Hello):
                 raise ProbeViolation("first message must be hello")
             await self._attach(link, first)
+            if link.closed:  # replaced while its Hello was checked
+                return
             async with asyncio.TaskGroup() as group:
                 pinger = group.create_task(self._ping(link), name=f"probe-ping-{hotkey[:8]}")
                 try:
@@ -207,8 +229,14 @@ class ProbeHub:
         finally:
             await self._detach(link)
 
+    def begin_shutdown(self) -> None:
+        """This validator is stopping: the links that close from now on are closed by it, so their pending nonces
+        reached no phone (unreachable, never a failed probe)."""
+        self._closing = True
+
     async def close_all(self) -> None:
         """Close every link (shutdown)."""
+        self.begin_shutdown()
         for link in list(self._links.values()):
             with contextlib.suppress(Exception):
                 await link.websocket.close(code=1001, reason="validator shutting down")
@@ -243,6 +271,8 @@ class ProbeHub:
         self._links[link.hotkey] = link
         LINKS.set(len(self._links))
         for announcement in hello.devices:
+            if link.closed:  # replaced by a newer link of this hotkey: the newer Hello counts, this one stops
+                return
             await self._announce(link, announcement)
         logger.info("probe link up with %d device(s)", len(hello.devices),
                     extra={"event": "probe_link_up", "miner_hotkey": link.hotkey})
@@ -253,7 +283,7 @@ class ProbeHub:
         link.closed = True
         for _, _, future in link.pending.values():
             if not future.done():
-                future.set_exception(ConnectionError("probe link closed"))
+                future.set_result(None)  # closed while pending: see sign_nonce
         link.pending.clear()
         if self._links.get(link.hotkey) is link:
             del self._links[link.hotkey]
@@ -269,6 +299,8 @@ class ProbeHub:
         except Exception:  # never let a handler defect close the link
             logger.exception("announcement failed", extra={"miner_hotkey": link.hotkey, "device_pub": pub})
             proven = False
+        if link.closed:  # closed or replaced during the check: a dead link owns nothing
+            return
         if proven:
             link.owned.add(pub)
             return

@@ -243,7 +243,8 @@ async def device_pub_of(miner: Miner, phone: SimPhone) -> str:
 
 
 class ProbeHost:
-    """An in-test miner host speaking the probe link (no spare.miner import). ``mode``: sign, garbage, silent."""
+    """An in-test miner host speaking the probe link (no spare.miner import). ``mode``: sign, garbage, silent, or
+    dodge (closes its link instead of answering a nonce)."""
 
     def __init__(self, url: str, miner: Miner, validator_hotkey: str, *, mode: str = "sign") -> None:
         self.url = url
@@ -288,6 +289,10 @@ class ProbeHost:
 
     async def _answer(self, request: SignNonce) -> None:
         if self.mode == "silent":
+            return
+        if self.mode == "dodge":
+            assert self.ws is not None
+            await self.ws.close()
             return
         signature: str | None
         error = None

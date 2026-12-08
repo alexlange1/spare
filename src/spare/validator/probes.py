@@ -12,12 +12,18 @@ order, until one answers:
 
 Outcome: ``OK`` (a valid signature), ``BAD_SIG`` (an answer that does not verify), ``TIMEOUT`` (a path reached the
 host or phone but no signature came back in time, or the phone answered without signing: ``NonceSigned`` without a
-signature on the link, ``DEVICE_REFUSED`` or ``ACTION_TIMEOUT`` from the relay), ``UNKNOWN`` (no path was reachable
-at all, e.g. the relay's ``DEVICE_LOST``: never counted, so a gateway outage costs miners nothing). The relay waits
-:func:`relay_wait_s` for the phone before it answers ``ACTION_TIMEOUT``; the validator waits :data:`RELAY_MARGIN_S`
-longer, so a host that is connected to the gateway but stays silent is a ``TIMEOUT`` and only a relay that does not
-answer at all leaves the probe unreachable. Each probe is stored with its ledger period; at scoring time it counts
-only if the gateway's verified available set of that period shows the device admitted for some of it.
+signature on the link, a link the host closed or replaced while the nonce was pending, ``DEVICE_REFUSED`` or
+``ACTION_TIMEOUT`` from the relay, a public endpoint that answers too slowly or with more than a nonce answer),
+``UNKNOWN`` (no path was reachable at all, e.g. the relay's ``DEVICE_LOST``: never counted, so a gateway outage costs
+miners nothing). The relay waits :func:`relay_wait_s` for the phone before it answers ``ACTION_TIMEOUT``; the
+validator waits :data:`RELAY_MARGIN_S` longer, so a host that is connected to the gateway but stays silent is a
+``TIMEOUT`` and only a relay that does not answer at all leaves the probe unreachable. Each probe is stored with its
+ledger period; at scoring time it counts only if the gateway's verified available set of that period shows the
+device admitted for some of it.
+
+Every path has a deadline of its own (the public endpoint :func:`public_wait_s`, read as a stream of at most
+:data:`MAX_PUBLIC_ANSWER_BYTES`), and a whole probe is cut off after :func:`probe_deadline_s`, so no endpoint a miner
+controls can hold a probe round or make the prober buffer a large answer.
 """
 
 from __future__ import annotations
@@ -54,6 +60,8 @@ RELAY_MARGIN_S = 2.0  # the validator waits this much longer for the relay's ans
 # Relay answers that mean the phone was reached but gave no signature: a failed probe, like an unsigned answer on the
 # probe link. DEVICE_LOST (the host is not on the gateway hub) stays unreachable.
 RELAY_FAILED_PROBE = frozenset({ErrorCode.ACTION_TIMEOUT, ErrorCode.DEVICE_REFUSED})
+MAX_PUBLIC_ANSWER_BYTES = 4096  # a nonce answer is a few hundred bytes: the prober never reads more of a public one
+DEADLINE_MARGIN_S = 3.0  # what a whole probe may take beyond the deadlines of its paths
 PROBES = METRICS.counter("spare_validator_probes_total", "Liveness probes by outcome and path.", ("outcome", "path"))
 
 
@@ -98,6 +106,18 @@ def relay_wait_s(probe_timeout_s: float) -> float:
     return max(RELAY_MIN_WAIT_S, 2 * probe_timeout_s)
 
 
+def public_wait_s(probe_timeout_s: float) -> float:
+    """How long the public path may take: the connection (one slower than the probe timeout leaves the path
+    unreachable), then the answer."""
+    return 2 * probe_timeout_s
+
+
+def probe_deadline_s(probe_timeout_s: float) -> float:
+    """The most one probe may take: the deadlines of the link, the relay and the public path, and a margin."""
+    return (probe_timeout_s + relay_wait_s(probe_timeout_s) + RELAY_MARGIN_S + public_wait_s(probe_timeout_s)
+            + DEADLINE_MARGIN_S)
+
+
 def ledger_period(period_ms: int, at_ms: int | None = None) -> int:
     """The ledger period of a wall-clock moment (validators probe in gateway-clock periods)."""
     return (wall_clock_ms() if at_ms is None else at_ms) // period_ms
@@ -123,6 +143,7 @@ class Prober:
         self._public = httpx.AsyncClient(transport=public_transport, timeout=timeout_s, follow_redirects=False)
         self._semaphore = asyncio.Semaphore(max(1, concurrency))
         self._clock_ms = clock_ms or wall_clock_ms
+        self._progress_s: float | None = None  # monotonic: the end of the last round (the start of the first before)
 
     async def aclose(self) -> None:
         await self._public.aclose()
@@ -133,18 +154,35 @@ class Prober:
         return [ProbeTarget(pub, row.miner_hotkey, row.identity_spki) for pub, row in sorted(rows.items())
                 if row.identity_spki is not None]
 
+    def round_age_s(self) -> float:
+        """Seconds since the last probe round ended (since the first one began, before any ended; 0 before that):
+        readiness reports a probe loop that stopped making rounds."""
+        return 0.0 if self._progress_s is None else time.monotonic() - self._progress_s
+
     async def probe_all(self) -> list[ProbeRow]:
-        """Probe every target once, concurrently (bounded)."""
+        """Probe every target once, concurrently (bounded). A probe that takes longer than :func:`probe_deadline_s`
+        or fails is logged and dropped, so no target holds or ends the round."""
+        if self._progress_s is None:
+            self._progress_s = time.monotonic()
         targets = await self.targets()
         results: list[ProbeRow] = []
+        deadline_s = probe_deadline_s(self._timeout_s)
 
         async def one(target: ProbeTarget) -> None:
+            extra = {"device_pub": target.device_pub, "miner_hotkey": target.miner_hotkey}
             async with self._semaphore:
-                results.append(await self.probe(target))
+                try:
+                    async with asyncio.timeout(deadline_s):
+                        results.append(await self.probe(target))
+                except TimeoutError:
+                    logger.error("probe did not end within %.1f s", deadline_s, extra={**extra, "event": "probe_stuck"})
+                except Exception:
+                    logger.exception("probe failed", extra={**extra, "event": "probe_failed"})
 
         async with asyncio.TaskGroup() as group:
             for target in targets:
                 group.create_task(one(target))
+        self._progress_s = time.monotonic()
         return results
 
     async def probe(self, target: ProbeTarget) -> ProbeRow:
@@ -215,21 +253,41 @@ class Prober:
         request = NonceRequest(device_pub=target.device_pub, nonce=nonce, validator_hotkey=self._validator_hotkey)
         url = f"http://{neuron.axon}{PUBLIC_NONCE_PATH}"
         try:
-            response = await self._public.post(url, json=request.model_dump(mode="json"),
-                                               auth=BtAuth(self._signer, target.miner_hotkey))
+            async with asyncio.timeout(public_wait_s(self._timeout_s)):
+                async with self._public.stream("POST", url, json=request.model_dump(mode="json"),
+                                               headers={"Accept-Encoding": "identity"},
+                                               auth=BtAuth(self._signer, target.miner_hotkey)) as response:
+                    if response.status_code in (404, 409, 410):
+                        return _Reach.TIMEOUT if response.status_code == 410 else _Reach.UNREACHABLE
+                    if response.status_code != 200:
+                        return _Reach.TIMEOUT
+                    body = await _capped_body(response, MAX_PUBLIC_ANSWER_BYTES)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol, httpx.InvalidURL):
             return _Reach.UNREACHABLE
-        except httpx.HTTPError:
+        except (httpx.HTTPError, TimeoutError):  # reached, but no complete answer in time
             return _Reach.TIMEOUT
-        if response.status_code in (404, 409, 410):
-            return _Reach.TIMEOUT if response.status_code == 410 else _Reach.UNREACHABLE
-        if response.status_code != 200:
+        if body is None:
             return _Reach.TIMEOUT
         try:
-            answer = NonceResponse.model_validate(response.json())
-        except (ValueError, ValidationError):
+            answer = NonceResponse.model_validate_json(body)
+        except ValidationError:
             return _Reach.TIMEOUT
         return _signature(answer, target, nonce)
+
+
+async def _capped_body(response: httpx.Response, limit: int) -> bytes | None:
+    """The body of a streamed response, read up to ``limit`` bytes; None if it is longer, says so, or is encoded (the
+    prober asks for no encoding, so a small body cannot unpack into a large one)."""
+    length = response.headers.get("content-length", "0")
+    if response.headers.get("content-encoding", "identity") != "identity" or not length.isdigit() \
+            or int(length) > limit:
+        return None
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
 
 
 def _signature(response: NonceResponse, target: ProbeTarget, nonce: str) -> bytes | _Reach:

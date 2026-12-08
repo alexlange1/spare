@@ -59,6 +59,7 @@ RELAY_BUNDLES_S = 60.0
 PRUNE_MIN_INTERVAL_S = 60.0  # the store is pruned once per ledger period, at most once a minute
 STATUS_CACHE_S = 2.0  # GET /v1/status is public: one document serves every request for this long
 DEVICE_TTL_PERIODS = 3  # announcements not refreshed for this many attestation periods are forgotten
+PROBE_ROUNDS_LATE = 3  # not ready when no probe round ended for this many probe intervals
 
 
 class ValidatorStartupError(RuntimeError):
@@ -222,10 +223,12 @@ class ValidatorService:
         return document
 
     async def ready(self) -> dict[str, bool]:
-        """Chain scan caught up and no block range of its history unread (``chain_history``), gateway reachable,
-        and no loop waiting to be restarted after a crash."""
+        """Chain scan caught up and no block range of its history unread (``chain_history``), gateway reachable, no
+        loop waiting to be restarted after a crash, and a probe round ended within the last
+        :data:`PROBE_ROUNDS_LATE` probe intervals (``probes``)."""
         return {"chain": await self.watcher.caught_up(), "chain_history": not await self.store.scan_gaps(),
-                "gateway": self.ledger.gateway_reachable, "loops": self.loops is None or not self.loops.down}
+                "gateway": self.ledger.gateway_reachable, "loops": self.loops is None or not self.loops.down,
+                "probes": self.prober.round_age_s() < PROBE_ROUNDS_LATE * self.timing.probe_interval_s}
 
     async def advertise(self) -> None:
         """Publish the probe endpoint (``validator.public_url``) as this hotkey's axon if it changed."""
@@ -287,6 +290,7 @@ class ValidatorService:
         try:
             await stop.wait()
         finally:
+            self.hub.begin_shutdown()  # uvicorn closes the probe links: nonces pending on them reached no phone
             server.should_exit = True
             await task
 
