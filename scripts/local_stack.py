@@ -14,6 +14,7 @@ Usage::
     .venv/bin/python -m scripts.local_stack --network mock --profile test
     .venv/bin/python -m scripts.local_stack --network local --profile demo --duration 300
     .venv/bin/python -m scripts.local_stack --kill-gateway-after 30 --outage 5
+    .venv/bin/python -m scripts.local_stack --kill-gateway-after 30 --outage 2 --graceful
 
 Ctrl-C (or SIGTERM) stops everything in reverse order: miners, validators, gateway, fake chain. Children run in
 their own sessions, so the terminal's Ctrl-C reaches only this supervisor, which then shuts them down in order.
@@ -216,13 +217,18 @@ async def wait_for_device_set(stack: Stack, miner_index: int, timeout_s: float =
     log.warning("miner %d did not attest within %.0f s; starting the other miners anyway", miner_index, timeout_s)
 
 
-async def outage(stack: Stack, gateway: Child, after_s: float, outage_s: float, stop: asyncio.Event) -> None:
-    """Kill the gateway (SIGKILL, no graceful shutdown) after ``after_s`` and restart it ``outage_s`` later."""
+async def outage(stack: Stack, gateway: Child, after_s: float, outage_s: float, stop: asyncio.Event, *,
+                 graceful: bool = False) -> None:
+    """Stop the gateway after ``after_s`` and restart it ``outage_s`` later: SIGKILL (no graceful shutdown), or with
+    ``graceful`` SIGTERM (the gateway's own shutdown, as on a deploy)."""
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(stop.wait(), after_s)
         return
-    log.warning("killing the gateway for %.0f s (outage scenario)", outage_s)
-    await gateway.stop(signal.SIGKILL)
+    if graceful:
+        log.warning("stopping the gateway (SIGTERM) for %.0f s (restart scenario)", outage_s)
+    else:
+        log.warning("killing the gateway for %.0f s (outage scenario)", outage_s)
+    await gateway.stop(signal.SIGTERM if graceful else signal.SIGKILL)
     stack.children.remove(gateway)
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(stop.wait(), outage_s)
@@ -264,7 +270,8 @@ async def run(args: argparse.Namespace) -> int:
         print_summary(stack)
         tasks = []
         if args.kill_gateway_after is not None:
-            tasks.append(asyncio.create_task(outage(stack, gateway, args.kill_gateway_after, args.outage, stop)))
+            tasks.append(asyncio.create_task(outage(stack, gateway, args.kill_gateway_after, args.outage, stop,
+                                                    graceful=args.graceful)))
         code = await supervise(stack, stop, args.duration)
         for task in tasks:
             task.cancel()
@@ -339,7 +346,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="outage scenario: SIGKILL the gateway after S seconds, restart it after --outage")
     parser.add_argument("--outage", type=float, default=None, metavar="S",
                         help="outage length in seconds (default: two ledger periods)")
+    parser.add_argument("--graceful", action="store_true",
+                        help="with --kill-gateway-after: stop the gateway with SIGTERM (its graceful shutdown, as on a "
+                             "deploy) instead of SIGKILL")
     args = parser.parse_args(argv)
+    if args.graceful and args.kill_gateway_after is None:
+        parser.error("--graceful needs --kill-gateway-after")
     if args.network == "local" and args.profile == "test":
         parser.error("the test profile is for the fake chain; use --profile demo on a localnet")
     if args.network == "mock" and args.skip_bootstrap:

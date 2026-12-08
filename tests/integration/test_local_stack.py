@@ -142,8 +142,11 @@ def test_cli_guards() -> None:
         parse_args(["--network", "local", "--profile", "test"])
     with pytest.raises(SystemExit):
         parse_args(["--network", "mock", "--skip-bootstrap"])
+    with pytest.raises(SystemExit):
+        parse_args(["--graceful"])
     args = parse_args(["--profile", "test", "--run-dir", "x"])
-    assert args.outage == 5.0 and args.run_dir.is_absolute()
+    assert args.outage == 5.0 and args.run_dir.is_absolute() and not args.graceful
+    assert parse_args(["--kill-gateway-after", "30", "--outage", "2", "--graceful"]).graceful
 
 
 async def _run(*argv: str, timeout_s: float) -> tuple[int, str]:
