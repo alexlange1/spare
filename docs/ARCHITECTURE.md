@@ -153,7 +153,8 @@ input: every bad certificate, extension or bundle maps to a `RejectReason`.
    `status_list_max_age` blocks new admissions. A `file://` list is as old as its modification time. A
    document with more than 1 % malformed entries, with no entries, or with fewer than half of the last good copy's
    entries is refused and the last good copy kept (fail closed). A new list turns ok verdicts with a listed
-   certificate into `revoked` rejections, at the gateway as at validators.
+   certificate into `revoked` rejections, at the gateway as at validators (there every verdict of the 64-period
+   history, so a revoked key's old `K_id` bindings end at once).
 4. Attestation extension only on the leaf; tolerant DER reader; unknown tags kept and flagged.
 5. Security level TEE or StrongBox, equal for attestation and KeyMint.
 6. `deviceLocked` and `verifiedBootState == Verified`.
@@ -203,9 +204,12 @@ miner's `sd1` device-set commitments containing it (with verified bundles) endin
 first-commit block, then lowest UID. `K_id` bindings are the (`device_pub`, `device_id`, attestation period) of
 the validator's ok, unrevoked verdicts of the last 64 attestation periods. A `K_id` bound to two `device_id`s is
 `KID_CONFLICT`; another phone carrying one of those `device_id`s is `KID_CONFLICT` only without a binding of its
-own to it, or when its first binding is newer than the conflicting `K_id`'s first binding to it. Otherwise the
+own to it, or when its first binding is more than one period newer than the conflicting `K_id`'s first binding to
+it (a previous-period bundle still verifies, so a binding can be dated one period back). Otherwise the
 keeper rule decides, so a leaked keybox that attests a victim's serial cannot take the phone that attested it
-first. Validators give the shadow reason `FACTORY_FANOUT` to phones behind a factory batch key (SPKI of the
+first. A validator reproduces an `sd1` root from the bundles the hotkey pushed for the period (all, or the verified
+ones), or from those that had arrived by the commitment's block time, so a bundle pushed after a commitment landed
+never breaks it. Validators give the shadow reason `FACTORY_FANOUT` to phones behind a factory batch key (SPKI of the
 certificate two below the root; certificate 1 of a 3-certificate chain) that backs more than
 `ValidatorConfig.factory_fanout_max` (16) `device_id`s of one hotkey or appears under several hotkeys;
 `ValidatorStatus.factory_batches` lists the counts. Enforcing it is a later decision.
@@ -328,10 +332,11 @@ at a restart whose host does not come back within the grace (counted from the ga
 `DEVICE_LOST`. A shutdown is never inferred from a WebSocket close code (a host can send any).
 
 Relay: each validator gets one nonce in flight and 4 per probe interval per phone, else `RATE_LIMITED`.
-`POST /v1/relay/nonce` answers `DEVICE_LOST` (410) only when the host is not connected, `DEVICE_REFUSED` (502)
-when the phone did not sign and `ACTION_TIMEOUT` (504) without an answer. The relay waits max(1 s, 2 × probe
-timeout) for the phone; validators wait 2 s longer, so a connected host that stays silent is a TIMEOUT probe and
-only a relay that gives no answer at all is UNKNOWN.
+`POST /v1/relay/nonce` answers `DEVICE_LOST` (410) only when the host is not connected when asked (or the gateway
+is shutting down), `DEVICE_REFUSED` (502) when the phone did not sign and `ACTION_TIMEOUT` (504) without an answer,
+also when the host's socket closes, is replaced or is dropped while the nonce is pending. The relay waits max(1 s,
+2 × probe timeout) for the phone; validators wait 2 s longer, so a connected host that stays silent, or drops its
+socket on the nonce, is a TIMEOUT probe and only a relay that gives no answer at all is UNKNOWN.
 
 Periods: period P closes at `(P+1)·period + grace`. Every period gets a header. The newest closed period is
 committed; its `prev` chain covers the older uncommitted periods, which are not committed separately (status
@@ -369,7 +374,8 @@ that a reorg dropped or moved goes back to pending (found where it landed, or re
   a refused connection and of one accepted while the server closes at once (never left to the garbage
   collector), and retries a failing accept after 50 ms doubling to 5 s. The policy's private DNS check is bounded
   (TLS handshake on port 853: 5 s connect, 5 s per read, 15 s in all); the agent then writes
-  `private_dns_specifier` and `private_dns_mode = hostname` itself.
+  `private_dns_specifier` and `private_dns_mode = hostname` itself and reports the step applied only when the mode
+  and host read back show it.
 - Dials the gateway hub and every validator probe link (from the metagraph's axons and
   `MinerConfig.validators`) with btauth; reconnects with backoff. On a probe link it verifies the validator's
   `ProbeWelcome` signature before sending `Hello` or bundles. On the hub it skips a `Ping` or `Ack` that arrives
@@ -377,7 +383,7 @@ that a reorg dropped or moved goes back to pending (found where it landed, or re
 - Each attestation period: reads the anchor block hash, asks each phone for `serial_attestation`, pushes the
   bundle on every link, and commits `sd1|…` for its device set. A refused `sd1` is retried until the period
   ends, unless it is `HotKeyNotRegisteredInSubNet`; meanwhile phones still without a bundle are retried every few
-  seconds, and the commitment keeps the period's first-round device set.
+  seconds, and every attempt commits the phones attested so far.
 - Leases: `start_session` → `LeaseReady` (the phone gets `provision_timeout − 2 s`; a `LeaseStop` during the
   start ends the session as soon as it started, `LeaseFailed`); `tick(seq)` every `receipt_interval`, scheduled
   from the last receipt (the host store keeps its `t_ms`) → `ReceiptPush`; a failed tick is retried every
@@ -477,8 +483,8 @@ excluded like them, and nobody is blamed. It is judged again once the range is r
    GOOD period whose available set is not verified yet counts as `up_ms` 0; with Σ `up_ms` = 0 the device gets
    no availability). `q = OK / (OK + TIMEOUT + BAD_SIG)` over the known probes sent in GOOD periods in which the
    device was admitted (`q = 0` without any). A probe tries the probe link, the gateway relay, then the public
-   endpoint: a relay answer `DEVICE_REFUSED` or `ACTION_TIMEOUT` is a TIMEOUT, and `DEVICE_LOST` or no reachable
-   path is UNKNOWN, which never counts. A probe link the host closes or replaces while the nonce is pending is a
+   endpoint: a relay answer `DEVICE_REFUSED` or `ACTION_TIMEOUT` (also for a hub socket the host drops on the
+   nonce, §7 Relay) is a TIMEOUT, and `DEVICE_LOST` or no reachable path is UNKNOWN, which never counts. A probe link the host closes or replaces while the nonce is pending is a
    TIMEOUT (links the validator closes itself, at shutdown, leave it UNKNOWN); a public answer slower than two
    probe timeouts or longer than 4 KiB is a TIMEOUT. Every path has its own deadline, and a whole probe is cut
    off after their sum plus 3 s. `f = 0.5` until the device's first passed hidden job.
