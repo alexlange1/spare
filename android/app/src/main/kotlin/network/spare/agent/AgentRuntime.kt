@@ -49,17 +49,27 @@ class AgentRuntime private constructor(context: Context) {
     val isDeviceOwnerInSystemUser: Boolean
         get() = userManager.isSystemUser && dpm.isDeviceOwnerApp(app.packageName)
 
-    /** Re-assert the device-owner policy and remove users left over from a previous process. Exclusive lane. */
-    fun initialize() {
+    /**
+     * Remove the users a previous process left behind (none while a session is open). Removing a user stops its
+     * apps, including one that took the agent's socket name while the agent was down. Exclusive lane.
+     */
+    fun removeLeftoverUsers() = asDeviceOwner("leftover user removal") {
+        if (sessions.openLeaseId() == null) sessions.removeStaleUsers()
+    }
+
+    /** Re-assert the device-owner policy. Blocks on the private DNS check. Exclusive lane. */
+    fun applyPolicy() = asDeviceOwner("device-owner policy") { policy.applyDeviceOwner() }
+
+    /** Run [block] only as the device owner in user 0, and log its failure instead of throwing. */
+    private fun asDeviceOwner(step: String, block: () -> Unit) {
         if (!isDeviceOwnerInSystemUser) {
-            Log.w(TAG, "not the device owner in user 0; policies not applied")
+            Log.w(TAG, "not the device owner in user 0; $step skipped")
             return
         }
         try {
-            policy.applyDeviceOwner()
-            if (sessions.openLeaseId() == null) sessions.removeStaleUsers()
+            block()
         } catch (e: Exception) {
-            Log.e(TAG, "initialization failed", e) // an executor thread must not take the process down
+            Log.e(TAG, "$step failed", e) // an executor thread must not take the process down
         }
     }
 

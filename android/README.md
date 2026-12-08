@@ -11,8 +11,8 @@ The host talks to it over the protocol `spare-agent/1`, specified in `src/spare/
 
 | Path | What |
 |---|---|
-| `app/src/main/kotlin/network/spare/agent/core/` | Plain Kotlin, no Android imports, unit-tested on the JVM: JSON parser and canonical writer (byte-identical to `spare.crypto.canonical`), preimage builders, receipt sequencing, served-time clock, session slot, JSON-lines framing, pipelined dispatcher, policy plan, LAN ranges |
-| `.../agent/AgentService.kt` | Foreground service (type `systemExempted`) in user 0: re-applies policy, serves the socket |
+| `app/src/main/kotlin/network/spare/agent/core/` | Plain Kotlin, no Android imports, unit-tested on the JVM: JSON parser and canonical writer (byte-identical to `spare.crypto.canonical`), preimage builders, receipt sequencing, served-time clock, session slot, JSON-lines framing, pipelined dispatcher, policy plan, LAN ranges, socket bind retry with backoff |
+| `.../agent/AgentService.kt` | Foreground service (type `systemExempted`) in user 0: removes leftover users, serves the socket (retrying the bind while its name is taken), re-applies policy |
 | `.../agent/AgentServer.kt` | Abstract `LocalServerSocket` `spare-agent`, peer uid must be 2000 (adbd) or 0 |
 | `.../agent/AgentOps.kt` | The ten ops; slow ones on an exclusive lane, reads and ticks (asked for by seq, so a lost answer is sent again) on a shared lane, nonce signatures on their own lane with a queue of four (`busy` beyond) |
 | `.../agent/IdentityKey.kt` | `K_id`: AndroidKeyStore EC P-256, `setAttestationChallenge(enroll_challenge)`, device properties, StrongBox with TEE fallback |
@@ -83,7 +83,7 @@ Model gate first: `adb shell pm get-max-users` must be at least 2, `adb shell pm
    adb shell dpm list-owners
    ```
 
-   `onEnabled` starts `AgentService`, which applies the device-owner policy and opens the socket.
+   `onEnabled` starts `AgentService`, which opens the socket and applies the device-owner policy.
 4. Reach the agent from the host:
 
    ```bash
@@ -116,6 +116,12 @@ A release (non-testOnly) device owner goes only with a factory reset.
 - **Restarts.** A reboot ends a session: renter users are ephemeral, and `boot_id` changes. If only the agent
   process restarts, it switches back to user 0 and removes leftover users. The host then gets `no_session`
   and bills up to the last receipt.
+- **Socket name.** `@spare-agent` is in the abstract namespace that every app shares, so any app, also one in a
+  renter user, can take it while the agent is down. The service never stops over a failed bind: it first
+  removes leftover users, which stops their apps, then binds, retrying after 0.5 s, doubling to 30 s, for as
+  long as it runs (`BindRetry`, `Backoff.SOCKET_BIND`); the device-owner policy is re-applied after that,
+  because its private DNS check can block. The host accepts whatever answers only after it signs a fresh
+  nonce with `K_id`.
 - **ADB safety.** `no_debugging_features` is never set, on user 0 or on renter users. The DO clears it and
   re-asserts `ADB_ENABLED=1` on every boot and every `policy_apply`.
 - **`hello` extras.** Besides the contract fields it reports `protocol`. `headless_system_user` and `multi_user`
