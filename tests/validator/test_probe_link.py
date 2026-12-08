@@ -45,6 +45,7 @@ from .helpers import (
     Miner,
     ProbeHost,
     World,
+    announcement,
     build_world,
     device_pub_of,
     eventually,
@@ -670,4 +671,33 @@ async def test_a_replaced_link_stops_working_through_its_hello(world: World, ser
     answer = await service.hub.sign_nonce(await device_pub_of(miner, miner.phones[0]), "0" * 64, 2.0,
                                           miner_hotkey=miner.hotkey)
     assert answer is not None and answer.signature is not None and stale.sign_requests == 0
+    await live.close()
+
+
+async def test_a_replaced_link_handles_none_of_its_queued_messages(world: World, service: ValidatorService, url: str,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """DT2-1 / INC-DT-8: messages a host queued on a link before it reconnected are dropped with the link."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=30), SimPhoneSpec(index=1, seed=31)])
+    announce = service.hub._on_announce  # noqa: SLF001 - the identity check behind every announcement
+    checked: list[str] = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def held_third(hotkey: str, ann: DeviceAnnouncement) -> bool:
+        checked.append(ann.device_pub)
+        if len(checked) == 3:  # the first DeviceUpdate after the Hello's two phones
+            started.set()
+            await release.wait()
+        return await announce(hotkey, ann)
+
+    monkeypatch.setattr(service.hub, "_on_announce", held_third)
+    stale = await _connected(world, service, url, miner, mode="silent")
+    for phone in miner.phones:
+        await stale.send_raw(DeviceUpdate(device=await announcement(miner, phone)).model_dump_json())
+    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.sleep(0.1)  # the second DeviceUpdate waits in the link's queue
+    live = await _connected(world, service, url, miner)
+    assert await stale.wait_closed() == 1000
+    release.set()
+    await asyncio.sleep(0.2)
+    assert len(checked) == 5  # the stale Hello's two, its first DeviceUpdate, the live Hello's two
     await live.close()

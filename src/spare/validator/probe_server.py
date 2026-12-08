@@ -20,7 +20,8 @@ for the link's hotkey, :func:`~spare.attestation.bundle.proves_ownership`). An a
 logged and kept for that link alone (its bundles are still taken and rejected); it never blocks or redirects the
 owner, and it never closes the socket. Nonces go to the link of the hotkey whose verified bundle the probe tests,
 and only if that link owns the phone. A new socket from the same hotkey replaces the old one (host reconnects); the
-replaced link stops working through its ``Hello`` and owns nothing, so reconnecting never stacks identity checks.
+replaced link stops working through its ``Hello`` and its messages and owns nothing, so reconnecting never stacks
+identity checks.
 Bundle handling never closes a socket on an internal error: the bundle is dropped and logged.
 
 A nonce is sent within the probe timeout, so a host that stops reading cannot hold a probe. A link the host closes or
@@ -209,7 +210,7 @@ class ProbeHub:
             async with asyncio.TaskGroup() as group:
                 pinger = group.create_task(self._ping(link), name=f"probe-ping-{hotkey[:8]}")
                 try:
-                    while True:
+                    while not link.closed:  # a replaced link handles nothing more
                         await self._dispatch(link, await self._receive(link))
                 finally:
                     pinger.cancel()
