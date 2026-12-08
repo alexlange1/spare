@@ -206,19 +206,49 @@ def test_debts_come_from_usage_then_availability() -> None:
     alloc = {1: Fraction(10**8)}
     avail = {1: Fraction(1), 2: Fraction(1)}
     clean = combine_weights(alloc, 10**9, avail, {1: 1, 2: 1})
-    owing = combine_weights(alloc, 10**9, avail, {1: 1, 2: 1}, {1: Fraction(15 * 10**7)})
+    owing = combine_weights(alloc, 10**9, avail, {1: 1, 2: 1}, {(1, 1): Fraction(15 * 10**7)})
     assert clean.weights == {1: Fraction(11, 20), 2: Fraction(9, 20)}
     assert owing.weights == {1: Fraction(2, 5), 2: Fraction(3, 5)}
     assert clean.u_eff == Fraction(1, 10) and owing.u_eff == 0
     assert owing.availability_frac == clean.availability_frac
+    assert owing.passed == {}
 
 
 def test_a_debt_beyond_the_whole_weight_is_forgiven() -> None:
     usage = {3: Fraction(2 * 10**8)}
-    result = combine_weights(usage, 10**9, {1: Fraction(1), 2: Fraction(1)}, {1: 1, 2: 1, 3: 1}, {1: Fraction(10**9)})
+    result = combine_weights(usage, 10**9, {1: Fraction(1), 2: Fraction(1)}, {1: 1, 2: 1, 3: 1},
+                             {(1, 1): Fraction(10**9)})
     assert result.weights is not None and sum(result.weights.values()) == 1
     total = 1 + ELIGIBILITY_FLOOR  # uid 1 keeps only the eligibility floor
     assert result.weights == {1: ELIGIBILITY_FLOOR / total, 2: Fraction(4, 5) / total, 3: Fraction(1, 5) / total}
+
+
+def test_what_the_first_debtor_cannot_absorb_passes_to_the_second() -> None:
+    """R4 E1: a debt names the uid charged first and the uid charged the rest. uid 1 holds 0.2 of the weight and owes
+    0.5: its 0.2 goes first, the other 0.3 (3/5 of the debt) passes to uid 2, and uid 3 (no debt names it) gets all
+    0.5. While uid 1 can absorb the debt, uid 2 pays nothing, and it takes nothing of what uid 1 loses either."""
+    avail = {1: Fraction(2), 2: Fraction(4), 3: Fraction(4)}
+    counts = {1: 1, 2: 1, 3: 1}
+    owing = combine_weights({}, 10**9, avail, counts, {(1, 2): Fraction(5 * 10**8)})
+    total = 1 + ELIGIBILITY_FLOOR  # uid 1 keeps only the eligibility floor
+    assert owing.weights == {1: ELIGIBILITY_FLOOR / total, 2: Fraction(1, 10) / total, 3: Fraction(9, 10) / total}
+    assert owing.passed == {(1, 2): Fraction(3, 5)}
+    small = combine_weights({}, 10**9, avail, counts, {(1, 2): Fraction(10**8)})
+    assert small.weights == {1: Fraction(1, 10), 2: Fraction(2, 5), 3: Fraction(1, 2)}
+    assert small.passed == {}
+
+
+def test_a_uid_pays_what_it_is_charged_first_before_what_is_passed_on() -> None:
+    """uid 1 (weight 0.2) owes 0.3 with uid 2 behind it and 0.1 with uid 3 behind it: its weight is spread over both
+    in proportion, so half of each passes on. uid 2 (weight 0.3) owes 0.2 itself: it pays that first and has 0.1
+    left for the 0.15 passed on to it; uid 3 pays the 0.05 passed on to it. uid 4 gets all that was taken."""
+    avail = {1: Fraction(2), 2: Fraction(3), 3: Fraction(2), 4: Fraction(3)}
+    debts = {(1, 2): Fraction(3 * 10**8), (1, 3): Fraction(10**8), (2, 2): Fraction(2 * 10**8)}
+    owing = combine_weights({}, 10**9, avail, {1: 1, 2: 1, 3: 1, 4: 1}, debts)
+    assert owing.passed == {(1, 2): Fraction(1, 2), (1, 3): Fraction(1, 2)}
+    total = 1 + 2 * ELIGIBILITY_FLOOR
+    assert owing.weights == {1: ELIGIBILITY_FLOOR / total, 2: ELIGIBILITY_FLOOR / total,
+                             3: Fraction(3, 20) / total, 4: Fraction(17, 20) / total}
 
 
 WEIGHT_CASE = st.tuples(
@@ -255,25 +285,28 @@ def test_weights_sum_to_one_or_none(case: tuple) -> None:  # type: ignore[type-a
 
 
 @settings(max_examples=300)
-@given(WEIGHT_CASE, st.dictionaries(st.integers(0, 9), st.integers(1, 10**12), max_size=4))
-def test_debts_never_raise_a_debtor(case: tuple, debts: dict[int, int]) -> None:  # type: ignore[type-arg]
-    """With debts the vector still sums to 1 and u_eff never grows. While a miner without debt holds availability
-    weight to take what the debtors lose, no debtor ends higher than without its debt (up to the eligibility
-    floor's normalization)."""
+@given(WEIGHT_CASE, st.dictionaries(st.tuples(st.integers(0, 9), st.integers(0, 9)), st.integers(1, 10**12),
+                                    max_size=4))
+def test_debts_never_raise_a_debtor(case: tuple, debts: dict[tuple[int, int], int]) -> None:  # type: ignore[type-arg]
+    """With debts the vector still sums to 1 and u_eff never grows. While a miner no debt names holds availability
+    weight to take what the debtors lose, no uid a debt names (charged first, or for the rest) ends higher than
+    without the debts (up to the eligibility floor's normalization)."""
     alloc_int, avail, counts, emission = case
     eligible = {uid for uid, n in counts.items() if n > 0}
     scale = Fraction(9, 10) * emission / max(sum(alloc_int.values()), 1)
     alloc = {uid: Fraction(a) * min(scale, 1) for uid, a in alloc_int.items() if uid in eligible}
     avail = {uid: v for uid, v in avail.items() if uid in eligible}
     clean = combine_weights(alloc, emission, avail, counts)
-    owing = combine_weights(alloc, emission, avail, counts, {uid: Fraction(d) for uid, d in debts.items()})
+    owing = combine_weights(alloc, emission, avail, counts, {key: Fraction(d) for key, d in debts.items()})
     if not eligible:
         assert owing.weights is None
         return
     assert clean.weights is not None and owing.weights is not None
     assert sum(owing.weights.values()) == 1
     assert owing.u_eff <= clean.u_eff
-    if any(frac > 0 and uid not in debts for uid, frac in clean.availability_frac.items()):
+    assert all(first != second and 0 < share <= 1 for (first, second), share in owing.passed.items())
+    named = {uid for key in debts for uid in key}
+    if any(frac > 0 and uid not in named for uid, frac in clean.availability_frac.items()):
         slack = 1 + len(eligible) * ELIGIBILITY_FLOOR
-        for uid in debts:
+        for uid in named:
             assert owing.weights.get(uid, 0) <= max(clean.weights.get(uid, 0), ELIGIBILITY_FLOOR) * slack

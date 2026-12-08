@@ -12,7 +12,7 @@
 * Pool ``U = min(Σ verified burn in rao, u_max × E)``.
 * ``U`` is water-filled by ``S`` under the caps. What no cap can absorb stays unallocated: usage is never
   normalized up.
-* Refunds are debts (:mod:`spare.scoring.refunds`): ``κ_card × β_card × debt`` is deducted from the debtor's weight
+* Refunds are debts (:mod:`spare.scoring.refunds`): ``κ_card × β_card × debt`` is deducted from the debtors' weight
   (:func:`spare.scoring.weights.combine_weights`).
 
 Why a coalition cannot profit: a card burn's coverage times the revenue of its range is at most what it burned
@@ -41,6 +41,7 @@ from ..protocol.status import PeriodVerdict
 from .demand import weight_of
 from .exact import ONE, ZERO, to_fraction
 from .inputs import CardBurn, PeriodLedger, RailBurn
+from .refunds import Debtor
 
 logger = logging.getLogger(__name__)
 
@@ -59,11 +60,12 @@ class UsageDevice:
 
 @dataclass(frozen=True)
 class UsageResult:
-    """Usage pay for the window. Every mapping is keyed by uid (or rail name) and sorted.
+    """Usage pay for the window. Every mapping is sorted and keyed by uid (or rail name; the debts by
+    :data:`~spare.scoring.refunds.Debtor`).
 
     ``rail_scales`` holds the pooled rails' scales, ``miner_scales`` each miner's scale per rail it has an amount on
-    (card: its card pay over its card amount). ``debts_uusd`` are the refunds charged to each miner in the window and
-    ``debts_rao`` what they cost it as usage pay.
+    (card: its card pay over its card amount). ``debts_uusd`` are the refunds charged in the window and ``debts_rao``
+    what they cost as usage pay.
     """
 
     pool_rao: Fraction
@@ -73,8 +75,8 @@ class UsageResult:
     amounts_uusd: Mapping[int, int]
     rail_scales: Mapping[str, Fraction]
     miner_scales: Mapping[int, Mapping[str, Fraction]]
-    debts_uusd: Mapping[int, Fraction]
-    debts_rao: Mapping[int, Fraction]
+    debts_uusd: Mapping[Debtor, Fraction]
+    debts_rao: Mapping[Debtor, Fraction]
     notes: tuple[str, ...]
 
     @property
@@ -253,7 +255,7 @@ def compute_usage(
     dw: Mapping[str, Fraction],
     burns: Iterable[RailBurn],
     card_burns: Iterable[CardBurn],
-    debts_uusd: Mapping[int, Fraction],
+    debts_uusd: Mapping[Debtor, Fraction],
     economics: Economics,
     dev_network: bool,
     emission_rao: int,
@@ -264,7 +266,7 @@ def compute_usage(
 
     ``devices`` maps ``device_pub`` to the devices that may earn usage (eligible and past the gate). ``periods`` give
     the window's leaves of every rail but card, ``card_periods`` the card leaves (scaled by ``card_burns``).
-    ``debts_uusd`` are the refunds charged to each uid in the window (:func:`spare.scoring.refunds.charge_refunds`).
+    ``debts_uusd`` are the refunds charged in the window (:func:`spare.scoring.refunds.charge_refunds`).
     """
     periods = tuple(periods)
     rails = counted_rails(economics, dev_network)
@@ -287,10 +289,10 @@ def compute_usage(
 
     pooled_scales = _pooled_scales(tally, claimed_revenue(periods, pooled_rails), pooled, economics, pooled_rails)
     caps_uusd = _caps_uusd(tally, pooled_scales, economics)
-    debts = {uid: d for uid, d in sorted(debts_uusd.items()) if d > 0} if CARD in rails else {}
+    debts = {key: d for key, d in sorted(debts_uusd.items()) if d > 0} if CARD in rails else {}
     if tao_usd_uusd:
         caps_rao = {uid: cap * RAO_PER_TAO / tao_usd_uusd for uid, cap in caps_uusd.items()}
-        debts_rao = {uid: _kappa_beta(economics, CARD) * d * RAO_PER_TAO / tao_usd_uusd for uid, d in debts.items()}
+        debts_rao = {key: _kappa_beta(economics, CARD) * d * RAO_PER_TAO / tao_usd_uusd for key, d in debts.items()}
     else:
         notes.append("no TAO/USD price: usage caps and debts are zero")
         caps_rao = {uid: ZERO for uid in caps_uusd}
