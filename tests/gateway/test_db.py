@@ -89,7 +89,7 @@ async def test_a_schema_1_database_without_ledger_periods_is_migrated(tmp_path: 
     await db.open()
     try:
         async with db.read() as tx:
-            assert await tx.get_meta("schema_version") == "4"
+            assert await tx.get_meta("schema_version") == "5"
             columns = {row[1] for row in await tx.all("PRAGMA table_info(leases)")}
             tables = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "stop_reason" in columns
@@ -141,7 +141,7 @@ async def test_a_schema_2_database_without_ledger_periods_is_migrated(tmp_path: 
     await db.open()
     try:
         async with db.transaction() as tx:
-            assert await tx.get_meta("schema_version") == "4"
+            assert await tx.get_meta("schema_version") == "5"
             tables = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
             indexes = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'index'")}
             await tx.execute("INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, "
@@ -189,7 +189,7 @@ async def test_a_schema_3_database_without_ledger_periods_is_migrated(tmp_path: 
     await db.open()
     try:
         async with db.read() as tx:
-            assert await tx.get_meta("schema_version") == "4"
+            assert await tx.get_meta("schema_version") == "5"
             burns = {row[1] for row in await tx.all("PRAGMA table_info(buyback_burns)")}
             owed = {row[1] for row in await tx.all("PRAGMA table_info(buyback_owed)")}
             indexes = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -205,3 +205,24 @@ async def test_a_schema_3_ledger_cannot_be_continued(tmp_path: Path) -> None:
     await _schema_3(path, closed_periods=1)
     with pytest.raises(DatabaseError, match="schema 3.*new state directory"):
         await Database(path).open()
+
+
+async def test_a_schema_4_ledger_is_continued(tmp_path: Path) -> None:
+    """Schema 5 only adds what the refunds of a card payment took back per lease: a schema 4 database moves on with
+    its closed periods."""
+    path = tmp_path / "gateway.sqlite3"
+    db = Database(path)
+    await db.open()
+    await db.close()
+    with sqlite3.connect(path) as conn:
+        conn.executescript("DROP TABLE card_refund_leases; UPDATE meta SET value = '4' WHERE key = 'schema_version';")
+        conn.execute("INSERT INTO period_headers VALUES (7, ?, '{}', 0)", ("ab" * 32,))
+    await db.open()
+    try:
+        async with db.read() as tx:
+            assert await tx.get_meta("schema_version") == "5"
+            assert await tx.latest_period() == 7
+            assert {row[1] for row in await tx.all("PRAGMA table_info(card_refund_leases)")} == {
+                "payment_intent", "lease_id", "taken_uusd"}
+    finally:
+        await db.close()

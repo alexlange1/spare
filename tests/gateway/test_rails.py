@@ -389,6 +389,59 @@ async def test_a_dispute_takes_back_only_what_its_payment_paid_for(tmp_path: Pat
         await db.close()
 
 
+async def test_a_payment_refunded_in_steps_takes_each_lease_its_part_once(tmp_path: Path) -> None:
+    """R4 E3: Stripe reports a charge's cumulative refund, and every step used to start again at the newest lease the
+    payment paid for, past the part it paid. P1 ($1 000) paid miner F's lease (600) and 400 of miner H's newer one; P2
+    paid H's other 600. P1 refunded 400, then 800 in all: H's lease gives back P1's 400 once and F's lease the next
+    400 (it used to be 800 from H and nothing from F). P2's full refund later still finds its own 600 in H's lease."""
+    db = Database(tmp_path / "gateway.sqlite3")
+    await db.open()
+    try:
+        billing = Billing(db, Economics(), lambda: 0, [Rail.CARD])
+        f_miner, h_miner = (dev_bundle(f"//Spare/MinerCold/{i}", f"//Spare/Miner/{i}", DEV).hotkey_ss58
+                            for i in range(2))
+        leaf_f, leaf_h = card_leaf(1, 7, 60_000, f_miner, 600), card_leaf(2, 7, 60_000, h_miner, 1_000)
+        account_id = "acct_0000000000000001"
+        entries = [("credit", 1_000, "t1", "pi_p1"), ("charge", -600, leaf_f.lease_id, leaf_f.lease_id),
+                   ("credit", 1_000, "t2", "pi_p2"), ("charge", -1_000, leaf_h.lease_id, leaf_h.lease_id)]
+        async with db.transaction() as tx:
+            await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms) VALUES(?, ?, 0)",
+                             (account_id, account_id))
+            for kind, amount, ref, rail_ref in entries:
+                await tx.execute("INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, "
+                                 "created_ms) VALUES(?, 'card', ?, ?, ?, ?, 0)",
+                                 (account_id, kind, amount, ref, rail_ref))
+            for leaf in (leaf_f, leaf_h):
+                await tx.insert_leaf(leaf.lease_id, 0, leaf.period, leaf.model_dump_json(), 0)
+            funding = await refunds.card_funding(tx, account_id)
+        assert funding.leases == {"pi_p1": {leaf_f.lease_id: 600, leaf_h.lease_id: 400},
+                                  "pi_p2": {leaf_h.lease_id: 600}}
+
+        async def refunded(payment: str, cumulative: int, period: int) -> list[tuple[str, int]]:
+            async with db.transaction() as tx:
+                await refunds.record_refund(tx, payment, cumulative, 0)
+                await refunds.claw_back(tx, billing, payment, period=period, now_ms=0)
+            return await _adjustments(db)
+
+        assert await refunded("pi_p1", 400, 8) == [(leaf_h.lease_id, -400)]
+        assert await refunded("pi_p1", 800, 8) == [(leaf_f.lease_id, -400), (leaf_h.lease_id, -400)]
+        assert await refunded("pi_p1", 800, 9) == [(leaf_f.lease_id, -400), (leaf_h.lease_id, -400)]  # a replay
+        assert await refunded("pi_p2", 1_000, 9) == [  # P2's unspent 400, then its 600 of H's lease
+            (leaf_f.lease_id, -400), (leaf_h.lease_id, -400), (leaf_h.lease_id, -600)]
+        assert await refunded("pi_p1", 1_000, 10) == [  # the rest of P1: what is left of its part of F's lease
+            (leaf_f.lease_id, -400), (leaf_f.lease_id, -200), (leaf_h.lease_id, -400), (leaf_h.lease_id, -600)]
+        async with db.read() as tx:
+            taken = {(str(r[0]), str(r[1])): int(r[2]) for r in await tx.all(
+                "SELECT payment_intent, lease_id, taken_uusd FROM card_refund_leases")}
+            refund_entries = [int(r[0]) for r in await tx.all(
+                "SELECT amount_uusd FROM balance_entries WHERE kind='refund' ORDER BY id")]
+        assert taken == {("pi_p1", leaf_h.lease_id): 400, ("pi_p1", leaf_f.lease_id): 600,
+                         ("pi_p2", leaf_h.lease_id): 600}
+        assert refund_entries == [-400]  # every refunded micro-dollar was taken back once: 400 + 1 000 + 600 = 2 000
+    finally:
+        await db.close()
+
+
 async def _adjustments(db: Database) -> list[tuple[str, int]]:
     async with db.read() as tx:
         rows = await tx.all("SELECT leaf_json FROM leaves WHERE adj_seq > 0 ORDER BY lease_id, adj_seq")

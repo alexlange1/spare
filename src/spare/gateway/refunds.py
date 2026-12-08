@@ -15,8 +15,10 @@ unspent money. A new amount refunded or disputed on a payment is taken:
    balance entry;
 2. the rest from the card leases that payment paid for, most recent first, each by at most the part of its charge
    the payment paid, as negative adjustment leaves recorded in the open ledger period (each lease at most down to
-   zero). Validators charge those refunds to the miners who served the leases. Buybacks burn gross lease revenue, so
-   a refund never lowers one: it comes out of the owner's margin.
+   zero). What a payment's refunds took back from each lease is kept (``card_refund_leases``), so a payment refunded
+   in several steps never takes more from a lease than the part it paid. Validators charge those refunds to the
+   miners who served the leases. Buybacks burn gross lease revenue, so a refund never lowers one: it comes out of the
+   owner's margin.
 
 What neither covers is logged. A dispute freezes the account, so it never pays again: when one of its card leases
 that was open at the dispute ends, the part of its charge that no undisputed payment covers (the part the card
@@ -149,7 +151,8 @@ async def claw_back(tx: Tx, billing: Billing, payment_intent: str, *, period: in
     debit = min(delta, funding.unspent.get(payment_intent, 0), max(0, balance))
     if debit:
         await billing.refund(tx, account_id, Rail.CARD, debit, f"refund:{payment_intent}:{target}", payment_intent)
-    adjusted = await _adjust_funded(tx, funding.leases.get(payment_intent, {}), delta - debit, period)
+    adjusted = await _adjust_funded(tx, payment_intent, funding.leases.get(payment_intent, {}), delta - debit,
+                                    period)
     await tx.execute("UPDATE card_refunds SET applied_uusd=?, updated_ms=? WHERE payment_intent=?",
                      (target, now_ms, payment_intent))
     extra = {"event": "card_clawback", "account_id": account_id, "amount_uusd": delta, "balance_uusd": debit,
@@ -178,16 +181,27 @@ async def take_back_unpaid(tx: Tx, billing: Billing, account_id: str, leaf: Ledg
     return taken
 
 
-async def _adjust_funded(tx: Tx, funded: dict[str, int], amount_uusd: int, period: int) -> int:
-    """Refund up to ``amount_uusd`` of the card leases one payment paid for (``funded``: lease -> the part of its
-    charge the payment paid, oldest charge first), most recent first, each by at most its part. Returns the total."""
+async def _adjust_funded(tx: Tx, payment_intent: str, funded: dict[str, int], amount_uusd: int, period: int) -> int:
+    """Refund up to ``amount_uusd`` of the card leases ``payment_intent`` paid for (``funded``: lease -> the part of
+    its charge the payment paid, oldest charge first), most recent first, each by at most what earlier refunds of the
+    payment left of its part. Returns the total."""
+    taken = {str(r[0]): int(r[1]) for r in await tx.all(
+        "SELECT lease_id, taken_uusd FROM card_refund_leases WHERE payment_intent=?", (payment_intent,))}
     left = amount_uusd
     for lease_id, part in reversed(funded.items()):
         if left <= 0:
             break
         leaf_json = await tx.leaf(lease_id)
-        if leaf_json is not None:
-            left -= await _adjust(tx, LedgerLeaf.model_validate_json(leaf_json), min(left, part), period)
+        room = min(left, part - taken.get(lease_id, 0))
+        if leaf_json is None or room <= 0:
+            continue
+        took = await _adjust(tx, LedgerLeaf.model_validate_json(leaf_json), room, period)
+        if took:
+            await tx.execute(
+                "INSERT INTO card_refund_leases(payment_intent, lease_id, taken_uusd) VALUES(?, ?, ?) "
+                "ON CONFLICT(payment_intent, lease_id) DO UPDATE SET taken_uusd = taken_uusd + excluded.taken_uusd",
+                (payment_intent, lease_id, took))
+            left -= took
     return amount_uusd - left
 
 
