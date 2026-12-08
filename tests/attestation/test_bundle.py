@@ -17,6 +17,7 @@ from spare.attestation.bundle import (
     VerifierConfigError,
     android_release,
     parse_signing_digests,
+    proves_ownership,
     sdk_for_os_version,
     verify_bundle,
     verify_identity_chain,
@@ -95,6 +96,23 @@ def test_identity_verdict_is_cacheable_and_checked(factory: BundleFactory, confi
     assert _verify(kit, config, identity=foreign).ok  # mismatching cache entry is ignored and recomputed
 
 
+def test_ownership_does_not_follow_relaxed_policy_modes(factory: BundleFactory, sim_ca: SimCA) -> None:
+    """SEC2-2: with the challenge rule relaxed, a copied chain proved the victim's device_pub for any hotkey, and a
+    squatter locked the owner out. Only dev networks may relax it now, and ownership ignores the modes anyway."""
+    kit = factory.make()
+    pub = kit.bundle.device_pub
+    for relaxed in ("off", "shadow"):
+        config = verifier_config(sim_ca, dev_settings(attestation_policy={"challenge": relaxed}))
+        owner = verify_identity_chain(kit.identity_chain, miner_hotkey=HOTKEY, config=config)
+        thief = verify_identity_chain(kit.identity_chain, miner_hotkey=OTHER_HOTKEY, config=config)
+        assert proves_ownership(owner, pub)
+        assert thief.ok and not proves_ownership(thief, pub)
+    untrusted = factory.make(identity_options=ChainOptions(untrusted_root=True))
+    rootless = verifier_config(sim_ca, dev_settings(attestation_policy={"root": "off"}))
+    identity = verify_identity_chain(untrusted.identity_chain, miner_hotkey=HOTKEY, config=rootless)
+    assert identity.ok and not proves_ownership(identity, untrusted.bundle.device_pub)
+
+
 def test_identity_verdict_ignores_time(sim_ca: SimCA, config: VerifierConfig) -> None:
     key = ec.generate_private_key(ec.SECP256R1())
     old = sim_ca.make_identity_chain(key.public_key(), challenge=enroll_challenge(HOTKEY), device=SimDevice(),
@@ -165,7 +183,7 @@ def test_negative_case(case: str, factory: BundleFactory, config: VerifierConfig
 def test_every_reason_the_module_emits_has_a_negative_test() -> None:
     covered = {reason for _, _, reason in NEGATIVE_CASES.values()}
     covered |= {RejectReason.REVOKED, RejectReason.STATUS_LIST_STALE, RejectReason.UNKNOWN_TAG,
-                RejectReason.RKP_REQUIRED}  # tests below
+                RejectReason.RKP_REQUIRED, RejectReason.FACTORY_FANOUT}  # tests below
     assert covered == set(RULE_REASON.values())
 
 
@@ -230,6 +248,34 @@ def test_factory_chain_on_an_rkp_model_is_shadow_by_default_and_enforceable(fact
     assert unlisted.ok and unlisted.shadow_reasons == () and unlisted.factory_batches == (batch,)
     rkp = _verify(factory.make(), verifier_config(sim_ca, listed))
     assert rkp.ok and rkp.shadow_reasons == () and rkp.factory_batches == ()
+
+
+def test_a_keybox_cannot_pass_for_an_rkp_chain(factory: BundleFactory, sim_ca: SimCA) -> None:
+    """INC-DT-6: a "Droid CA2" a keybox holder signs below its batch key made the chain RKP, so rkp_required passed
+    even when enforced, and the batch key was never counted."""
+    forged = ChainOptions(factory=True, keybox_forgery="rkp")
+    kit = factory.make(identity_options=forged, serial_options=forged)
+    enforced = verifier_config(sim_ca, dev_settings(attestation_rkp_required_models=["pixel-8a"],
+                                                    attestation_policy={"rkp_required": "enforce"}))
+    verdict = _verify(kit, enforced)
+    assert not verdict.ok and verdict.reasons == (RejectReason.RKP_REQUIRED,)
+    assert verdict.shadow_reasons == (RejectReason.FACTORY_FANOUT,)  # factory_layers: longer than Google's
+    assert not verdict.facts.identity_rkp and not verdict.facts.serial_rkp
+    plain = ChainOptions(factory=True)
+    (batch,) = _verify(factory.make(identity_options=plain, serial_options=plain), enforced).factory_batches
+    assert verdict.factory_batches == (batch,)
+
+
+def test_phones_behind_per_phone_cas_count_under_their_batch_key(sim_ca: SimCA) -> None:
+    """INC-DT-6: a fresh CA per phone under one keybox spread the phones over many "batch keys", so the fan-out count
+    never reached its limit (16 device_ids per hotkey)."""
+    forged = ChainOptions(factory=True, keybox_forgery="per_phone")
+    unlisted = verifier_config(sim_ca, dev_settings(attestation_rkp_required_models=[]))
+    verdicts = [_verify(BundleFactory(sim_ca, device=SimDevice(serial=f"KEYBOX{i:04d}")).make(
+        identity_options=forged, serial_options=forged), unlisted) for i in range(20)]
+    assert all(v.ok and v.shadow_reasons == (RejectReason.FACTORY_FANOUT,) for v in verdicts)
+    assert len({v.device_id for v in verdicts}) == 20
+    assert len({v.factory_batches for v in verdicts}) == 1 and len(verdicts[0].factory_batches) == 1
 
 
 def test_default_rkp_models_list_pixels(factory: BundleFactory, config: VerifierConfig) -> None:

@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import random
+import secrets
 from datetime import timedelta
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from spare.attestation import cbor
+from spare.attestation import chain as chain_module
 from spare.attestation.chain import (
     OID_KEY_DESCRIPTION,
     OID_PROVISIONING_INFO,
     ChainKind,
     ExpiryPolicy,
     chain_fingerprint,
+    chain_kind,
     verify_chain,
 )
 from spare.attestation.policy import Rule
@@ -175,9 +178,69 @@ def test_unrecognised_chain_kind_is_treated_like_rkp() -> None:
 def test_factory_batch_key(sim_ca: SimCA) -> None:
     factory = [verify_chain(_sim_chain(sim_ca, factory=True), sim_anchors(sim_ca), expiry=ExpiryPolicy.RKP_ONLY,
                             as_of=NOW) for _ in range(2)]
-    assert all(r.kind is ChainKind.FACTORY and r.violations == () for r in factory)
+    assert all(r.kind is ChainKind.FACTORY and r.violations == () and len(r.certs) == 4 for r in factory)
     assert factory[0].factory_batch == factory[1].factory_batch == spki_sha256(factory[0].certs[1])
     assert verify_chain(_sim_chain(sim_ca), sim_anchors(sim_ca), expiry=ExpiryPolicy.IGNORE).factory_batch is None
+
+
+@pytest.mark.parametrize("forgery", ["rkp", "per_phone"])
+def test_certificates_a_keybox_holder_adds_change_neither_kind_nor_batch(sim_ca: SimCA, forgery: str) -> None:
+    """INC-DT-6: below its batch key a keybox holder can sign anything, a fake "Droid CA2" to pass for an RKP chain
+    or a fresh CA per phone to spread over many batch keys. Kinds and batch keys are read from the root."""
+    honest = verify_chain(_sim_chain(sim_ca, factory=True), sim_anchors(sim_ca), expiry=ExpiryPolicy.IGNORE)
+    forged = [verify_chain(_sim_chain(sim_ca, factory=True, keybox_forgery=forgery), sim_anchors(sim_ca),
+                           expiry=ExpiryPolicy.RKP_ONLY, as_of=NOW) for _ in range(3)]
+    for report in forged:
+        assert report.kind is ChainKind.FACTORY and report.rkp_attested_level is None
+        assert report.factory_batch == honest.factory_batch
+        assert [v.rule for v in report.violations] == [Rule.FACTORY_LAYERS]  # longer than Google's factory chains
+    assert len({spki_sha256(r.certs[1]) for r in forged}) == 3  # what used to be counted as the batch key
+
+
+def test_the_rkp_shape_is_anchored_at_the_root(sim_ca: SimCA) -> None:
+    chain = [x509.load_der_x509_certificate(c) for c in _sim_chain(sim_ca)]
+    assert chain_kind(chain) is ChainKind.RKP
+    assert chain_kind([chain[0], chain[2], chain[1], chain[3], chain[4]]) is ChainKind.OTHER  # CA3 not at -3
+    assert chain_kind([chain[0], chain[1], chain[2], chain[3], chain[3], chain[4]]) is ChainKind.OTHER  # 6 long
+    key = ec.generate_private_key(ec.SECP256R1())
+    not_tee = make_cert(name(O="Someone", CN="x"), chain[2].subject, key.public_key(), key)
+    assert chain_kind([chain[0], not_tee, *chain[2:]]) is ChainKind.OTHER
+
+
+def _issuer_chain(issuer_key: object) -> list[bytes]:
+    """8 certificates whose every issuer (certificates 1 to 7) has ``issuer_key``; the signatures do not matter."""
+    signer = ec.generate_private_key(ec.SECP256R1())
+    names = [name(CN=f"c{i}") for i in range(8)]
+    certs = [make_cert(names[i], names[min(i + 1, 7)], issuer_key if i else signer.public_key(),  # type: ignore[arg-type]
+                       signer, extensions=((OID_KEY_DESCRIPTION, minimal_key_description()),) if i == 0 else ())
+             for i in range(8)]
+    return to_der(certs)
+
+
+def _rsa_public(bits: int, exponent: int) -> rsa.RSAPublicKey:
+    return rsa.RSAPublicNumbers(exponent, secrets.randbits(bits) | (1 << (bits - 1)) | 1).public_key()
+
+
+@pytest.mark.parametrize("issuer_key", [
+    pytest.param(_rsa_public(3072, (1 << 2999) | secrets.randbits(2999) | 1), id="rsa-3072-e3000"),
+    pytest.param(_rsa_public(8192, 65537), id="rsa-8192"),
+    pytest.param(ec.generate_private_key(ec.SECP521R1()).public_key(), id="ec-p521"),
+    pytest.param(ed25519.Ed25519PrivateKey.generate().public_key(), id="ed25519"),
+])
+def test_issuer_keys_no_attestation_ca_uses_are_refused_before_any_signature_check(
+        issuer_key: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """INC-DT-8: 8 RSA-3072 issuers with 3000-bit exponents cost about 21 ms of signature checks per chain (an
+    honest chain costs under 1 ms), and changing one leaf byte defeats the cache."""
+
+    def no_signature_checks(certs: object) -> list[object]:
+        raise AssertionError("a signature was checked")
+
+    monkeypatch.setattr(chain_module, "_check_signatures", no_signature_checks)
+    chain = _issuer_chain(issuer_key)
+    report = verify_chain(chain, anchors_pinning(x509.load_der_x509_certificate(chain[-1])), expiry=ExpiryPolicy.IGNORE)
+    (violation,) = report.violations
+    assert violation.fatal and violation.rule is Rule.CHAIN and violation.detail.startswith("cert 1 has ")
+    assert report.certs == () and report.leaf_spki_der is None
 
 
 # ---------------------------------------------------------------------------------------------- malformed input

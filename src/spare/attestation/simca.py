@@ -10,8 +10,9 @@ Chains are structurally identical to real RKP Pixel chains (research brief 02, Â
 
 Only the root's SPKI SHA-256 (:attr:`SimCA.root_spki_sha256`) distinguishes them from Google's: a validator
 accepts them only when :class:`~spare.attestation.roots.TrustAnchors` pins that root, which in turn requires
-``spare.config.allow_sim_root``. ``ChainOptions(factory=True)`` builds a factory-keybox shaped chain instead
-(leaf <- the CA's one batch attestation key, ``SERIALNUMBER`` in its subject <- root), as a leaked keybox would.
+``spare.config.allow_sim_root``. ``ChainOptions(factory=True)`` builds a factory-keybox shaped chain instead, the
+shape of Google's (leaf <- the CA's one batch attestation key <- a factory intermediate <- root, both CA subjects
+with a ``SERIALNUMBER``), as a leaked keybox would.
 
 The simulated phone owns its software keys and passes the leaf PUBLIC key in; this CA signs the leaf with a
 fresh per-chain attestation key under the sim intermediate. :class:`ChainOptions` has a knob for every
@@ -26,6 +27,7 @@ import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -122,6 +124,9 @@ class ChainOptions:
     lost_device: bool = False  # provisioning info is_lost_device
     extra_hw_tags: tuple[tuple[int, bytes], ...] = ()  # (tag, DER inner value), e.g. unknown future tags
     factory: bool = False  # a factory (keybox) chain under the CA's shared batch key instead of an RKP chain
+    # factory chains only: certificates a keybox holder signs below the batch key, "rkp" (a "Droid CA2, Google LLC"
+    # and an O=TEE attestation certificate, to pass for an RKP chain) or "per_phone" (a fresh SERIALNUMBER CA)
+    keybox_forgery: Literal["rkp", "per_phone"] | None = None
 
     @classmethod
     def from_phone_spec(cls, spec: SimPhoneSpec) -> ChainOptions:
@@ -231,7 +236,7 @@ class SimCA:
         self._intermediate_key = intermediate_key
         self._intermediate_cert = intermediate_cert
         self._untrusted_twin: SimCA | None = None
-        self._batch: tuple[ec.EllipticCurvePrivateKey, x509.Certificate] | None = None
+        self._batch: tuple[ec.EllipticCurvePrivateKey, x509.Certificate, x509.Certificate] | None = None
 
     # ------------------------------------------------------------------------------------ construction
 
@@ -339,15 +344,18 @@ class SimCA:
             self._untrusted_twin = SimCA.from_seed(b"spare/simca/untrusted/" + self.root_spki_sha256.encode())
         return self._untrusted_twin
 
-    def _batch_key(self) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-        """The keybox batch attestation key every factory chain of this CA shares, and its certificate."""
+    def _batch_key(self) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate, x509.Certificate]:
+        """The keybox batch attestation key every factory chain of this CA shares, its certificate, and the factory
+        intermediate (under the root) that issued it."""
         if self._batch is None:
+            factory_key = ec.generate_private_key(ec.SECP384R1())
+            factory = _ca_cert(_factory_name(factory_key), SIM_ROOT_NAME, factory_key.public_key(), self._root_key,
+                               x509.random_serial_number(), _CA_START, _INTERMEDIATE_END,
+                               hash_algorithm=hashes.SHA384())
             key = ec.generate_private_key(ec.SECP256R1())
-            name = x509.Name([x509.NameAttribute(NameOID.TITLE, "TEE"),
-                              x509.NameAttribute(NameOID.SERIAL_NUMBER, hashlib.sha256(_spki(key)).hexdigest()[:16])])
-            cert = _ca_cert(name, SIM_ROOT_NAME, key.public_key(), self._root_key, x509.random_serial_number(),
-                            _CA_START, _INTERMEDIATE_END, hash_algorithm=hashes.SHA256())
-            self._batch = (key, cert)
+            cert = _ca_cert(_factory_name(key), factory.subject, key.public_key(), factory_key,
+                            x509.random_serial_number(), _CA_START, _INTERMEDIATE_END, hash_algorithm=hashes.SHA256())
+            self._batch = (key, cert, factory)
         return self._batch
 
     def _chain(self, leaf_public_key: CertificatePublicKeyTypes, *, challenge: bytes, device: SimDevice,
@@ -359,9 +367,17 @@ class SimCA:
                                        options=replace(options, untrusted_root=False), ids=ids)
         key_description = _key_description(challenge=challenge, device=device, options=options, now=now, ids=ids)
         if options.factory:
-            batch_key, batch = self._batch_key()
-            leaf = _leaf_cert(leaf_public_key, batch.subject, key_description, batch_key)
-            return [cert.public_bytes(serialization.Encoding.DER) for cert in (leaf, batch, self._root_cert)]
+            batch_key, batch, factory = self._batch_key()
+            signer, issuer, forged = batch_key, batch.subject, []
+            for name in _forged_names(options.keybox_forgery):  # each one signed by the key above it
+                key = ec.generate_private_key(ec.SECP256R1())
+                forged.insert(0, _ca_cert(name, issuer, key.public_key(), signer, x509.random_serial_number(),
+                                          now - timedelta(days=1), now + timedelta(days=13),
+                                          hash_algorithm=hashes.SHA256()))
+                signer, issuer = key, name
+            leaf = _leaf_cert(leaf_public_key, issuer, key_description, signer)
+            certs = (leaf, *forged, batch, factory, self._root_cert)
+            return [cert.public_bytes(serialization.Encoding.DER) for cert in certs]
         ca3_key = ec.generate_private_key(ec.SECP256R1())
         attestation_key = ec.generate_private_key(ec.SECP256R1())
         ca3 = _ca_cert(_CA3_NAME, _CA2_NAME, ca3_key.public_key(), self._intermediate_key,
@@ -393,3 +409,20 @@ def _leaf_cert(public_key: CertificatePublicKeyTypes, issuer: x509.Name, key_des
 
 def _spki(key: ec.EllipticCurvePrivateKey) -> bytes:
     return key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _factory_name(key: ec.EllipticCurvePrivateKey) -> x509.Name:
+    """A factory CA subject as Google writes them: ``T=TEE, SERIALNUMBER=<16 hex>``."""
+    return x509.Name([x509.NameAttribute(NameOID.TITLE, "TEE"),
+                      x509.NameAttribute(NameOID.SERIAL_NUMBER, hashlib.sha256(_spki(key)).hexdigest()[:16])])
+
+
+def _forged_names(forgery: str | None) -> list[x509.Name]:
+    """The subjects a keybox holder puts below its batch key, from the batch key down (see ``ChainOptions``)."""
+    if forgery == "rkp":
+        return [_CA2_NAME, x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "TEE"),
+                                      x509.NameAttribute(NameOID.COMMON_NAME, os.urandom(16).hex())])]
+    if forgery == "per_phone":
+        return [x509.Name([x509.NameAttribute(NameOID.TITLE, "TEE"),
+                           x509.NameAttribute(NameOID.SERIAL_NUMBER, os.urandom(8).hex())])]
+    return []

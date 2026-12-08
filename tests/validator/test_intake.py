@@ -174,7 +174,7 @@ async def test_a_changed_spec_reverifies_the_rejection(world: World, service: Va
 
 async def test_a_fresh_status_list_reverifies_stale_rejections(world: World, tmp_path: Path) -> None:
     status_file = tmp_path / "status.json"
-    status_file.write_text(json.dumps({"entries": {}}))
+    status_file.write_text(json.dumps({"entries": {"5ca1ab1e": {"status": "REVOKED"}}}))  # an empty list is refused
     old = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
     os.utime(status_file, (old, old))  # a copy nobody updated for months
     service = validator_service(world, tmp_path / "v", status_client=StatusListClient(status_file.as_uri()))
@@ -187,7 +187,7 @@ async def test_a_fresh_status_list_reverifies_stale_rejections(world: World, tmp
         await service.bundles.submit(bundle, await announcement(miner, miner.phones[0]), "probe")
         await service.bundles.verify_pending()
         assert (await _verdict(service, bundle)).reasons == (RejectReason.STATUS_LIST_STALE.value,)
-        status_file.write_text(json.dumps({"entries": {}}))  # the download job works again
+        status_file.write_text(json.dumps({"entries": {"5ca1ab1e": {"status": "REVOKED"}}}))  # downloads work again
         await service.bundles.refresh_status_list()
         await service.bundles.verify_pending()
         assert (await _verdict(service, bundle)).ok

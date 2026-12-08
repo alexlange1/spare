@@ -27,6 +27,7 @@ from .test_hub import close_code
 
 JUNK_CHAIN = [b64e(b"junk certificate 0"), b64e(b"junk certificate 1")]
 EC_PUBLIC_KEY = bytes.fromhex("06072a8648ce3d0201")
+UNRELATED_REVOCATION = b'{"entries": {"5ca1ab1e": {"status": "REVOKED"}}}'  # an empty list would be refused
 
 
 def junk(announcement: DeviceAnnouncement, device_pub: str | None = None) -> DeviceAnnouncement:
@@ -138,7 +139,7 @@ async def test_bundles_wait_for_the_status_list(make_env: EnvFactory, monkeypatc
     reachable = False
 
     def google(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b'{"entries": {}}') if reachable else httpx.Response(503)
+        return httpx.Response(200, content=UNRELATED_REVOCATION) if reachable else httpx.Response(503)
 
     env = await make_env(app_kwargs={"status_lists": StatusListClient(transport=httpx.MockTransport(google))})
     host = await env.add_host(0, [phone(0), phone(1, "Pixel 9")])

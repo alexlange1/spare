@@ -24,10 +24,20 @@ from spare.protocol.status import RejectReason
 
 def test_every_rule_maps_to_a_reason_and_defaults() -> None:
     assert set(RULE_REASON) == set(Rule)
-    assert {rule for rule, mode in DEFAULT_MODES.items() if mode is Mode.SHADOW} == {Rule.UNKNOWN_TAG,
-                                                                                      Rule.RKP_REQUIRED}
-    assert all(mode is Mode.ENFORCE for rule, mode in DEFAULT_MODES.items()
-               if rule not in (Rule.UNKNOWN_TAG, Rule.RKP_REQUIRED))
+    shadow = {Rule.UNKNOWN_TAG, Rule.RKP_REQUIRED, Rule.FACTORY_LAYERS}
+    assert {rule for rule, mode in DEFAULT_MODES.items() if mode is Mode.SHADOW} == shadow
+    assert all(mode is Mode.ENFORCE for rule, mode in DEFAULT_MODES.items() if rule not in shadow)
+
+
+def test_the_challenge_rule_cannot_be_relaxed_on_public_networks() -> None:
+    """SEC2-2: the enrollment challenge binds K_id to one hotkey, so ownership of a device_pub rests on it."""
+    assert CORE_RULES == {Rule.ROOT, Rule.CHAIN, Rule.CHALLENGE, Rule.BUNDLE_SIG}
+    for mode in ("shadow", "off"):
+        with pytest.raises(PolicyConfigError, match="mock/local"):
+            PolicyConfig.from_mapping({"challenge": mode}, dev_network=False)
+        relaxed = Settings.model_construct(network=Network.FINNEY, attestation_policy={"challenge": mode})
+        with pytest.raises(PolicyConfigError):
+            PolicyConfig.from_settings(relaxed)
 
 
 def test_rkp_required_models_from_settings() -> None:
