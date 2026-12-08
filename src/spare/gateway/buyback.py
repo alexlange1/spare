@@ -17,6 +17,11 @@ state window, and submits it again only once its mortal era (``ERA_BLOCKS``) is 
 are already pruned, the nonce decides: a nonce past the persisted one means the extrinsic was included (recorded
 without a location, with an alert: it is never sent twice), an unchanged one after the era that it never can be. The
 buyback coldkey must sign nothing else.
+
+A burn recorded at inclusion (the block the submission reported, which need not be final) is re-checked once that
+block is final: if the block's events do not show it at the recorded place, a reorg dropped or moved it, and it goes
+back to ``pending``, so the reconciliation finds it where it was included again or, once its era is over without it,
+sends it again (``spare_gateway_buybacks_total{outcome="retracted"}``).
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
 
-from ..chain.adapter import ChainAdapter, ChainError, ChainUnavailable, StateUnavailable
+from ..chain.adapter import BuybackEvent, ChainAdapter, ChainError, ChainUnavailable, StateUnavailable
 from ..config import Settings
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO
@@ -40,6 +45,7 @@ from .util import Clock
 log = logging.getLogger(__name__)
 
 META_LAST_PERIOD = "buyback_last_period"
+META_FINAL_BLOCK = "buyback_final_block"  # the burns recorded in blocks up to here were re-checked once final
 MIN_BURN_RAO = 2_000_000  # the chain's minimum stake (0.002 TAO)
 ERA_BLOCKS = 128  # the SDK's mortal era for extrinsics: an extrinsic not included within it never will be
 RESUBMIT_AFTER_BLOCKS = ERA_BLOCKS + 8  # the era counts from the signing block, a little after submit_block
@@ -144,10 +150,11 @@ class BuybackService:
             await asyncio.sleep(self._interval_s)
 
     async def step(self) -> None:
-        """Settle the burn whose outcome is unknown, if any; else send the queued burns, oldest first, one at a
-        time, until one's outcome is unknown or one is refused."""
+        """Re-check the burns whose blocks became final; then settle the burn whose outcome is unknown, if any; else
+        send the queued burns, oldest first, one at a time, until one's outcome is unknown or one is refused."""
         if not self.enabled:
             return
+        await self._confirm_final()
         while True:
             async with self._db.read() as tx:
                 pending = await tx.one("SELECT * FROM buyback_burns WHERE status='pending' "
@@ -203,9 +210,7 @@ class BuybackService:
             known = {(r[0], r[1]) for r in await tx.all(
                 "SELECT block, extrinsic_index FROM buyback_burns WHERE block IS NOT NULL")}
         for event in events:
-            if (event.kind == "stake_burn" and event.signer_coldkey == self._coldkey
-                    and event.hotkey == burn["hotkey"] and event.amount_rao == burn["amount_rao"]
-                    and (event.block, event.extrinsic_index) not in known):
+            if self._is_burn(event, burn) and (event.block, event.extrinsic_index) not in known:
                 log.info("pending buyback found on chain", extra={"event": "buyback_reconciled",
                                                                   "period": burn["run_last_period"]})
                 await self._record(burn, event.block, event.extrinsic_index)
@@ -227,6 +232,43 @@ class BuybackService:
         if expired:
             return await self._submit(burn)
         return False
+
+    async def _confirm_final(self) -> None:
+        """Re-check the burns recorded in blocks that became final since the last check: one whose ``AddStakeBurn``
+        is not at its recorded place in the finalized chain goes back to pending (its location is dropped)."""
+        finalized = await self._chain.finalized_block()
+        async with self._db.read() as tx:
+            checked = int(await tx.get_meta(META_FINAL_BLOCK) or -1)
+            if finalized <= checked:
+                return
+            burns = [dict(r) for r in await tx.all(
+                "SELECT * FROM buyback_burns WHERE status='done' AND block > ? AND block <= ?", (checked, finalized))]
+        dropped = [burn for burn in burns if not await self._final_at_record(burn)]
+        async with self._db.transaction() as tx:
+            for burn in dropped:
+                await tx.execute("UPDATE buyback_burns SET status='pending', block=NULL, extrinsic_index=NULL, "
+                                 "period=NULL, updated_ms=? WHERE run_last_period=? AND hotkey=?",
+                                 (self._clock(), burn["run_last_period"], burn["hotkey"]))
+            await tx.set_meta(META_FINAL_BLOCK, str(finalized))
+        for burn in dropped:
+            BUYBACKS.inc(outcome="retracted")
+            log.error("buyback not in its finalized block (reorg); it is reconciled again", extra={
+                "event": "buyback_retracted", "block": burn["block"], "period": burn["run_last_period"],
+                "miner_hotkey": burn["hotkey"], "amount_rao": burn["amount_rao"]})
+
+    async def _final_at_record(self, burn: dict[str, Any]) -> bool:
+        """Whether the burn's event is at its recorded block and index (its block is final). On a node that pruned
+        the block the buyback coldkey's nonce decides: advanced past the burn's means it was included."""
+        try:
+            events = await self._chain.buyback_events(self._settings.netuid, burn["block"], burn["block"])
+        except StateUnavailable:
+            return await self._chain.account_nonce(self._coldkey) > burn["nonce"]
+        return any(self._is_burn(event, burn) and event.extrinsic_index == burn["extrinsic_index"]
+                   for event in events)
+
+    def _is_burn(self, event: BuybackEvent, burn: dict[str, Any]) -> bool:
+        return (event.kind == "stake_burn" and event.signer_coldkey == self._coldkey and event.hotkey == burn["hotkey"]
+                and event.amount_rao == burn["amount_rao"])
 
     async def _record(self, burn: dict[str, Any], block: int | None, index: int | None) -> None:
         self._searched.pop((burn["run_last_period"], burn["hotkey"]), None)

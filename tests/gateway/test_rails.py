@@ -16,7 +16,8 @@ from pydantic import ValidationError
 
 from spare.chain.fake import FakeChain
 from spare.chain.keys import dev_bundle
-from spare.config import GatewayConfig, KeySpec, Network, Settings
+from spare.config import Economics, GatewayConfig, KeySpec, Network, Settings
+from spare.gateway import refunds
 from spare.gateway.auth import Account
 from spare.gateway.billing import Billing
 from spare.gateway.db import Database
@@ -27,10 +28,12 @@ from spare.gateway.rails.gamma import META_SPENT_CUM
 from spare.gateway.trust import build_trust
 from spare.ledger.leaves import payment_ref
 from spare.protocol.common import RAO_PER_TAO
-from spare.protocol.ledger import LedgerLeaf, PeriodFile, Rail
+from spare.protocol.leases import EndReason
+from spare.protocol.ledger import LeafKind, LedgerLeaf, PeriodFile, Rail
 from spare.protocol.renter import ErrorCode, GammaLinkRequest
 
 from .env import DEV, Env, EnvFactory, phone, until
+from .test_buyback import card_leaf
 
 SECRET_KEY = "sk_test_" + "a" * 24
 WEBHOOK_SECRET = "whsec_" + "b" * 32
@@ -234,6 +237,100 @@ async def test_card_refunds_and_disputes_take_the_money_back(make_env: EnvFactor
     assert await deliver(checkout_event("evt_7", "checkout.session.completed", late["topup_id"],
                                         f"cs_test_{late['topup_id'][3:]}", 2000)) == "credited"
     assert (await other.get("/v1/balance")).json()["balance_uusd"] == 15_000_000
+
+
+async def _card_env(make_env: EnvFactory, tmp_path: Path, seen: list[httpx.Request]) -> Env:
+    (tmp_path / "sk").write_text(SECRET_KEY)
+    (tmp_path / "wh").write_text(WEBHOOK_SECRET)
+    return await make_env(
+        settings_kwargs={"rails": [Rail.FAKE, Rail.CARD],
+                         "gateway_extra": {"stripe_secret_key_file": tmp_path / "sk",
+                                           "stripe_webhook_secret_file": tmp_path / "wh"}},
+        app_kwargs={"stripe_transport": stripe_mock(seen)})
+
+
+async def test_a_lease_open_at_a_dispute_gives_back_its_unpaid_charge(make_env: EnvFactory, tmp_path: Path) -> None:
+    """G.3: a dispute takes the card balance back whole, money an open lease holds in its reservation included. The
+    frozen renter never pays again, so when that lease ends, the part of its charge the card balance no longer covers
+    was paid with disputed money and is taken back from the lease as an adjustment leaf (at most its amount). A
+    partial dispute whose rest of the balance pays for the lease takes nothing from it."""
+    env = await _card_env(make_env, tmp_path, [])
+    anon = env.client()
+
+    async def deliver(event: dict) -> str:
+        payload, headers = webhook(event)
+        return str((await anon.post("/v1/stripe/webhook", content=payload, headers=headers)).json()["outcome"])
+
+    await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+
+    async def disputed_while_open(n: int, disputed_cents: int) -> tuple[LedgerLeaf, list[LedgerLeaf]]:
+        _key, client = await env.renter(topup_uusd=0)
+        topup = (await client.post("/v1/topups", json={"rail": "card", "amount_uusd": 20_000_000})).json()
+        assert await deliver(checkout_event(f"evt_c{n}", "checkout.session.completed", topup["topup_id"],
+                                            f"cs_test_{topup['topup_id'][3:]}", 2000)) == "credited"
+        lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+        await asyncio.sleep(0.6)
+        assert await deliver(dispute_event(f"evt_d{n}", f"pi_evt_c{n}", cents=disputed_cents)) == "disputed"
+        assert (await client.delete(f"/v1/leases/{lid}")).status_code == 403  # frozen: it cannot even release it
+        closed = await env.gw.leases.end(env.gw.leases._live[lid], EndReason.EXPIRED)  # noqa: SLF001
+        assert closed.leaf is not None and closed.leaf.rail is Rail.CARD and closed.leaf.amount_uusd > 0
+        async with env.gw.db.read() as tx:
+            adjustments = [LedgerLeaf.model_validate_json(r[0]) for r in await tx.all(
+                "SELECT leaf_json FROM leaves WHERE lease_id=? AND adj_seq > 0", (lid,))]
+        return closed.leaf, adjustments
+
+    leaf, adjustments = await disputed_while_open(1, 2000)  # the whole payment: nothing paid for the lease
+    assert [(a.kind, a.adj_seq, a.amount_uusd, a.ref_period, a.period) for a in adjustments] == [
+        (LeafKind.ADJUSTMENT, 1, -leaf.amount_uusd, leaf.period, leaf.period)]
+    _leaf, adjustments = await disputed_while_open(2, 1000)  # half: the other half pays for the lease
+    assert adjustments == []
+
+
+async def test_only_the_charge_the_frozen_balance_does_not_cover_is_taken_back(tmp_path: Path) -> None:
+    """G.3, unit: of a card lease's charge of 1 300 exactly the part below a zero card balance is taken back, never
+    more than the lease's amount, and nothing from an account that is not frozen."""
+    db = Database(tmp_path / "gateway.sqlite3")
+    await db.open()
+    try:
+        billing = Billing(db, Economics(), lambda: 0, [Rail.CARD])
+        miner = dev_bundle("//Spare/MinerCold/0", "//Spare/Miner/0", DEV).hotkey_ss58
+        cases = [  # frozen, card balance entries before the lease's charge, what is taken back
+            (False, [("credit", 1_000), ("refund", -1_000)], 0),
+            (True, [("credit", 1_000)], 300),  # the rest of the balance pays 1 000 of it
+            (True, [("credit", 1_000), ("refund", -1_000), ("charge", -2_000)], 1_300),  # never more than the lease
+        ]
+        leaves = [card_leaf(n, 7, 60_000, miner, 1_300) for n in range(len(cases))]
+        async with db.transaction() as tx:
+            for n, ((frozen, entries, taken), leaf) in enumerate(zip(cases, leaves, strict=True)):
+                account = f"acct_{n:016x}"
+                await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms, frozen) VALUES(?, ?, 0, ?)",
+                                 (account, account, int(frozen)))
+                for i, (kind, amount) in enumerate([*entries, ("charge", -leaf.amount_uusd)]):
+                    await tx.execute("INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, "
+                                     "created_ms) VALUES(?, 'card', ?, ?, ?, 'pi_1', 0)", (account, kind, amount,
+                                                                                         f"{account}:{i}"))
+                assert await refunds.take_back_unpaid(tx, billing, account, leaf) == taken, n
+            adjustments = [LedgerLeaf.model_validate_json(r[0]) for r in await tx.all(
+                "SELECT leaf_json FROM leaves WHERE adj_seq > 0 ORDER BY lease_id")]
+        assert [(a.lease_id, a.adj_seq, a.amount_uusd, a.period, a.ref_period) for a in adjustments] == [
+            (leaves[1].lease_id, 1, -300, 7, 7), (leaves[2].lease_id, 1, -1_300, 7, 7)]
+    finally:
+        await db.close()
+
+
+async def test_card_top_ups_are_rate_limited_per_account(make_env: EnvFactory, tmp_path: Path) -> None:
+    """SEC-8: every card top-up opens a Stripe Checkout session, so an account gets 5 at once and then one per 10 s
+    (RATE_LIMITED before Stripe is called); other accounts are not affected."""
+    seen: list[httpx.Request] = []
+    env = await _card_env(make_env, tmp_path, seen)
+    _key, client = await env.renter(topup_uusd=0)
+    body = {"rail": "card", "amount_uusd": 1_000_000}
+    answers = [await client.post("/v1/topups", json=body) for _ in range(6)]
+    assert [answer.status_code for answer in answers] == [200] * 5 + [429] and len(seen) == 5
+    assert answers[-1].json()["error"] == "rate_limited"
+    _other_key, other = await env.renter(topup_uusd=0)
+    assert (await other.post("/v1/topups", json=body)).status_code == 200 and len(seen) == 6
 
 
 async def _period(client: httpx.AsyncClient, period: int) -> PeriodFile | None:

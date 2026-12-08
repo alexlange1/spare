@@ -15,6 +15,8 @@ Life of a lease:
    (``billed_ms = min(metered, highest valid receipt served_ms)``, the full receipt walk), the charge of exactly
    the leaf amount, the released reservation and :class:`LeaseClosed`. An ending that fails (a database error) is
    retried with backoff with its first stop time and reason, and so is an ending cut short by a gateway restart.
+   A card lease of an account that a dispute froze while it was open gives back the part of its charge that the
+   account's card balance no longer covers, as an adjustment leaf (:func:`spare.gateway.refunds.take_back_unpaid`).
 
 A phone is never allocated while a lease on it is unfinished, whatever the registry says (after a restart a lease
 can be ending before its host is back), and a host that reconnects gets ``LeaseStop`` again for a lease that is
@@ -94,6 +96,7 @@ from ..protocol.ledger import AllocMode, LedgerLeaf, Rail
 from ..protocol.receipts import Receipt, ReceiptKind
 from ..protocol.renter import ErrorCode, LeaseClosed
 from ..protocol.status import RejectReason
+from . import refunds
 from .auth import Account
 from .billing import Billing
 from .db import Database, LeaseRecord, Tx
@@ -757,6 +760,8 @@ class LeaseService:
                     await tx.insert_leaf(rec.lease_id, 0, built.leaf.period, built.leaf.model_dump_json(),
                                          built.leaf.receipt_count)
                 await self._billing.settle(tx, rec.lease_id, cost)
+                if built is not None and built.leaf.rail is Rail.CARD:  # a dispute may have left the charge unpaid
+                    await refunds.take_back_unpaid(tx, self._billing, rec.account_id, built.leaf)
                 await tx.update_lease(rec.lease_id, status=status, ended_ms=end_ms, end_reason=reason.value,
                                       billed_ms=built.leaf.billed_ms if built else 0, cost_uusd=cost)
                 await tx.count_lease_end(end_ms // self._period_ms, rec.device_pub, failed=reason in FAILURE_REASONS)
