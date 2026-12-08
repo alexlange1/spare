@@ -1,8 +1,8 @@
 """Canonical JSON for everything Spare signs or hashes.
 
-Keys sorted, separators ``,`` and ``:``, UTF-8, no floats. For integers, strings, booleans, null, lists
-and objects with ASCII keys this is byte-identical to RFC 8785 (JCS). Floats are rejected because they
-are the classic source of cross-implementation drift.
+Keys sorted, separators ``,`` and ``:``, UTF-8, no floats, integers within +/-(2**53 - 1). For these
+value types this is byte-identical to RFC 8785 (JCS) for ASCII object keys, and every JSON implementation
+(Python, Kotlin, JavaScript) reproduces it exactly.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+MAX_SAFE_INT = 2**53 - 1
+
 
 class CanonicalError(ValueError):
     """Raised for values that cannot be serialised canonically (floats, non-string keys, ...)."""
@@ -22,8 +24,8 @@ def _check(value: Any, path: str = "$") -> None:
     if isinstance(value, bool) or value is None or isinstance(value, str):
         return
     if isinstance(value, int):
-        if abs(value) > 2**63 - 1:
-            raise CanonicalError(f"{path}: integer out of range")
+        if abs(value) > MAX_SAFE_INT:
+            raise CanonicalError(f"{path}: integer outside +/-(2**53 - 1)")
         return
     if isinstance(value, float):
         raise CanonicalError(f"{path}: floats are not allowed in signed objects")

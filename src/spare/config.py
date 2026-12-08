@@ -1,7 +1,9 @@
-"""Settings, timing profiles and network guards.
+"""Settings, timing profiles, per-component configuration and network guards.
 
-Every component reads :class:`Settings` (environment variables prefixed ``SPARE_``, optional ``.env``).
-Timing comes from a profile (``prod``, ``demo``, ``test``) and can be overridden field by field.
+Every process reads :class:`Settings` (environment variables prefixed ``SPARE_``, nested with ``__``,
+optional ``.env``). Timing comes from a profile and can be overridden field by field. Dev-only features
+(the fake rail, the simulation trust root, dev key URIs, skipping Google's status list) are refused
+unless the network is ``mock`` or ``local``.
 """
 
 from __future__ import annotations
@@ -9,13 +11,17 @@ from __future__ import annotations
 import os
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .protocol.devices import ScreenInfo, SecurityLevel
+from .protocol.ledger import Rail
+
 
 class Network(str, Enum):
-    MOCK = "mock"  # in-memory fake chain
+    MOCK = "mock"  # fake chain (in-process ``memory://`` or the ``spare-fakechain`` server)
     LOCAL = "local"  # subtensor localnet (docker)
     TEST = "test"  # Bittensor testnet
     FINNEY = "finney"  # Bittensor mainnet
@@ -23,21 +29,30 @@ class Network(str, Enum):
 
 DEV_NETWORKS = frozenset({Network.MOCK, Network.LOCAL})
 
+# Genesis hashes of the public chains (read 8 Dec 2026 with chain_getBlockHash(0)). The simulation trust
+# root is refused on any chain with one of these genesis hashes, whatever the configured network says.
+FINNEY_GENESIS = "2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03"
+TESTNET_GENESIS = "8f9cf856bf558a14440e75569c9e58594757048d7b3a84b5d25f6bd978263105"
+KNOWN_PUBLIC_GENESIS = frozenset({FINNEY_GENESIS, TESTNET_GENESIS})
+
 
 class Profile(str, Enum):
     PROD = "prod"
-    DEMO = "demo"
-    TEST = "test"
+    DEMO = "demo"  # localnet with 0.25 s fast blocks
+    TEST = "test"  # fake chain, seconds-long periods
 
 
 class Timing(BaseModel):
-    """All periods in one place (docs/ARCHITECTURE.md §11)."""
+    """All periods in one place (docs/ARCHITECTURE.md §11). Validated for internal consistency."""
 
     model_config = ConfigDict(frozen=True)
 
     ledger_period_s: float = Field(gt=0)
     ledger_grace_s: float = Field(ge=0)
-    settlement_periods: int = Field(ge=0)
+    end_receipt_timeout_s: float = Field(gt=0)
+    commit_deadline_s: float = Field(gt=0)
+    commit_min_interval_blocks: int = Field(ge=1)
+    settlement_periods: int = Field(ge=1)
     window_periods: int = Field(ge=1)
     attest_period_blocks: int = Field(ge=1)
     receipt_interval_s: float = Field(gt=0)
@@ -49,7 +64,24 @@ class Timing(BaseModel):
     buyback_interval_periods: int = Field(ge=1)
     demand_window_periods: int = Field(ge=1)
     hub_ping_s: float = Field(gt=0)
+    lease_reconnect_grace_s: float = Field(gt=0)
+    clock_skew_tolerance_ms: int = Field(ge=0)
     status_list_max_age_s: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Timing:
+        problems = []
+        if self.probe_timeout_s > self.probe_interval_s:
+            problems.append("probe_timeout_s must be <= probe_interval_s")
+        if self.ledger_grace_s < self.end_receipt_timeout_s:
+            problems.append("ledger_grace_s must be >= end_receipt_timeout_s")
+        if self.settlement_periods * self.ledger_period_s <= self.ledger_grace_s + self.commit_deadline_s:
+            problems.append("settlement must outlast grace + commit deadline")
+        if self.hidden_job_interval_s < 4 * self.action_timeout_s:
+            problems.append("hidden_job_interval_s must be >= 4 * action_timeout_s")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
 
     @property
     def ledger_period_ms(self) -> int:
@@ -58,61 +90,36 @@ class Timing(BaseModel):
 
 PROFILES: dict[Profile, Timing] = {
     Profile.PROD: Timing(
-        ledger_period_s=3600,
-        ledger_grace_s=120,
-        settlement_periods=2,
-        window_periods=24,
-        attest_period_blocks=7200,
-        receipt_interval_s=60,
-        probe_interval_s=600,
-        probe_timeout_s=10,
-        hidden_job_interval_s=86400,
-        action_timeout_s=15,
-        weights_interval_blocks=360,
-        buyback_interval_periods=24,
-        demand_window_periods=168,
-        hub_ping_s=20,
+        ledger_period_s=3600, ledger_grace_s=120, end_receipt_timeout_s=15, commit_deadline_s=600,
+        commit_min_interval_blocks=1, settlement_periods=2, window_periods=24, attest_period_blocks=7200,
+        receipt_interval_s=60, probe_interval_s=600, probe_timeout_s=10, hidden_job_interval_s=86400,
+        action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=24,
+        demand_window_periods=168, hub_ping_s=20, lease_reconnect_grace_s=30, clock_skew_tolerance_ms=5000,
         status_list_max_age_s=72 * 3600,
     ),
     Profile.DEMO: Timing(
-        ledger_period_s=60,
-        ledger_grace_s=5,
-        settlement_periods=1,
-        window_periods=10,
-        attest_period_blocks=1200,
-        receipt_interval_s=5,
-        probe_interval_s=15,
-        probe_timeout_s=5,
-        hidden_job_interval_s=60,
-        action_timeout_s=8,
-        weights_interval_blocks=100,
-        buyback_interval_periods=5,
-        demand_window_periods=20,
-        hub_ping_s=10,
-        status_list_max_age_s=72 * 3600,
+        ledger_period_s=60, ledger_grace_s=8, end_receipt_timeout_s=5, commit_deadline_s=20,
+        commit_min_interval_blocks=1, settlement_periods=1, window_periods=10, attest_period_blocks=1200,
+        receipt_interval_s=5, probe_interval_s=15, probe_timeout_s=5, hidden_job_interval_s=90,
+        action_timeout_s=8, weights_interval_blocks=120, buyback_interval_periods=5, demand_window_periods=20,
+        hub_ping_s=10, lease_reconnect_grace_s=10, clock_skew_tolerance_ms=2000, status_list_max_age_s=72 * 3600,
     ),
     Profile.TEST: Timing(
-        ledger_period_s=2,
-        ledger_grace_s=0.2,
-        settlement_periods=1,
-        window_periods=5,
-        attest_period_blocks=20,
-        receipt_interval_s=0.5,
-        probe_interval_s=0.5,
-        probe_timeout_s=2,
-        hidden_job_interval_s=1,
-        action_timeout_s=5,
-        weights_interval_blocks=5,
-        buyback_interval_periods=2,
-        demand_window_periods=10,
-        hub_ping_s=2,
-        status_list_max_age_s=72 * 3600,
+        ledger_period_s=2, ledger_grace_s=1.0, end_receipt_timeout_s=1.0, commit_deadline_s=0.5,
+        commit_min_interval_blocks=1, settlement_periods=1, window_periods=5, attest_period_blocks=40,
+        receipt_interval_s=0.5, probe_interval_s=1.0, probe_timeout_s=0.5, hidden_job_interval_s=20,
+        action_timeout_s=5, weights_interval_blocks=8, buyback_interval_periods=2, demand_window_periods=10,
+        hub_ping_s=2, lease_reconnect_grace_s=1.0, clock_skew_tolerance_ms=500, status_list_max_age_s=72 * 3600,
     ),
 }
 
 
 class RailEconomics(BaseModel):
-    """β: share of revenue bought back. κ: per-receipt ceiling multiplier. Invariant: κ·β < 1."""
+    """β: share of revenue bought back and burned. κ: per-receipt ceiling multiplier.
+
+    Invariant κ < 1: a coalition of a miner and the owner can collect at most κ × (verified burn) of usage
+    reward, which is less than what it burned. κ·β < 1 also stops an outside self-renter.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -121,8 +128,10 @@ class RailEconomics(BaseModel):
 
     @model_validator(mode="after")
     def _self_renting_must_lose(self) -> RailEconomics:
+        if self.kappa >= 1:
+            raise ValueError("kappa must be < 1 so usage reward stays below the verifiable burn")
         if self.kappa * self.beta >= 1:
-            raise ValueError("kappa * beta must be < 1 so self-renting always loses money")
+            raise ValueError("kappa * beta must be < 1")
         return self
 
 
@@ -132,18 +141,109 @@ class Economics(BaseModel):
     price_uusd_per_min: int = Field(default=30_000, gt=0)
     rails: dict[str, RailEconomics] = Field(
         default_factory=lambda: {
-            "card": RailEconomics(beta=0.8, kappa=1.2),
+            "card": RailEconomics(beta=0.8, kappa=0.95),
             "gamma": RailEconomics(beta=1.0, kappa=0.95),
-            "fake": RailEconomics(beta=0.8, kappa=1.2),
+            "fake": RailEconomics(beta=0.8, kappa=0.95),
         }
     )
     u_max: float = Field(default=0.9, gt=0, le=1)
     reliability_gate: float = Field(default=0.9, ge=0, le=1)
     reliability_prior_a: float = Field(default=9.0, gt=0)
     reliability_prior_b: float = Field(default=1.0, gt=0)
+    min_passes_for_usage: int = Field(default=1, ge=0)
+    new_device_availability_factor: float = Field(default=0.5, ge=0, le=1)
     demand_weight_max: float = Field(default=1.5, ge=1, le=3)
-    class_weight_max: float = Field(default=1.5, ge=1, le=3)
-    eligibility_floor: float = Field(default=0.0, ge=0, le=0.01)
+    demand_min_renters: int = Field(default=3, ge=1)
+    class_weight_max: float = Field(default=1.0, ge=1, le=3)
+    daily_spend_cap_uusd: int = Field(default=200_000_000, gt=0)  # $200 a day per renter by default
+    max_concurrent_leases: int = Field(default=10, ge=1)
+
+
+class KeySpec(BaseModel):
+    """Exactly one of: a dev URI (mock/local only) or an on-disk bittensor wallet."""
+
+    model_config = ConfigDict(frozen=True)
+
+    dev_uri: str | None = None  # e.g. //Spare/Miner/1 (hotkey) or //Alice (coldkey)
+    wallet: str | None = None
+    hotkey: str | None = None
+    path: str | None = None
+
+    @model_validator(mode="after")
+    def _one_source(self) -> KeySpec:
+        if (self.dev_uri is None) == (self.wallet is None):
+            raise ValueError("set exactly one of dev_uri or wallet")
+        return self
+
+
+class SimPhoneSpec(BaseModel):
+    """A simulated phone. All randomness derives from ``seed``, so runs are reproducible."""
+
+    model_config = ConfigDict(frozen=True)
+
+    index: int = Field(ge=0)
+    manufacturer: str = "Google"
+    brand: str = "google"
+    model: str = "Pixel 8a"
+    android_release: str = "16"
+    sdk_int: int = 36
+    patch_level: int = 202611  # YYYYMM
+    screen: ScreenInfo = ScreenInfo(width=1080, height=2400, density_dpi=420)
+    serial: str | None = None  # None: derived from seed+index; set equal across miners to build a clone
+    root: Literal["sim", "untrusted"] = "sim"
+    security_level: SecurityLevel = SecurityLevel.TEE
+    locked: bool = True
+    verified_boot: bool = True
+    id_attestation: bool = True
+    session_fail_rate: float = Field(default=0.0, ge=0, le=1)
+    nonce_drop_rate: float = Field(default=0.0, ge=0, le=1)
+    action_latency_ms: int = Field(default=40, ge=0)
+    clock_skew_ms: int = 0
+    reboot_every_s: float | None = None
+    seed: int = 0
+
+
+class GatewayConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    listen: str = "127.0.0.1:8710"
+    public_url: str = "http://127.0.0.1:8710"
+    owner: KeySpec | None = None  # owner hotkey: commits ledger roots (coldkey not needed)
+    signing_key: KeySpec | None = None  # ledger signing key (sr25519)
+    buyback: KeySpec | None = None  # buyback coldkey for StakeBurn
+    rails: list[Rail] = Field(default_factory=lambda: [Rail.FAKE])
+    renter_pepper_file: Path | None = None
+    fake_topup_max_uusd: int = Field(default=100_000_000, gt=0)  # $100 per fake top-up (dev only)
+    stripe_secret_key_file: Path | None = None
+    stripe_webhook_secret_file: Path | None = None
+    validator_hotkeys: list[str] = Field(default_factory=list, description="extra relay callers (dev)")
+
+
+class MinerConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    key: KeySpec | None = None  # miner hotkey (+ coldkey only for registration scripts)
+    country: str = "DE"
+    network: Literal["wifi", "ethernet", "usb"] = "wifi"
+    phones: list[str] = Field(default_factory=list, description="adb:<serial> entries")
+    sim_phones: list[SimPhoneSpec] = Field(default_factory=list)
+    adb_path: str = "adb"
+    status_listen: str = "127.0.0.1:8730"
+    public_listen: str | None = None  # btauth fallback endpoint for validators (also advertised on chain)
+    public_url: str | None = None
+
+
+class ValidatorConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    key: KeySpec | None = None  # validator hotkey
+    listen: str = "127.0.0.1:8720"
+    public_url: str = "http://127.0.0.1:8720"
+    renter_api_key_file: Path | None = None
+    trust_anchors: Literal["google", "sim", "google+sim"] = "google"
+    status_list: str = "https://android.googleapis.com/attestation/status"  # or file://... or "none" (dev)
+    challenge_base_url: str = "https://spare.test/c"  # hidden-job page base URL
+    version_key: int = 100  # major*10000 + minor*100 + patch
 
 
 class Settings(BaseSettings):
@@ -152,28 +252,54 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SPARE_", env_nested_delimiter="__", env_file=".env", extra="ignore")
 
     network: Network = Network.MOCK
-    chain_endpoint: str | None = None
+    chain_endpoint: str | None = None  # mock: "memory://" or "http://127.0.0.1:8790"; local: ws://127.0.0.1:9944
     netuid: int = Field(default=2, ge=0)
     profile: Profile = Profile.DEMO
     timing_overrides: dict[str, float] = Field(default_factory=dict)
     economics: Economics = Field(default_factory=Economics)
-
-    # Where components find each other.
-    gateway_url: str = "http://127.0.0.1:8710"
-    gateway_hotkey: str | None = None  # SS58 of the owner hotkey the gateway runs as
-    validator_status_url: str = "http://127.0.0.1:8720"
-
-    # Data directory for SQLite files and caches.
+    instance: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
     data_dir: Path = Path(".spare-data")
+    fake_block_time_s: float = Field(default=0.25, gt=0)
+
+    # Public identities (SS58) every component agrees on.
+    owner_hotkey: str | None = None
+    gateway_key: str | None = None  # ledger signing key, also named in the owner trust message
+    buyback_coldkey: str | None = None  # only AddStakeBurn signed by this coldkey counts
+    service_hotkey: str | None = None  # gamma spends go here; defaults to owner_hotkey
+    gateway_url: str = "http://127.0.0.1:8710"
+
+    gateway: GatewayConfig = Field(default_factory=GatewayConfig)
+    miner: MinerConfig = Field(default_factory=MinerConfig)
+    validator: ValidatorConfig = Field(default_factory=ValidatorConfig)
 
     # Safety: coldkeys that must never sign anything (comma separated SS58, keep in the local .env).
     forbidden_coldkeys: str = ""
 
-    # Attestation policy: "enforce" | "shadow" | "off" per rule name.
+    # Attestation policy: "enforce" | "shadow" | "off" per rule name; agent release signing digests.
     attestation_policy: dict[str, str] = Field(default_factory=dict)
-    agent_signing_digests: list[str] = Field(
-        default_factory=list, description="sha256 hex of the Spare agent release signing certificates"
-    )
+    agent_signing_digests: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _dev_features_only_on_dev_networks(self) -> Settings:
+        if self.network in DEV_NETWORKS:
+            return self
+        problems = []
+        if Rail.FAKE in self.gateway.rails:
+            problems.append("the fake rail is only allowed on mock/local")
+        if self.validator.trust_anchors != "google":
+            problems.append("simulation trust anchors are only allowed on mock/local")
+        if self.validator.status_list == "none":
+            problems.append("skipping Google's status list is only allowed on mock/local")
+        for spec in (self.gateway.owner, self.gateway.signing_key, self.gateway.buyback, self.miner.key,
+                     self.validator.key):
+            if spec is not None and spec.dev_uri is not None:
+                problems.append("dev key URIs are only allowed on mock/local")
+                break
+        if self.miner.sim_phones:
+            problems.append("simulated phones are only allowed on mock/local")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
 
     @property
     def timing(self) -> Timing:
@@ -185,9 +311,25 @@ class Settings(BaseSettings):
     def is_dev_network(self) -> bool:
         return self.network in DEV_NETWORKS
 
+    @property
+    def effective_service_hotkey(self) -> str | None:
+        return self.service_hotkey or self.owner_hotkey
+
+    def state_dir(self, component: str) -> Path:
+        """Per-process state directory, e.g. ``.spare-data/validator-v2``."""
+        path = self.data_dir / f"{component}-{self.instance}"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
     def forbidden_coldkey_set(self) -> frozenset[str]:
         raw = self.forbidden_coldkeys or os.environ.get("SPARE_FORBIDDEN_COLDKEYS", "")
         return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def allow_sim_root(settings: Settings, genesis_hash_hex: str) -> bool:
+    """The Spare simulation trust root is accepted only on dev networks whose genesis is not public."""
+    genesis = genesis_hash_hex.lower().removeprefix("0x")
+    return settings.is_dev_network and genesis not in KNOWN_PUBLIC_GENESIS
 
 
 def load_settings(**overrides: object) -> Settings:

@@ -1,19 +1,37 @@
 """The only door to the chain (D10).
 
-Components never import ``bittensor`` directly; they use a :class:`ChainAdapter`. There are two
-implementations: :mod:`spare.chain.bittensor_adapter` (localnet, testnet, finney) and
-:mod:`spare.chain.fake` (in-memory, for unit and integration tests).
+Components never import ``bittensor`` directly; they use a :class:`ChainAdapter`:
 
-Amounts on the wire are integer rao (1 TAO = 1e9 rao). Block hashes are 64 lower-case hex chars
-without ``0x``.
+* :mod:`spare.chain.bittensor_adapter` — localnet, testnet, finney (bittensor 11.3.8).
+* :mod:`spare.chain.fake` — :class:`FakeChain` in process (``memory://``) and :class:`RemoteFakeChain`
+  talking to the ``spare-fakechain`` server, so a multi-process demo shares one fake chain.
+
+Conventions: amounts are integer rao (1 TAO = 1e9 rao), prices are integers (rao per alpha, micro-USD per
+TAO), block hashes are 64 lower-case hex chars without ``0x``. Reads that feed scoring take an explicit
+``block`` so honest validators read identical state. Read methods raise :class:`ChainUnavailable` or
+:class:`StateUnavailable` and never return partial data. Transaction methods raise
+:class:`ChainUnavailable` on transport failure and return ``TxResult(success=False, message=<pallet error
+name>)`` on dispatch errors (e.g. ``SpaceLimitExceeded``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from .keys import KeyBundle
+
+
+class ChainError(Exception):
+    """Base class for chain failures."""
+
+
+class ChainUnavailable(ChainError):
+    """Transport or RPC failure. Retry with backoff."""
+
+
+class StateUnavailable(ChainError):
+    """Historic state was pruned on this node."""
 
 
 @dataclass(frozen=True)
@@ -22,9 +40,10 @@ class NeuronView:
     hotkey: str
     coldkey: str
     validator_permit: bool
-    stake_tao: float
-    incentive: float
-    emission_tao: float
+    stake_rao: int  # total stake in TAO-equivalent rao
+    incentive: float  # 0..1 (display and tests only)
+    emission_alpha_rao: int  # last epoch emission, alpha units (rao precision)
+    last_update: int  # block of the last weight set (or commit)
     axon: str | None = None  # "ip:port" or None
 
 
@@ -34,7 +53,8 @@ class MetagraphView:
     block: int
     owner_hotkey: str
     owner_coldkey: str
-    alpha_price_tao: float
+    tempo: int
+    alpha_price_rao: int  # rao of TAO per 1 alpha (1e9 rao precision)
     neurons: tuple[NeuronView, ...]
 
     def by_hotkey(self, hotkey: str) -> NeuronView | None:
@@ -60,20 +80,30 @@ class TxResult:
 @dataclass(frozen=True)
 class CommitmentView:
     hotkey: str
-    block: int
+    block: int  # block in which the commitment was included
     data: str
 
 
 @dataclass(frozen=True)
 class BuybackEvent:
-    """A buy-and-burn of the subnet token: ``stake_burn`` (AddStakeBurn) or ``gamma_mint``."""
+    """A buy-and-burn of the subnet token: ``stake_burn`` (AddStakeBurn) or ``gamma_mint`` (GammaMinted)."""
 
-    kind: str
+    kind: Literal["stake_burn", "gamma_mint"]
     block: int
     extrinsic_index: int
     signer_coldkey: str
     hotkey: str
-    amount_rao: int
+    amount_rao: int  # TAO spent
+
+
+@dataclass(frozen=True)
+class EmissionSnapshot:
+    """Emission facts at one block, enough to compute the TAO value of miner emission over a window."""
+
+    block: int
+    tempo: int
+    miner_alpha_rao_per_tempo: int  # alpha (rao precision) paid to miners each epoch
+    moving_price_rao: int  # EMA alpha price, rao of TAO per alpha
 
 
 @runtime_checkable
@@ -90,34 +120,63 @@ class ChainAdapter(Protocol):
 
     async def current_block(self) -> int: ...
 
+    async def finalized_block(self) -> int: ...
+
     async def block_hash(self, block: int) -> str: ...
+
+    async def block_timestamp_ms(self, block: int) -> int: ...
+
+    async def wait_for_block(self, block: int, timeout_s: float) -> int:
+        """Return once the chain head is >= ``block`` (returns the head). Raises TimeoutError."""
+        ...
 
     async def block_time_s(self) -> float: ...
 
-    async def metagraph(self, netuid: int) -> MetagraphView: ...
+    async def metagraph(self, netuid: int, block: int | None = None) -> MetagraphView: ...
 
     async def set_weights(
         self, netuid: int, weights: dict[int, float], signer: KeyBundle, version_key: int = 0
-    ) -> TxResult: ...
+    ) -> TxResult:
+        """Signed by ``signer.hotkey``. Uses commit-reveal automatically when the subnet has it on."""
+        ...
 
     async def commit(self, netuid: int, data: str, signer: KeyBundle) -> TxResult:
         """``Commitments.set_commitment`` signed by ``signer.hotkey`` (ASCII ``data`` up to 128 bytes)."""
         ...
 
-    async def get_commitment(self, netuid: int, hotkey: str, block: int | None = None) -> CommitmentView | None: ...
+    async def get_commitment(self, netuid: int, hotkey: str, block: int | None = None) -> CommitmentView | None:
+        """Latest commitment of ``hotkey`` as of ``block`` (or the head)."""
+        ...
 
-    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle) -> TxResult:
+    async def commitment_history(
+        self, netuid: int, hotkey: str, from_block: int, to_block: int
+    ) -> list[CommitmentView]:
+        """Every commitment ``hotkey`` wrote in ``[from_block, to_block]``, oldest first (events or archive)."""
+        ...
+
+    async def stake_burn(
+        self, netuid: int, amount_rao: int, signer: KeyBundle, *, hotkey_ss58: str,
+        limit_price_rao: int | None = None, shielded: bool = True,
+    ) -> TxResult:
         """Buy alpha with TAO and burn it atomically (``add_stake_burn``), signed by ``signer.coldkey``."""
         ...
 
     async def buyback_events(self, netuid: int, from_block: int, to_block: int) -> list[BuybackEvent]: ...
 
-    async def miner_emission_rao(self, netuid: int, from_block: int, to_block: int) -> int:
-        """TAO value (rao) of the emission paid to miners of ``netuid`` over the block range (estimate)."""
+    async def emission_snapshot(self, netuid: int, block: int) -> EmissionSnapshot: ...
+
+    async def tao_usd_uusd(self, block: int | None = None) -> int | None:
+        """Micro-USD per TAO from the chain oracle at ``block``, or None if there is no oracle."""
         ...
 
-    async def tao_usd(self) -> float | None:
-        """TAO/USD from the chain oracle, or None if unavailable."""
+    async def gamma_spent(self, netuid: int, service_hotkey: str, hotkey: str, block: int) -> int:
+        """Cumulative gamma units ``hotkey`` spent at ``service_hotkey`` (read at a finalized block)."""
         ...
 
-    async def serve_endpoint(self, netuid: int, ip: str, port: int, signer: KeyBundle) -> TxResult: ...
+    async def serve_endpoint(self, netuid: int, ip: str, port: int, signer: KeyBundle) -> TxResult:
+        """Publish ``ip:port`` for ``signer.hotkey`` (``ServeAxon``)."""
+        ...
+
+    async def set_service(self, netuid: int, url: str, signer: KeyBundle) -> TxResult:
+        """Publish the owner's service URL (``SetService``), coldkey-signed."""
+        ...

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
 from .common import B64, CountryCode, Hex64, LeaseId, Slug, WireModel
 from .devices import ScreenInfo
+
+MAX_LEASE_MINUTES = 24 * 60  # total length including extensions
 
 
 class LeaseStatus(str, Enum):
@@ -25,6 +27,7 @@ class EndReason(str, Enum):
     DEVICE_LOST = "device_lost"
     HOST_ERROR = "host_error"
     GATEWAY_SHUTDOWN = "gateway_shutdown"
+    PROVISIONING_FAILED = "provisioning_failed"
 
 
 class LeaseCreate(WireModel):
@@ -33,8 +36,12 @@ class LeaseCreate(WireModel):
     device_pub: Hex64 | None = None
     model: Slug | None = None
     country: CountryCode | None = None
-    android_min: int | None = Field(default=None, ge=5, le=100)
+    android_min: int | None = Field(default=None, ge=12, le=100)
     max_minutes: int = Field(default=10, ge=1, le=240)
+
+
+class LeaseExtend(WireModel):
+    minutes: int = Field(ge=1, le=240)
 
 
 class Lease(WireModel):
@@ -46,6 +53,7 @@ class Lease(WireModel):
     screen: ScreenInfo
     price_uusd_per_min: int
     reserved_uusd: int
+    gateway_nonce: Hex64
     created_ms: int
     started_ms: int | None = None
     expires_ms: int | None = None
@@ -69,6 +77,25 @@ class ActionType(str, Enum):
     LAUNCH_APP = "launch_app"
     STOP_APP = "stop_app"
     INSTALL_APK = "install_apk"
+
+
+# Per-action deadline the gateway passes to the host (ActionCommand.timeout_ms). Others use
+# Timing.action_timeout_s.
+ACTION_TIMEOUT_MS: dict[ActionType, int] = {
+    ActionType.INSTALL_APK: 300_000,
+    ActionType.LIST_ELEMENTS: 15_000,
+}
+
+
+class ActionError(str, Enum):
+    INVALID_ARGS = "invalid_args"
+    REF_NOT_FOUND = "ref_not_found"
+    APP_NOT_FOUND = "app_not_found"
+    NOT_IN_SESSION = "not_in_session"
+    BLOCKED = "blocked"
+    INSTALL_FAILED = "install_failed"
+    TIMEOUT = "timeout"
+    DEVICE_ERROR = "device_error"
 
 
 class Button(str, Enum):
@@ -140,8 +167,11 @@ class SwipeAction(WireModel):
     @model_validator(mode="after")
     def _direction_or_points(self) -> SwipeAction:
         points = (self.x1, self.y1, self.x2, self.y2)
-        if self.direction is None and any(p is None for p in points):
+        have_points = all(p is not None for p in points)
+        if self.direction is None and not have_points:
             raise ValueError("swipe needs a direction, or x1, y1, x2 and y2")
+        if self.direction is not None and any(p is not None for p in points):
+            raise ValueError("swipe takes a direction or points, not both")
         return self
 
 
@@ -216,12 +246,25 @@ class AppInfo(WireModel):
     system: bool = False
 
 
-class ActionResult(WireModel):
-    """Result of one action. Screenshots carry the JPEG in ``image_jpeg_b64`` and the scale in ``data``."""
+class ScreenshotMeta(WireModel):
+    """``width``/``height`` of the returned JPEG and the phone's real screen size. Coordinates for tap and
+    swipe are always in screen pixels: ``x_screen = round(x_image * screen_width / width)``."""
 
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    screen_width: int = Field(gt=0)
+    screen_height: int = Field(gt=0)
+
+
+class ActionResult(WireModel):
     ok: bool
     action: ActionType
     latency_ms: int = Field(ge=0)
-    error: str | None = None
-    data: dict[str, Any] = Field(default_factory=dict)
+    error_code: ActionError | None = None
+    error: str | None = Field(default=None, max_length=500)
+    screenshot: ScreenshotMeta | None = None
     image_jpeg_b64: B64 | None = None
+    elements: tuple[UiElement, ...] | None = None
+    apps: tuple[AppInfo, ...] | None = None
+    tapped: tuple[int, int] | None = Field(default=None, description="resolved screen point for ref taps")
+    text: str | None = Field(default=None, max_length=2_000, description="free-form result text (e.g. install job)")

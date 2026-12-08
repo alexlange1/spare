@@ -1,10 +1,67 @@
-"""Public read-only status documents: gateway network stats and validator scores."""
+"""Public read-only status documents and shared verdict codes.
+
+Floats appear only here (display values); they never enter signed or hashed objects.
+"""
 
 from __future__ import annotations
+
+from enum import Enum
 
 from pydantic import Field
 
 from .common import SS58, Hex64, WireModel
+
+
+class RejectReason(str, Enum):
+    UNTRUSTED_ROOT = "untrusted_root"
+    BAD_CHAIN = "bad_chain"
+    REVOKED = "revoked"
+    STATUS_LIST_STALE = "status_list_stale"
+    NOT_LOCKED = "not_locked"
+    NOT_VERIFIED_BOOT = "not_verified_boot"
+    CHALLENGE = "challenge"
+    SECURITY_LEVEL = "security_level"
+    PATCH_AGE = "patch_age"
+    KEY_PARAMS = "key_params"
+    APP_ID = "app_id"
+    ID_FIELDS = "id_fields"
+    MODEL_MISMATCH = "model_mismatch"
+    BUNDLE_SIG = "bundle_sig"
+    STALE_BUNDLE = "stale_bundle"
+    ANCHOR = "anchor"
+    DUPLICATE = "duplicate"
+    KID_CONFLICT = "kid_conflict"
+    RECEIPT_SIG = "receipt_sig"
+    RECEIPT_SEQ = "receipt_seq"
+    RECEIPT_TIME = "receipt_time"
+    OVERLAP = "overlap"
+    UNKNOWN_TAG = "unknown_tag"
+
+
+class PeriodVerdict(str, Enum):
+    GOOD = "good"
+    MISSING_COMMIT = "missing_commit"
+    LATE_COMMIT = "late_commit"
+    HASH_MISMATCH = "hash_mismatch"
+    FORKED = "forked"
+    UNCHAINED = "unchained"
+    BAD_SIG = "bad_sig"
+    BAD_LEAF = "bad_leaf"
+    FILE_UNAVAILABLE = "file_unavailable"
+
+
+class ProbeOutcome(str, Enum):
+    OK = "ok"
+    BAD_SIG = "bad_sig"
+    TIMEOUT = "timeout"
+    UNKNOWN = "unknown"  # neither path reachable: excluded from passed and total
+
+
+class DeviceVerdict(WireModel):
+    device_pub: Hex64
+    ok: bool
+    reasons: list[RejectReason] = Field(default_factory=list)
+    shadow_reasons: list[RejectReason] = Field(default_factory=list)
 
 
 class DayMinutes(WireModel):
@@ -42,12 +99,16 @@ class MinerScore(WireModel):
     verified_devices: int = Field(ge=0)
     duplicate_devices: int = Field(ge=0)
     rejected_devices: int = Field(ge=0)
+    devices: list[DeviceVerdict] = Field(default_factory=list)
     reliability: float = Field(ge=0, le=1)
     tests_passed: int = Field(ge=0)
     tests_total: int = Field(ge=0)
+    probes_ok: int = Field(ge=0)
+    probes_total: int = Field(ge=0)
     uptime: float = Field(ge=0, le=1)
+    gated: bool = Field(description="true if usage pay is blocked by the reliability gate")
     usage_uusd: int
-    usage_alloc_tao: float = Field(ge=0)
+    usage_alloc_rao: int = Field(ge=0)
     availability_frac: float = Field(ge=0, le=1)
     weight: float = Field(ge=0, le=1)
 
@@ -56,16 +117,20 @@ class ValidatorStatus(WireModel):
     """``GET /v1/status`` on a validator."""
 
     generated_ms: int
+    version: str
+    profile: str
     validator_hotkey: SS58
     netuid: int
     block: int
+    chain_cursor: int
     last_weights_block: int | None = None
+    last_scored_period: int | None = None
     window_start_period: int | None = None
     window_end_period: int | None = None
     gateway_reachable: bool
     gateway_fraud: bool
-    bad_periods: list[int] = Field(default_factory=list)
-    buybacks_tao: float = Field(ge=0)
-    emission_tao: float = Field(ge=0)
+    periods: dict[int, PeriodVerdict] = Field(default_factory=dict)
+    buybacks_rao: int = Field(ge=0)
+    emission_rao: int = Field(ge=0)
     u_eff: float = Field(ge=0, le=1)
     miners: list[MinerScore] = Field(default_factory=list)

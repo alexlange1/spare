@@ -32,14 +32,20 @@ class ScreenInfo(WireModel):
 
 
 class DeviceSpec(WireModel):
-    """Technical description of a phone, as reported by the host and checked against attestation."""
+    """Technical description of a phone.
+
+    The host reports it, but ``manufacturer``, ``brand`` and ``model`` must equal the attested device
+    properties of the phone's ``K_id`` chain (attestationIdManufacturer/Brand/Model). The gateway and
+    validators reject announcements that differ, and always recompute ``model_slug`` as
+    ``slugify(attested model)``. ``os_patch_level`` and ``sdk_int`` come from the attestation record.
+    """
 
     manufacturer: str = Field(max_length=64)
     brand: str = Field(max_length=64)
     model: str = Field(max_length=64)
     model_slug: Slug
     android_release: str = Field(max_length=16)
-    sdk_int: int = Field(ge=21, le=100)
+    sdk_int: int = Field(ge=31, le=100)
     os_patch_level: int = Field(ge=200001, le=299912, description="YYYYMM")
     security_level: SecurityLevel
     screen: ScreenInfo
@@ -47,24 +53,25 @@ class DeviceSpec(WireModel):
 
 
 class HostInfo(WireModel):
-    """Facts the miner declares about where a phone runs. Validators treat these as claims."""
+    """Facts the miner declares about where a phone runs. Unverified claims in v1."""
 
     country: CountryCode
     network: Literal["wifi", "ethernet", "usb"] = "wifi"
 
 
 class DeviceAnnouncement(WireModel):
-    """Sent by a host to the gateway when a phone comes online or changes."""
+    """Sent by a host when a phone comes online or changes."""
 
     device_pub: Hex64
     spec: DeviceSpec
     host: HostInfo
     status: DeviceStatus
-    identity_chain: list[B64] = Field(min_length=1, max_length=8, description="K_id chain, DER, leaf first")
+    identity_chain: list[B64] = Field(min_length=2, max_length=8, description="K_id chain, DER, leaf first")
 
 
 class Offer(WireModel):
-    """A rentable phone as shown to renters. Carries no miner identity."""
+    """A rentable phone as shown to renters. Carries no miner hotkey (the public ledger maps device_pub to a
+    miner, so this is a convenience, not anonymity)."""
 
     device_pub: Hex64
     manufacturer: str

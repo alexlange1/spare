@@ -31,6 +31,7 @@ dev = [
 spare-miner = "spare.miner.main:main"
 spare-validator = "spare.validator.main:main"
 spare-gateway = "spare.gateway.main:main"
+spare-fakechain = "spare.chain.fake_server:main"
 
 [build-system]
 requires = ["hatchling>=1.25"]
@@ -42,10 +43,15 @@ packages = ["src/spare"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q -m 'not localnet'"
+markers = [
+  "localnet: needs a running subtensor localnet (docker) at ws://127.0.0.1:9944",
+  "slow: slow integration tests",
+]
 
 [tool.ruff]
-line-length = 110
+line-length = 120
 target-version = "py310"
 
 [tool.ruff.lint]

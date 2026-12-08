@@ -1,17 +1,19 @@
 """Shared primitives for every Spare wire model.
 
 All wire models are immutable pydantic models that reject unknown fields. Values that end up inside a
-signed or hashed object must be integers, strings, booleans, lists or objects (never floats), because
-signed objects are serialised with :func:`spare.crypto.canonical.dumps`.
+signed or hashed object must be integers (|x| <= 2**53 - 1), strings, booleans, lists or objects, never
+floats, because signed objects are serialised with :func:`spare.crypto.canonical.dumps`.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 import secrets
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
 PROTOCOL_VERSION = 1
 
@@ -19,13 +21,14 @@ PROTOCOL_VERSION = 1
 UUSD_PER_USD = 1_000_000
 DEFAULT_PRICE_UUSD_PER_MIN = 30_000  # 3 cents a minute
 RAO_PER_TAO = 1_000_000_000
+MAX_SAFE_INT = 2**53 - 1  # largest integer every JSON implementation (JS, Kotlin) round-trips exactly
 
 HEX64_PATTERN = r"^[0-9a-f]{64}$"
 LEASE_ID_PATTERN = r"^ls_[0-9a-f]{24}$"
 ZERO_HASH = "0" * 64
 
 Hex64 = Annotated[str, StringConstraints(pattern=HEX64_PATTERN)]
-"""A 32-byte value as 64 lower-case hex characters (hashes, device_pub, nonces)."""
+"""A 32-byte value as 64 lower-case hex characters (hashes, device_pub, nonces). Never ``0x``-prefixed."""
 
 LeaseId = Annotated[str, StringConstraints(pattern=LEASE_ID_PATTERN)]
 """A lease handle: ``ls_`` followed by 24 lower-case hex characters."""
@@ -39,8 +42,19 @@ CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)]
 """Lower-case slug, e.g. ``pixel-8a``."""
 
-B64 = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9+/]*={0,2}$")]
-"""Standard base64 (with padding)."""
+
+def _check_b64(value: str) -> str:
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("not valid base64") from exc
+    if not decoded:
+        raise ValueError("base64 value must not be empty")
+    return value
+
+
+B64 = Annotated[str, StringConstraints(min_length=4, max_length=8_000_000), AfterValidator(_check_b64)]
+"""Standard base64 with padding, non-empty, strictly validated."""
 
 SigHex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{128}$")]
 """A 64-byte sr25519 or ed25519 signature as 128 lower-case hex characters."""
@@ -71,6 +85,14 @@ def slugify(text: str) -> str:
     return slug[:64] or "unknown"
 
 
-def demand_class(model_slug: str, country: str) -> str:
-    """The demand class used by pricing, demand weights and stats: ``<model_slug>|<country>``."""
-    return f"{model_slug}|{country}"
+def demand_class(model_slug: str) -> str:
+    """The demand class used by demand weights (v1: the attested model slug only; country is unverified)."""
+    return model_slug
+
+
+def b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def b64d(text: str) -> bytes:
+    return base64.b64decode(text, validate=True)

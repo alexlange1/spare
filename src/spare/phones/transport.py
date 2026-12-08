@@ -1,13 +1,19 @@
 """How a miner host talks to one phone (D10).
 
-Two implementations share this interface:
+Two implementations share this interface, and both speak the agent protocol (:mod:`spare.protocol.agent`)
+through :class:`spare.phones.agent_client.AgentClient` for everything that involves keys or sessions:
 
-* :mod:`spare.phones.sim` — :class:`SimPhone`, an in-process simulated Android phone with a rendered
-  screen, software keys and structurally real attestation chains under the Spare simulation root.
-* :mod:`spare.phones.adb` — :class:`AdbPhone`, a real phone over USB or Wi-Fi ADB plus the on-device
-  agent app (``spare.protocol.agent``).
+* :class:`spare.phones.sim.SimPhone` — ``AgentClient`` over an in-memory stream pair to a Python
+  ``SimAgent`` (reference implementation of the agent protocol, software keys, structurally real
+  attestation chains under the Spare simulation root) plus a rendered ``SimScreen`` for actions.
+* :class:`spare.phones.adb.AdbPhone` — ``AgentClient`` over ``adb forward`` to the Android agent app, plus
+  adb (input, screencap, uiautomator, pm, am) for actions.
 
-The miner host never knows which one it drives. Everything above this layer is production code.
+The phone builds every signed preimage itself: there is no generic signing call.
+
+Concurrency: the caller serializes ``perform``, ``start_session``, ``end_session`` per phone.
+``frame``, ``tick``, ``sign_nonce``, ``health`` and ``serial_attestation`` may run concurrently with
+``perform`` and with each other; implementations must not block them behind a running action.
 """
 
 from __future__ import annotations
@@ -17,22 +23,25 @@ from typing import Protocol, runtime_checkable
 
 from ..protocol.devices import DeviceSpec
 from ..protocol.leases import Action, ActionResult
+from ..protocol.receipts import Receipt
 
 
 @dataclass(frozen=True)
 class PhoneHealth:
     online: bool
+    boot_id: str = ""  # changes on every reboot; the host ends open leases when it changes
     battery_pct: int | None = None
     charging: bool | None = None
     temp_c: float | None = None
     thermal_status: int | None = None  # android.os.PowerManager THERMAL_STATUS_*
+    open_lease_id: str | None = None
     detail: str = ""
 
 
 @dataclass(frozen=True)
 class SerialAttestation:
     serial_chain: list[bytes]  # DER certificates, leaf first
-    identity_sig: bytes  # K_id ECDSA-P256-SHA256 DER signature over the bundle preimage
+    identity_sig: bytes  # K_id ECDSA-P256-SHA256 DER signature over bundle_preimage (built by the phone)
 
 
 @dataclass(frozen=True)
@@ -45,7 +54,7 @@ class PhoneCapabilities:
 
 @runtime_checkable
 class PhoneTransport(Protocol):
-    """One phone. All methods are async and must be safe to call from one task at a time."""
+    """One phone."""
 
     @property
     def transport_id(self) -> str:
@@ -66,29 +75,35 @@ class PhoneTransport(Protocol):
 
     async def health(self) -> PhoneHealth: ...
 
-    async def identity_chain(self, enroll_challenge: bytes) -> list[bytes]:
-        """K_id attestation chain (DER, leaf first). Creates K_id with ``enroll_challenge`` on first use."""
+    async def identity_chain(self, miner_hotkey: str) -> list[bytes]:
+        """K_id attestation chain (DER, leaf first). Enrolls K_id for ``miner_hotkey`` on first use; afterwards
+        returns the existing chain (re-enrolling is an explicit operator action, it changes device_pub)."""
         ...
 
-    async def serial_attestation(self, challenge: bytes, bundle_preimage: bytes) -> SerialAttestation:
-        """Fresh K_ser chain for ``challenge`` plus K_id's signature over ``bundle_preimage``."""
+    async def serial_attestation(self, anchor_block_hash_hex: str, miner_hotkey: str) -> SerialAttestation:
+        """Phone-built bundle proof for one attestation period (see agent op ``serial_attest``)."""
         ...
 
-    async def sign(self, payload: bytes) -> bytes:
-        """K_id ECDSA-P256-SHA256 signature (DER) over ``payload``."""
+    async def sign_nonce(self, nonce_hex: str, validator_hotkey: str) -> bytes:
+        """K_id signature over nonce_preimage(nonce, validator, own device_pub), built by the phone."""
         ...
 
-    async def start_session(self, lease_id: str) -> None:
-        """Create and switch to a fresh throwaway user (sim: reset state). Raises on failure."""
+    async def start_session(self, lease_id: str, gateway_nonce: str, miner_hotkey: str) -> Receipt:
+        """Create and switch to a fresh throwaway user (sim: reset state); returns the START receipt."""
         ...
 
-    async def end_session(self, lease_id: str) -> None:
-        """Switch back and remove the throwaway user (sim: wipe state). Must be idempotent."""
+    async def tick(self, lease_id: str) -> Receipt:
+        """Next TICK receipt for the open session."""
+        ...
+
+    async def end_session(self, lease_id: str) -> Receipt | None:
+        """Switch back, remove the throwaway user (sim: wipe), return the END receipt, or None if there was
+        no open session. Idempotent."""
         ...
 
     async def perform(self, action: Action) -> ActionResult:
         """Execute one renter action inside the current session. Never raises for action errors:
-        returns ``ActionResult(ok=False, error=...)`` instead."""
+        returns ``ActionResult(ok=False, error_code=..., error=...)`` instead."""
         ...
 
     async def frame(self, max_size: int = 720, quality: int = 60) -> bytes:

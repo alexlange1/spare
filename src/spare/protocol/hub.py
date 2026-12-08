@@ -1,9 +1,26 @@
-"""Miner host <-> gateway hub messages (D8).
+"""Miner host <-> gateway hub and miner host <-> validator probe link (D8).
 
-The host dials ``WS /v1/hub`` and authenticates the HTTP upgrade request with btauth (method ``GET``,
-path ``/v1/hub``, empty body, receiver = gateway hotkey). After that, text frames carry one JSON
-message each, discriminated by ``type``. Live screen frames travel as binary frames, see
-:func:`encode_frame`.
+Hub: the host dials ``WS /v1/hub`` on the gateway; the HTTP upgrade request carries btauth headers
+(method ``GET``, path ``/v1/hub``, empty body, receiver = gateway hotkey). Probe link: the host also
+dials ``WS /v1/probe`` on every validator that serves one (endpoint from the validator's on-chain axon),
+same btauth scheme with the validator hotkey as receiver. Proofs (bundles, nonce signatures) therefore
+reach validators even when the gateway withholds them.
+
+Text frames carry one JSON message each, discriminated by ``type``. Live screen frames travel as binary
+frames on the hub only (:func:`encode_frame`).
+
+Rules the receiving side enforces (violations close the socket and are logged as host faults):
+
+* ``Hello.miner_hotkey`` equals the btauth signer of the socket.
+* Every announcement, bundle and receipt on the socket names that same miner hotkey.
+* Every ``device_pub`` was announced on this socket and is not live on another socket.
+* ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` refer to leases sent to this socket.
+
+Reconnects: the gateway keeps a lease ACTIVE for ``lease_reconnect_grace`` after a host socket drops and
+ends it with DEVICE_LOST afterwards. On ``Hello`` the gateway ends any open lease missing from
+``Hello.open_leases``; the host ends (and end-receipts) any session missing from ``Welcome.open_leases``.
+After ``Welcome`` the host replays buffered ``ReceiptPush``/``LeaseEnded`` messages (the gateway dedupes
+on ``(lease_id, seq)``) and re-sends its current bundles.
 """
 
 from __future__ import annotations
@@ -15,17 +32,25 @@ from pydantic import Field
 
 from .attest import AttestationBundle
 from .common import B64, SS58, Hex64, LeaseId, WireModel
-from .devices import DeviceAnnouncement, DeviceStatus, ScreenInfo
+from .devices import DeviceAnnouncement, ScreenInfo
 from .leases import Action, ActionResult, EndReason
 from .receipts import Receipt
 
 HUB_PROTOCOL = "spare-hub/1"
 HUB_PATH = "/v1/hub"
+PROBE_PATH = "/v1/probe"
 FRAME_MAGIC = b"SPF1"
 _LEASE_ID_LEN = 27  # "ls_" + 24 hex
 
 
-# ---- host -> gateway --------------------------------------------------------------------------
+# ---- host -> gateway / validator -----------------------------------------------------------------
+
+
+class OpenLease(WireModel):
+    lease_id: LeaseId
+    device_pub: Hex64
+    last_seq: int = Field(ge=0)
+    served_ms: int = Field(ge=0)
 
 
 class Hello(WireModel):
@@ -33,7 +58,9 @@ class Hello(WireModel):
     protocol: Literal["spare-hub/1"] = HUB_PROTOCOL
     miner_hotkey: SS58
     host_version: str = Field(max_length=32)
+    boot_ms: int = Field(ge=0, description="host process start time, detects host restarts")
     devices: list[DeviceAnnouncement] = Field(default_factory=list, max_length=512)
+    open_leases: list[OpenLease] = Field(default_factory=list, max_length=512)
 
 
 class DeviceUpdate(WireModel):
@@ -81,8 +108,9 @@ class ReceiptPush(WireModel):
 class LeaseEnded(WireModel):
     type: Literal["lease_ended"] = "lease_ended"
     lease_id: LeaseId
-    end_receipt: Receipt
     reason: EndReason
+    last_seq: int = Field(ge=0)
+    end_receipt: Receipt | None = Field(default=None, description="None if the phone could not sign (lost)")
 
 
 class NonceSigned(WireModel):
@@ -91,12 +119,13 @@ class NonceSigned(WireModel):
     device_pub: Hex64
     nonce: Hex64
     signature: B64 | None = None
-    error: str | None = None
+    error: str | None = Field(default=None, max_length=200)
 
 
 class Pong(WireModel):
     type: Literal["pong"] = "pong"
-    t_ms: int
+    t_ms: int = Field(ge=0, description="host clock when the pong was sent")
+    echo_t_ms: int = Field(ge=0, description="t_ms of the ping being answered")
 
 
 HostMessage = Annotated[
@@ -106,7 +135,7 @@ HostMessage = Annotated[
 ]
 
 
-# ---- gateway -> host --------------------------------------------------------------------------
+# ---- gateway -> host -------------------------------------------------------------------------
 
 
 class Welcome(WireModel):
@@ -116,6 +145,9 @@ class Welcome(WireModel):
     server_time_ms: int
     receipt_interval_ms: int = Field(gt=0)
     attest_period_blocks: int = Field(gt=0)
+    ledger_period_ms: int = Field(gt=0)
+    lease_reconnect_grace_ms: int = Field(gt=0)
+    open_leases: list[LeaseId] = Field(default_factory=list, description="gateway view after reconcile")
 
 
 class LeaseStart(WireModel):
@@ -123,13 +155,22 @@ class LeaseStart(WireModel):
     lease_id: LeaseId
     device_pub: Hex64
     gateway_nonce: Hex64
-    max_minutes: int = Field(ge=1, le=240)
+    expires_ms: int = Field(ge=0, description="gateway clock; host hard-stops at expires_ms + grace")
+
+
+class LeaseExpiry(WireModel):
+    """Sent after an extension."""
+
+    type: Literal["lease_expiry"] = "lease_expiry"
+    lease_id: LeaseId
+    expires_ms: int = Field(ge=0)
 
 
 class ActionCommand(WireModel):
     type: Literal["action"] = "action"
     req_id: str = Field(max_length=64)
     lease_id: LeaseId
+    timeout_ms: int = Field(gt=0, le=600_000)
     action: Action
 
 
@@ -158,16 +199,30 @@ class StreamControl(WireModel):
 
 class Ping(WireModel):
     type: Literal["ping"] = "ping"
-    t_ms: int
+    t_ms: int = Field(ge=0, description="sender clock")
 
 
 GatewayMessage = Annotated[
-    Welcome | LeaseStart | ActionCommand | LeaseStop | SignNonce | StreamControl | Ping,
+    Welcome | LeaseStart | LeaseExpiry | ActionCommand | LeaseStop | SignNonce | StreamControl | Ping,
     Field(discriminator="type"),
 ]
 
 
-# ---- binary frames ----------------------------------------------------------------------------
+# ---- validator -> host (probe link) ------------------------------------------------------------
+
+
+class ProbeWelcome(WireModel):
+    type: Literal["probe_welcome"] = "probe_welcome"
+    validator_hotkey: SS58
+    netuid: int
+    server_time_ms: int
+
+
+ValidatorMessage = Annotated[ProbeWelcome | SignNonce | Ping, Field(discriminator="type")]
+"""On the probe link the host sends Hello, DeviceUpdate, DeviceGone, BundlePush, NonceSigned and Pong."""
+
+
+# ---- binary frames ---------------------------------------------------------------------------
 
 
 def encode_frame(lease_id: str, t_ms: int, jpeg: bytes) -> bytes:
@@ -186,32 +241,3 @@ def decode_frame(data: bytes) -> tuple[str, int, bytes]:
     lease_id = data[4 : 4 + _LEASE_ID_LEN].decode("ascii")
     (t_ms,) = struct.unpack(">Q", data[4 + _LEASE_ID_LEN : head])
     return lease_id, t_ms, data[head:]
-
-
-__all__ = [
-    "HUB_PATH",
-    "HUB_PROTOCOL",
-    "ActionCommand",
-    "ActionDone",
-    "BundlePush",
-    "DeviceGone",
-    "DeviceStatus",
-    "DeviceUpdate",
-    "GatewayMessage",
-    "Hello",
-    "HostMessage",
-    "LeaseEnded",
-    "LeaseFailed",
-    "LeaseReady",
-    "LeaseStart",
-    "LeaseStop",
-    "NonceSigned",
-    "Ping",
-    "Pong",
-    "ReceiptPush",
-    "SignNonce",
-    "StreamControl",
-    "Welcome",
-    "decode_frame",
-    "encode_frame",
-]
