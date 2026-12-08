@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from websockets.asyncio.server import ServerConnection
 
 from spare.chain.fake import FakeChain, wall_clock_ms
 from spare.crypto import p256
@@ -14,12 +15,14 @@ from spare.miner.host import MinerHost
 from spare.miner.metrics import MinerMetrics
 from spare.phones.sim import SimPhone
 from spare.protocol.attest import nonce_preimage
-from spare.protocol.common import b64d, new_lease_id, new_nonce_hex
+from spare.protocol.common import WireModel, b64d, new_lease_id, new_nonce_hex
 from spare.protocol.hub import (
+    Ack,
     ActionCommand,
     ActionDone,
     BundlePush,
     DeviceUpdate,
+    Hello,
     LeaseEnded,
     LeaseExpiry,
     LeaseFailed,
@@ -274,6 +277,47 @@ async def test_wrong_welcome_hotkey_drops_the_link(tmp_path: Path, net: Net, gat
         assert "another hotkey" in (h.hub.status().last_error or "")
     finally:
         await h.stop()
+
+
+class EarlyGateway(FakeGateway):
+    """A gateway that sends ``early`` (e.g. its liveness Ping) before it answers the Hello with Welcome."""
+
+    def __init__(self, *, netuid: int, early: list[WireModel]) -> None:
+        super().__init__(netuid=netuid)
+        self.early = early
+
+    async def handshake(self, ws: ServerConnection) -> Hello:
+        hello = await self.recv_hello(ws)
+        for message in self.early:
+            await ws.send(message.model_dump_json())
+        await ws.send(self.welcome(hello).model_dump_json())
+        return hello
+
+
+async def test_a_ping_or_ack_before_the_welcome_is_skipped(tmp_path: Path, net: Net) -> None:
+    """PROT2-3: the gateway publishes a host's socket before it sends Welcome, so its ping loop (or an Ack) can
+    overtake the Welcome; the host skips them instead of failing the handshake. Another message still breaks it."""
+    chain, netuid = net
+    gateway = EarlyGateway(netuid=netuid, early=[Ping(t_ms=wall_clock_ms()), Ack(outbox_ids=[1]),
+                                                 Ping(t_ms=wall_clock_ms())])
+    await gateway.start()
+    h = make_host(tmp_path / "m", chain, netuid, gateway.url, sim_phones(None, 1))
+    try:
+        await h.start()
+        await h.hub.wait_connected(10)
+        await asyncio.sleep(0.3)
+        assert h.hub.connected and h.hub.connects == 1 and len(gateway.received.hellos) == 1
+        assert gateway.of_type(Pong) == []  # nothing answered before the gateway proved itself
+        await h.stop()
+        stop = LeaseStop(lease_id=new_lease_id(), reason=EndReason.RELEASED)
+        gateway.early = [stop]
+        h = make_host(tmp_path / "m2", chain, netuid, gateway.url, sim_phones(None, 1))
+        await h.start()
+        await gateway.wait_hellos(3)
+        assert not h.hub.connected and f"expected welcome, got {stop.type}" in (h.hub.status().last_error or "")
+    finally:
+        await h.stop()
+        await gateway.stop()
 
 
 async def test_receiver_from_trust_resolver(tmp_path: Path, net: Net, gateway: FakeGateway) -> None:
