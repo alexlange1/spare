@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
+from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from spare.attestation.bundle import verify_bundle
 from spare.attestation.status import StatusListClient
 from spare.config import SimPhoneSpec
 from spare.protocol.attest import AttestationBundle, anchor_block
@@ -14,6 +18,7 @@ from spare.protocol.common import b64e
 from spare.protocol.status import RejectReason
 from spare.scoring.dedupe import dedupe
 from spare.scoring.inputs import KidBinding
+from spare.validator import bundles as bundles_module
 from spare.validator.runner import device_records, kid_bindings
 from spare.validator.service import ValidatorService
 from spare.validator.store import VerdictRow
@@ -50,6 +55,25 @@ async def test_honest_bundle_is_admitted_and_bound(world: World, service: Valida
     # re-sending the identical bundle neither re-verifies nor duplicates anything
     await _admit(world, service, bundle)
     assert len(await service.store.verdicts()) == 1
+
+
+async def test_bundles_are_verified_on_the_attestation_verifier_threads(world: World, service: ValidatorService,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lead decision L: bundle verification runs on the attestation verifier's own bounded pool (as identities and the
+    gateway's bundles do), not on the default executor every other thread offload shares."""
+    threads: list[str] = []
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        threads.append(threading.current_thread().name)
+        return verify_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(bundles_module, "verify_bundle", recording)
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    await _admit(world, service, await make_bundle(world, miner, miner.phones[0], period))
+    assert (await _verdict(service, miner.phones[0].agent.device_pub, period)).ok
+    assert threads and all(name.startswith("spare-attest") for name in threads)
 
 
 async def test_identity_verdicts_are_cached_across_periods(world: World, service: ValidatorService) -> None:

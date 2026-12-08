@@ -49,7 +49,7 @@ from ..attestation.bundle import (
     proves_ownership,
     verify_bundle,
 )
-from ..attestation.cache import AnchorCache, IdentityCache
+from ..attestation.cache import AnchorCache, IdentityCache, run_verifier
 from ..attestation.policy import RULE_REASON, Rule
 from ..attestation.status import StatusList, StatusListClient
 from ..chain.adapter import ChainAdapter, ChainError
@@ -271,7 +271,7 @@ class BundleService:
         spec = DeviceSpec.model_validate_json(spec_json) if spec_json else None
         new_admission = not await self._store.has_ok_verdict(bundle.device_pub, bundle.miner_hotkey)
         identity = await self._identity(bundle.identity_chain, bundle.miner_hotkey)
-        return await asyncio.to_thread(
+        return await run_verifier(  # the verifier's own threads: a flood of bundles never starves other thread work
             verify_bundle, bundle, config=self._config, anchor=anchor, current_attest_period=current,
             status_list=status_list, identity=identity, announced_spec=spec, new_admission=new_admission)
 
