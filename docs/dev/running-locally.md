@@ -178,7 +178,9 @@ revenue already reach the chain's 0.002 TAO minimum stake):
   change, period 0 anchored at block 0, its bundles failed with `bad_chain` and phones waited for block 1200).
 * The miners get both validators as static probe links (`SPARE_MINER__VALIDATORS` in their env files): subtensor
   refuses loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
-* Periods before the gateway's first period are reported `unchained` by the validators (there is no file for them).
+* Periods before the gateway's first period are judged `unchained` by the validators' ledger checks (there is no
+  file for them), but once a validator verified the gateway's first period they are left out of its scoring and of
+  `GET /v1/status` (neither good nor bad).
 * Hidden jobs open the check page under `<validator public_url>/c` (`ValidatorConfig.challenge_base_url` unset);
   the validator serves it and the simulated phones fetch it over HTTP, like a phone's browser.
 
@@ -368,8 +370,38 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * Real leases only ever lower a phone's reliability: `r = min(r_hidden, r_real)`, so renting one's own phone never
   makes up for failed hidden jobs.
 * State from before this change: a gateway database moves to schema 4 only if it holds no closed period (its headers
-  list burns without their periods); otherwise use `--reset` (localnet) or a new run directory. The validator store
-  keeps schema 5.
+  list burns without their periods); otherwise use `--reset` (localnet) or a new run directory. This change needs no
+  validator store migration (the validator round below moves the store to schema 6).
+
+### Round 3: validator operations
+
+* Every probe path has its own deadline: the probe link within the probe timeout (sending the nonce included, so a
+  host that stops reading is a `timeout`), the relay as before, the miner's public endpoint within two probe timeouts
+  and read as a stream of at most 4 KiB (a slower or longer answer is a `timeout`, never buffered). A probe that still
+  runs past the sum of the three plus 3 s is dropped with an `error` line `probe_stuck`, and a probe that fails is
+  logged (`probe_failed`) without ending the round. `/readyz` adds `probes`: false once no probe round ended for three
+  probe intervals.
+* A host that closes or replaces its probe link while a nonce is pending gets a `timeout` probe (log
+  `probe_link_closed_on_nonce`): closing the link is no way out of a probe the phone would fail. Nonces pending on
+  links the validator closes itself (shutdown) stay `unknown`. When a host reconnects, its old link stops at once: the
+  rest of its `Hello` and the messages it queued are dropped, so reconnecting never stacks identity checks.
+* Bundle intake and the bundle checks read the chain head and the finalized block at most once a second, a fresher
+  value at most every 0.25 s whatever arrives; a bundle more than two attestation periods past the head is refused
+  without a read. A changed spec re-verifies only `model_mismatch` rejections, each bundle at most four times per
+  period in all (replacements included). A proven bundle stored after an unproven one of the same phone, period and
+  hotkey (for example once the operator listed a new agent signing digest and restarted) clears that rejection and is
+  verified at once. `GET /v1/status` builds one document at a time for all requests waiting.
+* While its interval runs, the weights loop reads only the chain head: the due block follows from its last weight set,
+  and the metagraph is read only at the start and after a set that failed (the localnet run above measured 0.36 full
+  metagraph reads per block, almost all from this loop).
+* `kid_conflict`: a `K_id` bound to two `device_id`s by ok, unrevoked verdicts of the last 64 attestation periods is
+  rejected; a phone that carries one of those `device_id`s keeps it when it attested it first (its own binding is at
+  least as old), else it is rejected too. A leaked keybox that attests a victim's serial no longer takes the victim's
+  phone out of the scoring.
+* State from before this change: the validator store moves to schema 6 on its first start (the `kid_bindings` table
+  is dropped: a binding is an ok verdict now; nothing else changes). Every migration step is one transaction: a step
+  that fails (a full disk) leaves the store at the schema it had, and the next start runs it again once the cause is
+  fixed. A store a newer validator wrote is refused (`StoreSchemaError`) and left untouched.
 
 ## Messaging, links and safety rails
 
