@@ -95,6 +95,7 @@ def _header() -> dict[str, Any]:
         "v": 1, "netuid": 2, "period": 499_080, "period_ms": 3_600_000, "start_ms": 1_796_688_000_000,
         "end_ms": 1_796_691_600_000, "leaf_count": 1, "root": _seeded_hex("root"), "prev": _seeded_hex("prev"),
         "revenue_uusd": {"card": 89_999}, "demand": {"pixel-8a": {"served_renters": 1, "unmet_renters": 0}},
+        "demand_window": {"pixel-8a": {"served_renters": 4, "unmet_renters": 1}},
         "up_ms": 3_598_750, "available_root": _seeded_hex("available"), "available_count": 3,
         "buybacks": [{"kind": "stake_burn", "block": 7_200, "extrinsic_index": 2, "hotkey": MINER,
                       "amount_rao": 1_000_000}],

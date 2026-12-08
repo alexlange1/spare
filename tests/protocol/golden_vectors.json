@@ -182,6 +182,12 @@
               "unmet_renters": 0
             }
           },
+          "demand_window": {
+            "pixel-8a": {
+              "served_renters": 4,
+              "unmet_renters": 1
+            }
+          },
           "up_ms": 3598750,
           "available_root": "6177a8b21ad312c86d551f14541f09ff199f89e171e8f7a709081a489bd77e8a",
           "available_count": 3,
@@ -200,8 +206,8 @@
           "gateway_key": "5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA"
         }
       },
-      "output_utf8": "{\"available_count\":3,\"available_root\":\"6177a8b21ad312c86d551f14541f09ff199f89e171e8f7a709081a489bd77e8a\",\"buybacks\":[{\"amount_rao\":1000000,\"block\":7200,\"extrinsic_index\":2,\"hotkey\":\"5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u\",\"kind\":\"stake_burn\"}],\"demand\":{\"pixel-8a\":{\"served_renters\":1,\"unmet_renters\":0}},\"demand_window\":{},\"end_ms\":1796691600000,\"gamma_block\":7190,\"gamma_revenue_cum_uusd\":1250000,\"gamma_spent_cum_uusd\":2500000,\"gateway_key\":\"5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA\",\"leaf_count\":1,\"netuid\":2,\"period\":499080,\"period_ms\":3600000,\"prev\":\"d6e7d6a4341ea4b9c32b119160752833993953ae5d8f017a780dfa40bdc0656c\",\"revenue_uusd\":{\"card\":89999},\"root\":\"9bd5e284249948617f2022205babf966f5fdd73be954942034ec2e83aefe7deb\",\"start_ms\":1796688000000,\"up_ms\":3598750,\"v\":1}",
-      "sha256_hex": "e260ffa03e20217668d4a0d11fe0d2cff87e99ecea065e6918a7d2ff4bd03120"
+      "output_utf8": "{\"available_count\":3,\"available_root\":\"6177a8b21ad312c86d551f14541f09ff199f89e171e8f7a709081a489bd77e8a\",\"buybacks\":[{\"amount_rao\":1000000,\"block\":7200,\"extrinsic_index\":2,\"hotkey\":\"5GuuaQDBKqnzVpT8CkMcQuhC3U5gsKWFcrVHWeAy1cGnfi3u\",\"kind\":\"stake_burn\"}],\"demand\":{\"pixel-8a\":{\"served_renters\":1,\"unmet_renters\":0}},\"demand_window\":{\"pixel-8a\":{\"served_renters\":4,\"unmet_renters\":1}},\"end_ms\":1796691600000,\"gamma_block\":7190,\"gamma_revenue_cum_uusd\":1250000,\"gamma_spent_cum_uusd\":2500000,\"gateway_key\":\"5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA\",\"leaf_count\":1,\"netuid\":2,\"period\":499080,\"period_ms\":3600000,\"prev\":\"d6e7d6a4341ea4b9c32b119160752833993953ae5d8f017a780dfa40bdc0656c\",\"revenue_uusd\":{\"card\":89999},\"root\":\"9bd5e284249948617f2022205babf966f5fdd73be954942034ec2e83aefe7deb\",\"start_ms\":1796688000000,\"up_ms\":3598750,\"v\":1}",
+      "sha256_hex": "76babe41b6cc4c46d40592abd71fc3f0bf8333b0cd13f0bafa256d391a22099e"
     },
     {
       "name": "canonical_json_mixed",

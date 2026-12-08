@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from spare.crypto.canonical import dumps
 from spare.protocol.attest import TAG_ENROLL, TAG_NONCE
 from spare.protocol.ledger import TAG_HEADER
 from spare.protocol.receipts import TAG_RECEIPT
@@ -54,6 +55,17 @@ def test_vector_recomputes(vector: dict[str, Any]) -> None:
 
 def test_file_matches_generator() -> None:
     assert _load() == build_vectors(), "protocol bytes changed: regenerate with SPARE_REGEN_GOLDEN=1 if intended"
+
+
+CANONICAL_VECTORS = [v for v in VECTORS if v["function"].startswith("canonical_")]
+
+
+@pytest.mark.parametrize("vector", CANONICAL_VECTORS, ids=[v["name"] for v in CANONICAL_VECTORS])
+def test_canonical_inputs_are_complete(vector: dict[str, Any]) -> None:
+    """The Kotlin agent canonicalizes a stored input as it is, without the Python model's defaults, so every
+    canonical vector's input must already be the complete object."""
+    (value,) = vector["inputs"].values()
+    assert dumps(value).decode("utf-8") == vector["output_utf8"]
 
 
 def _by_name(name: str) -> dict[str, Any]:
