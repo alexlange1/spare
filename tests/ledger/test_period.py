@@ -69,8 +69,10 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
         demand={"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)},
         demand_window={"pixel-8a": DemandStat(served_renters=4, unmet_renters=2)},
         available=[AvailableEntry(lf.device_pub, PERIOD_MS - 7, leases=1) for lf in leaves], up_ms=PERIOD_MS - 7,
-        buybacks=[BuybackRef(block=9, extrinsic_index=1, hotkey=MINER, amount_rao=5),
-                  BuybackRef(block=3, extrinsic_index=0, hotkey=MINER, amount_rao=7)],
+        buybacks=[BuybackRef(block=9, extrinsic_index=1, hotkey=MINER, amount_rao=5, first_period=P - 3,
+                             last_period=P - 1),
+                  BuybackRef(block=3, extrinsic_index=0, hotkey=MINER, amount_rao=7, first_period=P - 1,
+                             last_period=P - 1)],
         gamma_spent_cum_uusd=12, gamma_block=40, prev_gamma_revenue_cum_uusd=5,
     )
     h = pf.header
@@ -81,7 +83,7 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
     assert h.root == merkle_root_hex([dumps(lf) for lf in order_leaves(leaves)])
     assert h.available_root == available_root(AvailableEntry(lf.device_pub, PERIOD_MS - 7, 1) for lf in leaves)
     assert h.available_count == 3 and h.up_ms == PERIOD_MS - 7
-    assert [b.block for b in h.buybacks] == [3, 9]
+    assert [(b.block, b.first_period, b.last_period) for b in h.buybacks] == [(3, P - 1, P - 1), (9, P - 3, P - 1)]
     assert h.revenue_uusd == revenue_by_rail(leaves)
     assert (h.gamma_spent_cum_uusd, h.gamma_block) == (12, 40)
     assert h.gamma_revenue_cum_uusd == 5 + h.revenue_uusd.get("gamma", 0)
@@ -112,7 +114,8 @@ def test_integers_canonical_json_cannot_encode_fail_the_build(builder: PeriodBui
         builder.build(P, [], ZERO_HASH, **{field: 2**53})  # type: ignore[arg-type]
     with pytest.raises(PeriodBuildError):
         builder.build(P, [], ZERO_HASH, buybacks=[BuybackRef.model_construct(
-            kind="stake_burn", block=2**53, extrinsic_index=0, hotkey=MINER, amount_rao=1)])
+            kind="stake_burn", block=2**53, extrinsic_index=0, hotkey=MINER, amount_rao=1, first_period=0,
+            last_period=0)])
 
 
 def test_input_order_does_not_change_the_file(builder: PeriodBuilder) -> None:
