@@ -2,8 +2,9 @@
 
 The same walk serves two callers:
 
-* the gateway, which bills only the longest valid prefix of a lease's receipts (:func:`valid_prefix`), so
-  every leaf it publishes verifies;
+* the gateway, which checks each receipt as it arrives against the last accepted one
+  (:func:`next_receipt_problem`, one signature per receipt) and bills only the longest valid prefix of a lease's
+  receipts (:func:`valid_prefix`), so every leaf it publishes verifies;
 * validators, which check sampled leaves (:func:`verify_receipts`) and look for overlapping leases of one
   phone (:func:`find_overlaps`).
 
@@ -150,23 +151,37 @@ def _signature_ok(receipt: Receipt, key: ec.EllipticCurvePublicKey) -> bool:
     return p256.verify(key, receipt_preimage(receipt.body), sig)
 
 
-def _failure(
-    index: int,
+def identity_key(identity_spki_der: bytes, device_pub: str) -> ec.EllipticCurvePublicKey | RejectReason:
+    """The phone's ``K_id`` that signs a lease's receipts, or why none of them can verify: not a P-256 SPKI
+    (``RECEIPT_SIG``) or not the lease's ``device_pub`` (``RECEIPT_BINDING``)."""
+    try:
+        key = p256.load_spki(identity_spki_der)
+    except p256.P256Error:
+        logger.debug("receipt check: identity key is not a P-256 SPKI")
+        return RejectReason.RECEIPT_SIG
+    if device_pub_from_spki(identity_spki_der) != device_pub:
+        return RejectReason.RECEIPT_BINDING
+    return key
+
+
+def next_receipt_problem(
     receipt: Receipt,
-    accepted: Sequence[Receipt],
+    prev: Receipt | None,
+    start: Receipt | None,
     key: ec.EllipticCurvePublicKey,
     ctx: ReceiptContext,
-    interval_ms: int,
-    tol_ms: int,
+    receipt_interval_ms: int,
+    tolerance_ms: int,
 ) -> RejectReason | None:
-    """Why receipt ``index`` cannot extend the accepted prefix, or None if it can."""
-    prev = accepted[-1] if accepted else None
-    start = accepted[0] if accepted else receipt
+    """Why ``receipt`` cannot extend a valid prefix whose last receipt is ``prev`` and whose START receipt is
+    ``start`` (both None for the first receipt), or None if it can. :func:`valid_prefix` is this check applied
+    receipt by receipt."""
+    index = 0 if prev is None else prev.body.seq + 1
     if not _binding_ok(receipt, ctx):
         return RejectReason.RECEIPT_BINDING
     if not _sequence_ok(index, receipt, prev):
         return RejectReason.RECEIPT_SEQ
-    if not _timing_ok(receipt, prev, start, ctx, interval_ms, tol_ms):
+    if not _timing_ok(receipt, prev, receipt if start is None else start, ctx, receipt_interval_ms, tolerance_ms):
         return RejectReason.RECEIPT_TIME
     if not _signature_ok(receipt, key):
         return RejectReason.RECEIPT_SIG
@@ -185,17 +200,14 @@ def valid_prefix(
         raise ValueError("receipt_interval_ms must be > 0 and tolerance_ms >= 0")
     if not receipts:
         return PrefixResult((), ())
-    try:
-        key = p256.load_spki(identity_spki_der)
-    except p256.P256Error:
-        logger.debug("receipt check: identity key is not a P-256 SPKI", extra={"lease_id": ctx.lease_id})
-        return PrefixResult((), (RejectReason.RECEIPT_SIG,))
-    if device_pub_from_spki(identity_spki_der) != ctx.device_pub:
-        return PrefixResult((), (RejectReason.RECEIPT_BINDING,))
+    key = identity_key(identity_spki_der, ctx.device_pub)
+    if isinstance(key, RejectReason):
+        return PrefixResult((), (key,))
 
     accepted: list[Receipt] = []
-    for index, receipt in enumerate(receipts):
-        reason = _failure(index, receipt, accepted, key, ctx, receipt_interval_ms, tolerance_ms)
+    for receipt in receipts:
+        reason = next_receipt_problem(receipt, accepted[-1] if accepted else None, accepted[0] if accepted else None,
+                                      key, ctx, receipt_interval_ms, tolerance_ms)
         if reason is not None:
             logger.debug(
                 "receipt walk stopped",

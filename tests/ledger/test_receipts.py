@@ -12,6 +12,8 @@ from spare.ledger.receipts import (
     Overlap,
     ReceiptContext,
     find_overlaps,
+    identity_key,
+    next_receipt_problem,
     receipts_root,
     valid_prefix,
     verify_receipts,
@@ -309,3 +311,40 @@ def test_adjustments_are_ignored_for_overlap() -> None:
     a = leaf_at(T0, T0 + 1_000, "ls_" + "01" * 12)
     adj = build_adjustment_leaf(a, period=a.period, adj_seq=1, amount_uusd=0)
     assert find_overlaps([a, adj]) == []
+
+
+# ---- incremental checks (the gateway, one receipt as it arrives) ---------------------------------------------
+
+_STREAM = stream(PH, 6)
+_FORGED = [sign(phone(b"phone-2"), r.body) for r in _STREAM]  # right bodies, another phone's signatures
+_LATE = [sign(PH, body(PH, r.body.seq, r.body.kind, r.body.t_ms + 5 * INTERVAL_MS, r.body.served_ms))
+         for r in _STREAM]  # too long after the previous receipt
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(st.lists(st.tuples(st.integers(0, len(_STREAM) - 1), st.sampled_from(["ok", "forged", "late"])),
+                max_size=24))
+def test_incremental_checks_accept_what_the_full_walk_accepts(arrivals: list[tuple[int, str]]) -> None:
+    """ROB-16: the gateway checks each arriving receipt only against the last accepted one. Over any arrival order,
+    with repeats and bad receipts, it accepts exactly what re-walking every stored receipt would accept."""
+    key = identity_key(PH.spki, PH.device_pub)
+    assert not isinstance(key, RejectReason)
+    c = ctx(end_ms=T0 + 10_000)
+    incremental: dict[int, Receipt] = {}
+    walked: dict[int, Receipt] = {}
+    for index, variant in arrivals:
+        receipt = {"ok": _STREAM, "forged": _FORGED, "late": _LATE}[variant][index]
+        seq = receipt.body.seq
+        if seq not in incremental and next_receipt_problem(
+                receipt, incremental.get(len(incremental) - 1), incremental.get(0), key, c, INTERVAL_MS,
+                TOL_MS) is None:
+            incremental[seq] = receipt
+        ordered = [walked[s] for s in sorted(walked) if s < seq] + [receipt]
+        if seq not in walked and len(valid_prefix(ordered, PH.spki, c, INTERVAL_MS, TOL_MS).receipts) == len(ordered):
+            walked[seq] = receipt
+        assert incremental == walked
+
+
+def test_identity_key_names_why_no_receipt_can_verify() -> None:
+    assert identity_key(b"not a key", PH.device_pub) is RejectReason.RECEIPT_SIG
+    assert identity_key(phone(b"phone-2").spki, PH.device_pub) is RejectReason.RECEIPT_BINDING
