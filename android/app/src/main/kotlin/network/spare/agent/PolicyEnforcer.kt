@@ -11,6 +11,7 @@ import network.spare.agent.core.ErrorCode
 import network.spare.agent.core.PolicyPlan
 import network.spare.agent.core.PolicyRecorder
 import network.spare.agent.core.PolicyReport
+import network.spare.agent.core.PrivateDnsProbe
 
 /**
  * Applies [PolicyPlan] through `DevicePolicyManager`. Every step is idempotent and independent: one failure
@@ -19,10 +20,12 @@ import network.spare.agent.core.PolicyReport
 class PolicyEnforcer(private val context: Context) {
     private val dpm = context.getSystemService(DevicePolicyManager::class.java)
     private val admin = SpareAdminReceiver.component(context)
+    private val dnsProbe = PrivateDnsProbe()
 
     /**
      * Device-owner policy in user 0: affiliation, global restrictions, adb kept on, stay awake on power,
-     * strict private DNS and the OS update window. Blocks (private DNS checks the host): not on the main thread.
+     * strict private DNS and the OS update window. Blocks for at most the private DNS check's deadline
+     * ([PrivateDnsProbe]): not on the main thread.
      */
     fun applyDeviceOwner(): PolicyReport {
         if (!dpm.isDeviceOwnerApp(context.packageName)) throw AgentException(ErrorCode.UNSUPPORTED, "not_device_owner")
@@ -46,10 +49,7 @@ class PolicyEnforcer(private val context: Context) {
             dpm.setGlobalSetting(admin, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, PolicyPlan.STAY_ON_ALL_PLUGS)
             true
         }
-        recorder.step(PolicyPlan.STEP_PRIVATE_DNS) {
-            dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, PolicyPlan.PRIVATE_DNS_HOST) ==
-                DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR
-        }
+        recorder.step(PolicyPlan.STEP_PRIVATE_DNS) { setPrivateDns(PolicyPlan.PRIVATE_DNS_HOST) }
         recorder.step(PolicyPlan.STEP_UPDATE_WINDOW) {
             val window = SystemUpdatePolicy.createWindowedInstallPolicy(
                 PolicyPlan.UPDATE_WINDOW_START_MIN, PolicyPlan.UPDATE_WINDOW_END_MIN,
@@ -89,6 +89,23 @@ class PolicyEnforcer(private val context: Context) {
 
     private fun affiliate(): Boolean {
         dpm.setAffiliationIds(admin, setOf(PolicyPlan.AFFILIATION_ID))
+        return true
+    }
+
+    /**
+     * Strict private DNS on [host], once [host] completes a TLS handshake on port 853 (a strict resolver that does
+     * not answer leaves every user without DNS). `setGlobalPrivateDnsModeSpecifiedHost` makes that check through
+     * the framework's `PrivateDnsConnectivityChecker`, whose connect has no timeout, so it could hold the exclusive
+     * lane or the boot receiver for minutes; [PrivateDnsProbe] bounds it, and the two global settings that method
+     * writes are set directly (both are on the device-owner allowlist of `DevicePolicyManagerService`).
+     */
+    private fun setPrivateDns(host: String): Boolean {
+        if (!dnsProbe.reachable(host)) {
+            Log.w(TAG, "private DNS host $host did not complete a TLS handshake in time")
+            return false
+        }
+        dpm.setGlobalSetting(admin, PolicyPlan.SETTING_PRIVATE_DNS_SPECIFIER, host)
+        dpm.setGlobalSetting(admin, PolicyPlan.SETTING_PRIVATE_DNS_MODE, PolicyPlan.PRIVATE_DNS_MODE_HOSTNAME)
         return true
     }
 
