@@ -5,6 +5,7 @@ import network.spare.agent.core.Codec
 import network.spare.agent.core.Formats
 import network.spare.agent.core.JsonObject
 import network.spare.agent.core.JsonValues
+import network.spare.agent.core.JsonWriter
 import network.spare.agent.core.Lane
 import network.spare.agent.core.OpSpec
 import network.spare.agent.core.PolicyReport
@@ -13,8 +14,8 @@ import network.spare.agent.core.Protocol
 
 /**
  * The op table of `spare-agent/1` (normative: `src/spare/protocol/agent.py`). Slow or state-changing ops
- * run on the exclusive lane; reads, nonce signatures and ticks run on the shared lane so they never wait
- * behind a user switch or a key generation.
+ * run on the exclusive lane; reads and ticks run on the shared lane so they never wait behind a user switch
+ * or a key generation; nonce signatures have their own bounded lane, so a flood of them cannot delay ticks.
  */
 class AgentOps(private val runtime: AgentRuntime) {
     fun table(): Map<String, OpSpec> = mapOf(
@@ -30,7 +31,7 @@ class AgentOps(private val runtime: AgentRuntime) {
                 "identity_sig_b64" to Codec.b64(proof.identitySig),
             )
         },
-        Protocol.OP_SIGN_NONCE to OpSpec(Lane.SHARED, setOf(NONCE, VALIDATOR_HOTKEY)) { args ->
+        Protocol.OP_SIGN_NONCE to OpSpec(Lane.NONCE, setOf(NONCE, VALIDATOR_HOTKEY)) { args ->
             val nonce = args.string(NONCE, Formats.HEX64)
             val validator = args.string(VALIDATOR_HOTKEY, Formats.SS58)
             val devicePub = runtime.identity.identity().devicePub
@@ -44,8 +45,9 @@ class AgentOps(private val runtime: AgentRuntime) {
             )
             JsonValues.obj("user_id" to started.userId, "receipt" to started.receipt.toJson())
         },
-        Protocol.OP_SESSION_TICK to OpSpec(Lane.SHARED, setOf(LEASE_ID)) { args ->
-            JsonValues.obj("receipt" to runtime.sessions.tick(args.string(LEASE_ID, Formats.LEASE_ID)).toJson())
+        Protocol.OP_SESSION_TICK to OpSpec(Lane.SHARED, setOf(LEASE_ID, SEQ)) { args ->
+            val receipt = runtime.sessions.tick(args.string(LEASE_ID, Formats.LEASE_ID), args.long(SEQ, TICK_SEQS))
+            JsonValues.obj("receipt" to receipt.toJson())
         },
         Protocol.OP_SESSION_END to OpSpec(Lane.EXCLUSIVE, setOf(LEASE_ID)) { args ->
             JsonValues.obj("receipt" to runtime.sessions.end(args.string(LEASE_ID, Formats.LEASE_ID)).toJson())
@@ -77,6 +79,8 @@ class AgentOps(private val runtime: AgentRuntime) {
         const val NONCE = "nonce_hex"
         const val LEASE_ID = "lease_id"
         const val GATEWAY_NONCE = "gateway_nonce"
+        const val SEQ = "seq"
         const val RENTER_PREFIX = "renter:"
+        val TICK_SEQS = 1L..JsonWriter.MAX_SAFE_INT
     }
 }

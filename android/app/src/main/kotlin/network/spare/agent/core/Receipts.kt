@@ -65,7 +65,8 @@ class SignedReceipt(val body: ReceiptBody, signature: ByteArray) {
  *
  * Guarantees the validator's per-leaf checks by construction: seq is contiguous, `served_ms` never
  * decreases, `t_ms` never decreases and is never smaller than `start.t_ms + served_ms` (a wall clock
- * stepped backwards is clamped forward), and nothing follows END. Not thread-safe; the session owner
+ * stepped backwards is clamped forward), and nothing follows END. TICKs are asked for by number, so a host
+ * that lost a TICK's answer gets the same TICK again instead of a gap. Not thread-safe; the session owner
  * serializes calls.
  */
 class ReceiptSequencer(
@@ -79,6 +80,7 @@ class ReceiptSequencer(
     private var lastT = 0L
     private var lastServed = 0L
     private var ended = false
+    private var lastTick: ReceiptBody? = null
 
     /** Sequence number of the next receipt. */
     val nextSequence: Long get() = nextSeq
@@ -95,8 +97,15 @@ class ReceiptSequencer(
         return issue(ReceiptKind.START, wallMs, 0)
     }
 
-    /** The next TICK receipt. */
-    fun tick(wallMs: Long, servedMs: Long): ReceiptBody = next(ReceiptKind.TICK, wallMs, servedMs)
+    /**
+     * The TICK receipt numbered [seq]: a new one when [seq] is the next sequence number, the last TICK again
+     * when [seq] is its number (the host lost the answer and asks again). Any other [seq] is `bad_args`.
+     */
+    fun tick(seq: Long, wallMs: Long, servedMs: Long): ReceiptBody {
+        lastTick?.let { if (it.seq == seq) return it }
+        if (seq != nextSeq) throw AgentException(ErrorCode.BAD_ARGS, "seq")
+        return next(ReceiptKind.TICK, wallMs, servedMs).also { lastTick = it }
+    }
 
     /** The END receipt; no receipt can follow it. */
     fun end(wallMs: Long, servedMs: Long): ReceiptBody = next(ReceiptKind.END, wallMs, servedMs).also { ended = true }

@@ -7,9 +7,12 @@ import android.os.Process
 import android.os.UserManager
 import android.util.Log
 import network.spare.agent.core.Dispatcher
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -33,7 +36,12 @@ class AgentRuntime private constructor(context: Context) {
     val exclusive: ExecutorService = Executors.newSingleThreadExecutor(named("spare-exclusive"))
     private val shared: ExecutorService = Executors.newFixedThreadPool(SHARED_THREADS, named("spare-shared"))
 
-    val dispatcher = Dispatcher(AgentOps(this).table(), exclusive, shared) { op, error ->
+    /** Nonce signatures: one at a time, at most [NONCE_QUEUE] waiting; more are refused (`busy`). */
+    private val nonces: ExecutorService = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(NONCE_QUEUE), named("spare-nonce"),
+    )
+
+    val dispatcher = Dispatcher(AgentOps(this).table(), exclusive, shared, nonces) { op, error ->
         Log.w(TAG, "op $op failed", error)
     }
 
@@ -58,6 +66,7 @@ class AgentRuntime private constructor(context: Context) {
     companion object {
         private const val TAG = "SpareRuntime"
         private const val SHARED_THREADS = 4
+        private const val NONCE_QUEUE = 4
 
         @Volatile
         private var instance: AgentRuntime? = null

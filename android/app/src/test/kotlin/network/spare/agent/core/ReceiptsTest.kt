@@ -19,7 +19,7 @@ class ReceiptsTest {
     fun startTickEndHaveContiguousSeqAndKinds() {
         val s = sequencer()
         val start = s.start(1_000)
-        val tick = s.tick(61_000, 59_000)
+        val tick = s.tick(1, 61_000, 59_000)
         val end = s.end(70_000, 68_000)
         assertEquals(listOf(0L, 1L, 2L), listOf(start.seq, tick.seq, end.seq))
         assertEquals(listOf(ReceiptKind.START, ReceiptKind.TICK, ReceiptKind.END), listOf(start.kind, tick.kind, end.kind))
@@ -52,13 +52,13 @@ class ReceiptsTest {
 
     @Test
     fun orderingIsEnforced() {
-        assertThrows(IllegalStateException::class.java) { sequencer().tick(1, 0) }
+        assertThrows(IllegalStateException::class.java) { sequencer().tick(0, 1, 0) }
         assertThrows(IllegalStateException::class.java) { sequencer().end(1, 0) }
         val s = sequencer()
         s.start(1)
         assertThrows(IllegalStateException::class.java) { s.start(2) }
         s.end(3, 1)
-        assertThrows(IllegalStateException::class.java) { s.tick(4, 2) }
+        assertThrows(IllegalStateException::class.java) { s.tick(2, 4, 2) }
         assertThrows(IllegalStateException::class.java) { s.end(4, 2) }
     }
 
@@ -69,16 +69,34 @@ class ReceiptsTest {
         assertThrows(IllegalArgumentException::class.java) { ReceiptSequencer(lease, devicePub, "0xabc", nonce).start(1) }
         assertThrows(IllegalArgumentException::class.java) { sequencer().start(-1) }
         val s = sequencer().also { it.start(1) }
-        assertThrows(IllegalArgumentException::class.java) { s.tick(2, -1) }
+        assertThrows(IllegalArgumentException::class.java) { s.tick(1, 2, -1) }
+    }
+
+    @Test
+    fun aTickAskedForAgainIsTheSameAndOnlyTheNextOrLastNumberIsServed() {
+        val s = sequencer()
+        s.start(1_000)
+        val first = s.tick(1, 61_000, 60_000)
+        assertEquals(first, s.tick(1, 99_000, 98_000)) // the host lost the answer: the same receipt again
+        assertEquals(2L, s.nextSequence)
+        val second = s.tick(2, 121_000, 120_000)
+        assertEquals(2L, second.seq)
+        assertEquals(second, s.tick(2, 130_000, 129_000))
+        for (bad in listOf(0L, 1L, 4L)) {
+            val error = assertThrows(AgentException::class.java) { s.tick(bad, 140_000, 139_000) }
+            assertEquals(ErrorCode.BAD_ARGS, error.code)
+        }
+        assertEquals(3L, s.nextSequence)
+        assertEquals(3L, s.end(150_000, 149_000).seq)
     }
 
     @Test
     fun wallClockSteppedBackIsClampedForward() {
         val s = sequencer()
         s.start(100_000)
-        val tick = s.tick(50_000, 10_000)
+        val tick = s.tick(1, 50_000, 10_000)
         assertEquals(110_000L, tick.tMs)
-        val tick2 = s.tick(105_000, 12_000)
+        val tick2 = s.tick(2, 105_000, 12_000)
         assertEquals(112_000L, tick2.tMs)
     }
 
@@ -96,7 +114,7 @@ class ReceiptsTest {
                 wall += random.nextLong(-5_000, 90_000) // the wall clock may step backwards
                 served += random.nextLong(-2_000, 70_000) // and a caller may report a smaller value
                 val reported = served.coerceAtLeast(0)
-                bodies.add(if (i == n) s.end(wall, reported) else s.tick(wall, reported))
+                bodies.add(if (i == n) s.end(wall, reported) else s.tick(s.nextSequence, wall, reported))
             }
             val start = bodies.first()
             bodies.forEachIndexed { i, b ->

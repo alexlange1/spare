@@ -46,6 +46,7 @@ object ErrorCode {
     const val UNSUPPORTED = "unsupported"
     const val BAD_ARGS = "bad_args"
     const val INTERNAL = "internal"
+    const val BUSY = "busy"
 }
 
 /**

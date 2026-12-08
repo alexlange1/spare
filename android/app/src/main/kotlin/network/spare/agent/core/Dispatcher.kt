@@ -10,6 +10,12 @@ enum class Lane {
 
     /** Concurrent: quick reads and signatures that must not wait behind a slow exclusive op. */
     SHARED,
+
+    /**
+     * Validators' nonce signatures, one at a time behind a short queue: a flood of them is refused (`busy`)
+     * instead of queueing in front of ticks, status reads and other validators' nonces on the shared lane.
+     */
+    NONCE,
 }
 
 /** Validated access to a request's `args` object. Violations become `bad_args`. */
@@ -26,6 +32,13 @@ class Args(private val fields: JsonObject) {
         null -> default
         is JsonBool -> value.value
         else -> badArgs("$name must be a boolean")
+    }
+
+    /** A required integer in [range]. */
+    fun long(name: String, range: LongRange): Long {
+        val value = fields[name] as? JsonInt ?: badArgs("$name must be an integer")
+        if (value.value !in range) badArgs("$name is out of range")
+        return value.value
     }
 
     private fun badArgs(detail: String): Nothing = throw AgentException(ErrorCode.BAD_ARGS, detail)
@@ -51,6 +64,7 @@ class Dispatcher(
     private val ops: Map<String, OpSpec>,
     private val exclusive: Executor,
     private val shared: Executor,
+    private val nonce: Executor,
     private val onFailure: (op: String, error: Throwable) -> Unit = { _, _ -> },
 ) {
     /** Parse [line] and schedule it; [reply] receives exactly one response for it. */
@@ -87,11 +101,20 @@ class Dispatcher(
         reply(encode(id, "request", errorResponse(id, AgentException(code, detail))))
 
     private fun schedule(id: Long, op: String, spec: OpSpec, args: JsonObject, reply: (String) -> Unit) {
-        val executor = if (spec.lane == Lane.EXCLUSIVE) exclusive else shared
+        val executor = when (spec.lane) {
+            Lane.EXCLUSIVE -> exclusive
+            Lane.SHARED -> shared
+            Lane.NONCE -> nonce
+        }
         try {
             executor.execute { reply(encode(id, op, run(id, op, spec, args))) }
         } catch (e: RejectedExecutionException) {
-            reply(encode(id, op, errorResponse(id, AgentException(ErrorCode.INTERNAL, "shutting_down", e))))
+            val error = if (spec.lane == Lane.NONCE) {
+                AgentException(ErrorCode.BUSY, "nonce_queue_full", e)
+            } else {
+                AgentException(ErrorCode.INTERNAL, "shutting_down", e)
+            }
+            reply(encode(id, op, errorResponse(id, error)))
         }
     }
 

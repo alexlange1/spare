@@ -70,11 +70,12 @@ class SessionManager(
         }
     }
 
-    /** The next TICK receipt of the open session [leaseId]. */
-    fun tick(leaseId: String): SignedReceipt = sign(
+    /** The TICK receipt numbered [seq] of the open session [leaseId] (the last one again if the host lost it). */
+    fun tick(leaseId: String, seq: Long): SignedReceipt = sign(
         slot.withOpen(leaseId) { session ->
             refreshForeground(session)
-            session.receipts.tick(System.currentTimeMillis(), session.served.servedMs(SystemClock.elapsedRealtime()))
+            val served = session.served.servedMs(SystemClock.elapsedRealtime())
+            session.receipts.tick(seq, System.currentTimeMillis(), served)
         },
     )
 

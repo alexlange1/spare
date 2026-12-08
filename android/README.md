@@ -14,7 +14,7 @@ The host talks to it over the protocol `spare-agent/1`, specified in `src/spare/
 | `app/src/main/kotlin/network/spare/agent/core/` | Plain Kotlin, no Android imports, unit-tested on the JVM: JSON parser and canonical writer (byte-identical to `spare.crypto.canonical`), preimage builders, receipt sequencing, served-time clock, session slot, JSON-lines framing, pipelined dispatcher, policy plan, LAN ranges |
 | `.../agent/AgentService.kt` | Foreground service (type `systemExempted`) in user 0: re-applies policy, serves the socket |
 | `.../agent/AgentServer.kt` | Abstract `LocalServerSocket` `spare-agent`, peer uid must be 2000 (adbd) or 0 |
-| `.../agent/AgentOps.kt` | The ten ops; slow ones on an exclusive lane, reads, nonces and ticks on a shared lane |
+| `.../agent/AgentOps.kt` | The ten ops; slow ones on an exclusive lane, reads and ticks (asked for by seq, so a lost answer is sent again) on a shared lane, nonce signatures on their own lane with a queue of four (`busy` beyond) |
 | `.../agent/IdentityKey.kt` | `K_id`: AndroidKeyStore EC P-256, `setAttestationChallenge(enroll_challenge)`, device properties, StrongBox with TEE fallback |
 | `.../agent/SerialAttestor.kt` | `K_ser`: `DevicePolicyManager.generateKeyPair` with `ID_TYPE_BASE_INFO \| ID_TYPE_SERIAL`, then `removeKeyPair` |
 | `.../agent/SessionManager.kt` | `createAndManageUser` (`SKIP_SETUP_WIZARD \| MAKE_USER_EPHEMERAL \| LEAVE_ALL_SYSTEM_APPS_ENABLED`), switch, receipts, `removeUser` |

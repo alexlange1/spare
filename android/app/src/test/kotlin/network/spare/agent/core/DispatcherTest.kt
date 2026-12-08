@@ -24,8 +24,8 @@ class DispatcherTest {
     }
 
     private fun dispatcher(ops: Map<String, OpSpec>, exclusive: Executor = direct, shared: Executor = direct,
-                           failures: MutableList<String> = ArrayList()) =
-        Dispatcher(ops, exclusive, shared) { op, e -> failures.add("$op:${e.javaClass.simpleName}") }
+                           failures: MutableList<String> = ArrayList(), nonce: Executor = direct) =
+        Dispatcher(ops, exclusive, shared, nonce) { op, e -> failures.add("$op:${e.javaClass.simpleName}") }
 
     private fun single(d: Dispatcher, line: String): JsonObject {
         val replies = ArrayList<String>()
@@ -94,13 +94,44 @@ class DispatcherTest {
 
     @Test
     fun argsValidationHelpers() {
-        val args = Args(JsonValues.obj("hex" to "ab", "flag" to true, "notbool" to "x"))
+        val args = Args(JsonValues.obj("hex" to "ab", "flag" to true, "notbool" to "x", "seq" to 3L))
         assertEquals("ab", args.string("hex", Regex("^[a-f]+$")))
         assertEquals(true, args.bool("flag", false))
         assertEquals(false, args.bool("missing", false))
+        assertEquals(3L, args.long("seq", 1L..10L))
         assertEquals(ErrorCode.BAD_ARGS, assertThrows(AgentException::class.java) { args.bool("notbool", false) }.code)
         assertEquals(ErrorCode.BAD_ARGS, assertThrows(AgentException::class.java) { args.string("hex", Regex("^z$")) }.code)
         assertEquals(ErrorCode.BAD_ARGS, assertThrows(AgentException::class.java) { args.string("missing", Regex(".*")) }.code)
+        assertEquals(ErrorCode.BAD_ARGS, assertThrows(AgentException::class.java) { args.long("seq", 4L..10L) }.code)
+        assertEquals(ErrorCode.BAD_ARGS, assertThrows(AgentException::class.java) { args.long("hex", 1L..10L) }.code)
+        assertEquals(ErrorCode.BAD_ARGS, assertThrows(AgentException::class.java) { args.long("missing", 1L..10L) }.code)
+    }
+
+    @Test
+    fun aNonceFloodIsRefusedBusyAndTicksStayPrompt() {
+        val shared = Executors.newFixedThreadPool(4).also { pools.add(it) }
+        val nonces = java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue(4),
+        ).also { pools.add(it) }
+        val release = CountDownLatch(1)
+        val ops = mapOf(
+            "sign_nonce" to OpSpec(Lane.NONCE, emptySet()) {
+                assertTrue(release.await(5, TimeUnit.SECONDS)) // a slow signer (StrongBox)
+                JsonValues.obj()
+            },
+            "session_tick" to OpSpec(Lane.SHARED, emptySet()) { JsonValues.obj("tick" to true) },
+        )
+        val d = dispatcher(ops, shared = shared, nonce = nonces)
+        val replies = LinkedBlockingQueue<JsonObject>()
+        for (i in 1..100) d.dispatch("""{"id":$i,"op":"sign_nonce"}""") { replies.add(JsonParser.parse(it) as JsonObject) }
+        val busy = generateSequence { replies.poll() }.toList()
+        assertEquals(95, busy.size) // one signing, four queued, the rest refused at once
+        assertTrue(busy.all { it["error"] == JsonString(ErrorCode.BUSY) })
+        val tick = LinkedBlockingQueue<JsonObject>()
+        d.dispatch("""{"id":101,"op":"session_tick"}""") { tick.add(JsonParser.parse(it) as JsonObject) }
+        assertEquals(JsonBool(true), tick.poll(1, TimeUnit.SECONDS)?.get("ok"))
+        release.countDown()
+        repeat(5) { assertEquals(JsonBool(true), replies.poll(5, TimeUnit.SECONDS)?.get("ok")) }
     }
 
     @Test
