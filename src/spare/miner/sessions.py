@@ -6,6 +6,16 @@ per-command deadline; the lease ends on ``LeaseStop``, on expiry (``expires_ms``
 clock), when the phone reboots (new ``boot_id``) or is lost. Ending yields the phone's END receipt (or None when
 the phone cannot sign) in ``LeaseEnded``.
 
+Ticks: each tick asks the phone for the receipt with the next seq. The phone issues it, or sends the last one again
+if it had already signed it (an answer lost on the way), so a retry never leaves a gap in the receipts. A failed
+tick is retried every ``interval / 20`` (at most 2 s) until 1.25 intervals after the last receipt, which keeps the
+next receipt within the 1.5 intervals the gateway accepts; then the normal schedule resumes. Before the END
+receipt, a tick whose outcome is unknown is fetched, so the END receipt follows it without a gap.
+
+Starts: a phone gets less time to start a session than the gateway waits for ``LeaseReady``
+(:attr:`spare.config.Timing.provision_timeout_s`). A ``LeaseStop`` that arrives while the phone is still starting
+the session ends it as soon as it started; the gateway is answered with ``LeaseFailed``.
+
 Durability: the lease row and every ``LeaseReady``/``ReceiptPush``/``LeaseEnded`` go to SQLite in the same
 transaction (:class:`~spare.miner.store.MinerStore`) before they are sent, so a host restart or a dropped hub
 socket loses nothing: the hub client drains the outbox and deletes entries once the gateway has them.
@@ -19,6 +29,7 @@ cleanly with the phone's END receipt (``HOST_ERROR``). A lease whose phone reboo
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -54,6 +65,10 @@ log = logging.getLogger(__name__)
 
 #: Extra time a transport gets beyond the gateway's deadline before the host gives up on it.
 ACTION_GRACE_S = 1.0
+#: A failed tick is retried until this many receipt intervals after the last receipt (the gateway accepts 1.5).
+TICK_RETRY_WINDOW = 1.25
+TICK_RETRY_MAX_S = 2.0  # retry delay: interval / TICK_RETRY_DIVISOR, at most this
+TICK_RETRY_DIVISOR = 20
 FRAME_MAX_SIZE = 720
 FRAME_QUALITY = 60
 MAX_ERROR_CHARS = 500
@@ -97,6 +112,7 @@ class _Lease:
     last_seq: int
     served_ms: int
     ending: bool = False
+    tick_pending: bool = False  # a tick was asked for and its receipt is not recorded (the phone may have signed it)
     tick_task: asyncio.Task[None] | None = None
     stream_task: asyncio.Task[None] | None = None
     stream_fps: int = 0
@@ -117,6 +133,10 @@ class LeaseView:
 
 class SessionError(RuntimeError):
     """A lease could not be started (the message is sent to the gateway in ``LeaseFailed``)."""
+
+
+class _SessionGone(Exception):
+    """The phone has no open session for the lease (it rebooted or ended it)."""
 
 
 class SessionManager:
@@ -140,6 +160,7 @@ class SessionManager:
         self._metrics = metrics or MinerMetrics()
         self._sink: HubSink = _NullSink()
         self._leases: dict[str, _Lease] = {}
+        self._starting: dict[str, EndReason | None] = {}  # starting leases -> the stop that came meanwhile
         self._tasks = TaskSet("sessions")
         self._ending: dict[str, asyncio.Task[None]] = {}
         fleet.add_listener(self._on_phone_event)
@@ -190,7 +211,8 @@ class SessionManager:
                 await self._end_orphan(row, EndReason.DEVICE_LOST, None, "session did not survive")
                 continue
             lease = _Lease(row.lease_id, row.device_pub, row.gateway_nonce, row.expires_ms, row.boot_id, phone,
-                           row.last_seq, row.served_ms)
+                           row.last_seq, row.served_ms,
+                           tick_pending=True)  # the previous run may have died after the phone signed a tick
             if await self._adopt(phone, row.lease_id):
                 self._register(lease)
                 await self._fleet.set_lease(phone, lease.lease_id)
@@ -241,16 +263,23 @@ class SessionManager:
 
     async def handle_start(self, msg: LeaseStart) -> None:
         """Start a session on the phone and buffer ``LeaseReady``; answers ``LeaseFailed`` on failure."""
-        if msg.lease_id in self._leases or await self._store.lease(msg.lease_id) is not None:
-            log.info("duplicate lease start ignored", extra={"event": "lease_duplicate", "lease_id": msg.lease_id})
+        lease_id = msg.lease_id
+        if lease_id in self._leases or lease_id in self._starting or await self._store.lease(lease_id) is not None:
+            log.info("duplicate lease start ignored", extra={"event": "lease_duplicate", "lease_id": lease_id})
             return
+        self._starting[lease_id] = None
         try:
             await self._start(msg)
         except SessionError as exc:
             self._metrics.leases_failed.inc()
-            log.warning("lease start failed: %s", exc, extra={"event": "lease_failed", "lease_id": msg.lease_id,
+            log.warning("lease start failed: %s", exc, extra={"event": "lease_failed", "lease_id": lease_id,
                                                                "device_pub": msg.device_pub})
-            await self._sink.send(LeaseFailed(lease_id=msg.lease_id, error=str(exc)[:MAX_ERROR_CHARS]))
+            await self._sink.send(LeaseFailed(lease_id=lease_id, error=str(exc)[:MAX_ERROR_CHARS]))
+            return
+        finally:
+            stop = self._starting.pop(lease_id, None)
+        if stop is not None:  # stopped after the phone started but before the lease was registered
+            await self.end(lease_id, stop)
 
     async def _start(self, msg: LeaseStart) -> None:
         phone = self._fleet.by_pub(msg.device_pub)
@@ -274,6 +303,9 @@ class SessionManager:
             if problem is not None:
                 await self._end_quietly(phone, msg.lease_id)
                 raise SessionError(f"phone returned a bad start receipt: {problem}")
+            if self._starting.get(msg.lease_id) is not None:
+                await self._end_quietly(phone, msg.lease_id)
+                raise SessionError("the gateway stopped the lease while the phone was starting it")
             lease = _Lease(msg.lease_id, msg.device_pub, msg.gateway_nonce, msg.expires_ms, phone.boot_id, phone,
                            last_seq=0, served_ms=receipt.body.served_ms)
             assert phone.spec is not None  # enrolled
@@ -317,11 +349,15 @@ class SessionManager:
 
     async def handle_stop(self, msg: LeaseStop) -> None:
         lease = self._leases.get(msg.lease_id)
-        if lease is None:
+        if lease is not None:
+            await self.end(lease.lease_id, msg.reason)
+        elif msg.lease_id in self._starting:
+            self._starting[msg.lease_id] = msg.reason  # ended as soon as the phone has started it
+            log.info("stop for a lease that is still starting", extra={"event": "lease_stop_starting",
+                                                                       "lease_id": msg.lease_id})
+        else:
             log.info("stop for a lease that is not running", extra={"event": "lease_stop_unknown",
                                                                     "lease_id": msg.lease_id})
-            return
-        await self.end(lease.lease_id, msg.reason)
 
     async def handle_action(self, cmd: ActionCommand) -> ActionDone:
         """Run one renter action within ``cmd.timeout_ms`` and return the ``ActionDone`` to send."""
@@ -381,45 +417,67 @@ class SessionManager:
 
     async def _tick_loop(self, lease: _Lease) -> None:
         loop = asyncio.get_running_loop()
-        next_at = loop.time() + self._interval_s
+        last_receipt = loop.time()
+        next_at = last_receipt + self._interval_s
+        retry_s = min(TICK_RETRY_MAX_S, self._interval_s / TICK_RETRY_DIVISOR)
         while True:
             await asyncio.sleep(max(0.0, next_at - loop.time()))
-            now = loop.time()
-            next_at = max(next_at + self._interval_s, now + self._interval_s / 2)
             if self._clock.gateway_ms() >= lease.expires_ms + self._grace_ms:
                 log.info("lease expired on the host", extra={"event": "lease_expired", "lease_id": lease.lease_id})
                 self._spawn_end(lease, EndReason.EXPIRED)
                 return
-            try:
-                async with asyncio.timeout(self._tick_timeout_s):
-                    receipt = await lease.phone.transport.tick(lease.lease_id)
-            except AgentError as exc:
-                if exc.code == ERR_NO_SESSION:
+            retry_until = last_receipt + TICK_RETRY_WINDOW * self._interval_s
+            while True:
+                try:
+                    if await self._tick(lease):
+                        last_receipt = loop.time()
+                        break
+                except _SessionGone:
                     log.warning("phone lost the session", extra={"event": "session_lost", "lease_id": lease.lease_id})
                     self._spawn_end(lease, EndReason.DEVICE_LOST)
                     return
-                log.warning("tick refused: %s", exc.code, extra={"event": "tick_failed", "lease_id": lease.lease_id})
-                continue
-            except (PhoneError, AgentClientError, OSError, TimeoutError) as exc:
-                log.warning("tick failed: %s", type(exc).__name__, extra={"event": "tick_failed",
-                                                                         "lease_id": lease.lease_id})
-                continue
-            await self._record_tick(lease, receipt)
+                if loop.time() + retry_s >= retry_until:
+                    break  # this tick can no longer follow the last receipt in time: back to the schedule
+                await asyncio.sleep(retry_s)
+            next_at = max(next_at + self._interval_s, loop.time() + self._interval_s / 2)
 
-    async def _record_tick(self, lease: _Lease, receipt: Receipt) -> None:
+    async def _tick(self, lease: _Lease) -> bool:
+        """Ask the phone for the next TICK receipt and record it. False if that failed (retry with the same seq).
+
+        Raises:
+            _SessionGone: the phone has no such session (rebooted, or ended it).
+        """
+        lease.tick_pending = True
+        try:
+            async with asyncio.timeout(self._tick_timeout_s):
+                receipt = await lease.phone.transport.tick(lease.lease_id, lease.last_seq + 1)
+        except AgentError as exc:
+            if exc.code == ERR_NO_SESSION:
+                raise _SessionGone from None
+            log.warning("tick refused: %s", exc.code, extra={"event": "tick_failed", "lease_id": lease.lease_id})
+            return False
+        except (PhoneError, AgentClientError, OSError, TimeoutError) as exc:
+            log.warning("tick failed: %s", type(exc).__name__, extra={"event": "tick_failed",
+                                                                     "lease_id": lease.lease_id})
+            return False
+        return await self._record_tick(lease, receipt)
+
+    async def _record_tick(self, lease: _Lease, receipt: Receipt) -> bool:
         problem = _receipt_problem(receipt, lease.lease_id, lease.device_pub, self._hotkey, ReceiptKind.TICK,
                                    lease.last_seq + 1)
         if problem is not None:
             log.error("phone returned a bad tick receipt: %s", problem, extra={"event": "bad_receipt",
                                                                                 "lease_id": lease.lease_id})
-            return
+            return False
         push = ReceiptPush(lease_id=lease.lease_id, receipt=receipt)
         # Shielded: the phone already advanced its seq, so losing this write to a cancellation would leave a gap.
         await asyncio.shield(self._store.record_receipt(lease.lease_id, receipt.body.seq, receipt.body.served_ms,
                                                         push.model_dump_json()))
         lease.last_seq, lease.served_ms = receipt.body.seq, receipt.body.served_ms
+        lease.tick_pending = False
         self._metrics.receipts.inc(kind="tick")
         self._sink.outbox_changed()
+        return True
 
     async def _stream_loop(self, lease: _Lease, fps: int) -> None:
         loop = asyncio.get_running_loop()
@@ -488,6 +546,9 @@ class SessionManager:
 
     async def _end_on_phone(self, lease: _Lease) -> Receipt | None:
         phone = lease.phone
+        if lease.tick_pending:  # the phone may have signed a tick the host never got: the END receipt follows it
+            with contextlib.suppress(_SessionGone):
+                await self._tick(lease)
         try:
             async with asyncio.timeout(self._end_timeout_s):
                 async with phone.action_lock:

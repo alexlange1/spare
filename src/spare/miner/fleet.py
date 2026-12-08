@@ -12,6 +12,12 @@ or no multi-user support (a lease runs in a throwaway secondary user).
 
 Concurrency: :attr:`ManagedPhone.action_lock` serializes ``perform``, ``start_session`` and ``end_session`` per
 phone, as the transport contract requires; everything else may run alongside.
+
+Nonces: one validator may have one nonce signed by a phone at a time, and at most
+:data:`~spare.protocol.hub.NONCES_PER_PROBE_INTERVAL` per probe interval (a token bucket per validator and phone),
+whichever path the request came by (probe link, gateway hub, public endpoint). Requests beyond that are answered
+``busy`` or ``rate_limited`` without touching the phone, so one validator cannot starve the phone's signer, its
+receipts or other validators' probes.
 """
 
 from __future__ import annotations
@@ -26,17 +32,20 @@ from enum import StrEnum
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from ..net.ratelimit import TokenBucket
 from ..phones.agent_client import AgentClientError
 from ..phones.transport import PhoneCapabilities, PhoneError, PhoneHealth, PhoneTransport
 from ..protocol.attest import device_pub_from_spki
 from ..protocol.common import b64e
 from ..protocol.devices import DeviceAnnouncement, DeviceSpec, DeviceStatus, HostInfo
-from ..protocol.hub import NonceSigned, SignNonce
+from ..protocol.hub import NONCES_PER_PROBE_INTERVAL, NonceSigned, SignNonce
 
 log = logging.getLogger(__name__)
 
 #: Consecutive failed health checks before a phone counts as lost.
 LOST_AFTER_FAILURES = 2
+NONCE_BUSY = "busy"  # this validator's previous nonce for the phone is still being signed
+NONCE_RATE_LIMITED = "rate_limited"  # this validator asked the phone for too many nonces
 
 
 class PhoneState(StrEnum):
@@ -140,7 +149,7 @@ class Fleet:
 
     def __init__(self, transports: Sequence[PhoneTransport], *, miner_hotkey: str, host: HostInfo,
                  health_interval_s: float = 2.0, health_timeout_s: float = 10.0,
-                 enroll_timeout_s: float = 120.0) -> None:
+                 enroll_timeout_s: float = 120.0, probe_interval_s: float = 1.0) -> None:
         self._phones = [ManagedPhone(transport=t, label=f"phone-{i}") for i, t in enumerate(transports)]
         self._miner_hotkey = miner_hotkey
         self._host = host
@@ -148,6 +157,8 @@ class Fleet:
         self._health_timeout_s = health_timeout_s
         self._enroll_timeout_s = enroll_timeout_s
         self._listeners: list[PhoneListener] = []
+        self._nonce_bucket = TokenBucket(NONCES_PER_PROBE_INTERVAL / probe_interval_s, NONCES_PER_PROBE_INTERVAL)
+        self._nonces_signing: set[tuple[str, str]] = set()  # (validator hotkey, device_pub) being signed now
 
     # ------------------------------------------------------------------ views
 
@@ -317,15 +328,22 @@ class Fleet:
                                                                      "lease_id": stray})
 
     async def answer_nonce(self, req: SignNonce, timeout_s: float) -> NonceSigned:
-        """Have the phone sign a validator's liveness nonce (built on the phone); errors become ``error``."""
+        """Have the phone sign a validator's liveness nonce (built on the phone); errors become ``error``. A
+        validator gets one signature at a time per phone and a bounded rate (see the module docstring)."""
         phone = self.by_pub(req.device_pub)
+        key = (req.validator_hotkey, req.device_pub)
         error: str | None = None
         signature: str | None = None
         if phone is None or not phone.enrolled:
             error = "unknown_device"
         elif not phone.online:
             error = "device_offline"
+        elif key in self._nonces_signing:
+            error = NONCE_BUSY
+        elif not self._nonce_bucket.allow(f"{req.validator_hotkey}|{req.device_pub}"):
+            error = NONCE_RATE_LIMITED
         else:
+            self._nonces_signing.add(key)
             try:
                 async with asyncio.timeout(timeout_s):
                     signature = b64e(await phone.transport.sign_nonce(req.nonce, req.validator_hotkey))
@@ -333,6 +351,8 @@ class Fleet:
                 error = "timeout"
             except (PhoneError, AgentClientError, OSError) as exc:
                 error = f"device_error: {type(exc).__name__}"
+            finally:
+                self._nonces_signing.discard(key)
         if error is not None:
             log.info("nonce not signed: %s", error, extra={"event": "nonce_failed", "device_pub": req.device_pub,
                                                             "reason": error})

@@ -1,0 +1,159 @@
+"""The real miner host against the real gateway: what reaches the bill when the gateway dies mid-message, when one
+tick fails, and when a phone takes longer to start a session than the gateway waits for it.
+
+Only dev URIs on an in-memory chain; the gateway runs on a random localhost port (``tests.gateway.env``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spare.config import Network
+from spare.miner.host import HostOptions, MinerHost
+from spare.miner.metrics import MinerMetrics
+from spare.phones.sim import SimPhone, build_sim_phones
+from spare.phones.transport import PhoneError
+from spare.protocol.devices import HostInfo
+from spare.protocol.hub import ReceiptPush
+from spare.protocol.receipts import Receipt, ReceiptKind
+from spare.protocol.renter import LeaseClosed
+from tests.gateway.env import CA, Env, phone, until
+
+
+class FaultyPhone:
+    """A SimPhone with scripted faults: the ``fail_tick``-th tick fails before it reaches the phone, the
+    ``lose_tick``-th tick's answer is lost after the phone signed it, and session starts take ``start_delay_s``."""
+
+    def __init__(self, inner: SimPhone) -> None:
+        self.inner = inner
+        self.ticks = 0
+        self.fail_tick: int | None = None
+        self.lose_tick: int | None = None
+        self.start_delay_s = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def tick(self, lease_id: str, seq: int) -> Receipt:
+        self.ticks += 1
+        if self.ticks == self.fail_tick:
+            raise PhoneError("the agent connection dropped")
+        receipt = await self.inner.tick(lease_id, seq)
+        if self.ticks == self.lose_tick:
+            raise TimeoutError("the answer was lost after the phone signed")
+        return receipt
+
+    async def start_session(self, lease_id: str, gateway_nonce: str, miner_hotkey: str) -> Receipt:
+        await asyncio.sleep(self.start_delay_s)
+        return await self.inner.start_session(lease_id, gateway_nonce, miner_hotkey)
+
+
+@pytest.fixture
+async def env(tmp_path: Path) -> AsyncIterator[Env]:
+    environment = await Env.create(tmp_path)
+    try:
+        yield environment
+    finally:
+        await environment.close()
+
+
+@pytest.fixture
+async def host(env: Env, tmp_path: Path) -> AsyncIterator[tuple[MinerHost, FaultyPhone]]:
+    faulty = FaultyPhone(build_sim_phones([phone(0)], None, ca=CA)[0])
+    options = HostOptions(
+        signer=env.miners[0], network=Network.MOCK, netuid=env.netuid, timing=env.settings.timing,
+        gateway_url=env.url, host=HostInfo(country="DE", network="wifi"), state_dir=tmp_path / "miner",
+        gateway_hotkey=env.owner.hotkey_ss58, discover_validators=False, backoff_base_s=0.05, backoff_cap_s=0.3,
+        health_interval_s=0.1)
+    miner = MinerHost(options, env.chain, [faulty], metrics=MinerMetrics())  # type: ignore[list-item]
+    await miner.start()
+    try:
+        await env.admitted(1, within=15)
+        yield miner, faulty
+    finally:
+        await miner.stop()
+
+
+def assert_billed_in_full(closed: LeaseClosed) -> None:
+    """Contiguous receipts up to an END receipt, and nearly all the time the lease ran billed."""
+    assert closed.leaf is not None
+    seqs = [r.body.seq for r in closed.receipts]
+    assert seqs == list(range(len(seqs))) and closed.receipts[-1].body.kind is ReceiptKind.END, seqs
+    assert closed.lease.started_ms is not None and closed.lease.ended_ms is not None
+    assert closed.leaf.billed_ms >= 0.8 * (closed.lease.ended_ms - closed.lease.started_ms)
+
+
+async def rent(env: Env) -> tuple[Any, str]:
+    _key, client = await env.renter()
+    lease = (await client.post("/v1/leases", json={"max_minutes": 1})).json()
+    assert lease["status"] == "active", lease
+    return client, lease["lease_id"]
+
+
+async def test_a_receipt_the_gateway_did_not_store_is_delivered_again(env: Env, host: tuple[MinerHost, FaultyPhone]
+                                                                      ) -> None:
+    """PB-8, ROB-9: the gateway dies while it is still handling a receipt (it has the frame, not the row). The host
+    still holds the receipt, delivers it after reconnecting, and the lease is billed in full."""
+    miner, _ = host
+    client, lid = await rent(env)
+    leases = env.gw.leases
+    original = leases.on_receipt
+    seen: dict[str, bool] = {}
+
+    async def dies_while_storing(conn: Any, message: ReceiptPush) -> None:
+        if message.lease_id == lid and message.receipt.body.seq == 3 and not seen:
+            await asyncio.sleep(1.0)
+            seen["kept"] = any(e.lease_id == lid and e.seq == 3 for e in await miner.store.pending(limit=1000))
+            raise RuntimeError("the gateway dies before it stores the receipt")
+        await original(conn, message)
+
+    leases.on_receipt = dies_while_storing  # type: ignore[method-assign]
+    await until(lambda: "kept" in seen, within=15)
+    leases.on_receipt = original  # type: ignore[method-assign]
+    assert seen["kept"]  # the gateway had the frame long ago, but never acknowledged it
+    await asyncio.sleep(2.0)
+    closed = LeaseClosed.model_validate((await client.delete(f"/v1/leases/{lid}")).json())
+    assert_billed_in_full(closed)
+
+
+@pytest.mark.parametrize("fault", ["before_the_phone", "answer_lost"])
+async def test_one_bad_tick_costs_no_billing(env: Env, host: tuple[MinerHost, FaultyPhone], fault: str) -> None:
+    """PB-2, ROB-8: one tick fails (an adb or agent hiccup), before or after the phone signed it. The tick is retried
+    at once with the same seq, so the receipts stay contiguous and in time, and the whole lease is billed."""
+    _, faulty = host
+    if fault == "before_the_phone":
+        faulty.fail_tick = 2
+    else:
+        faulty.lose_tick = 2
+    client, lid = await rent(env)
+    await asyncio.sleep(4.0)
+    closed = LeaseClosed.model_validate((await client.delete(f"/v1/leases/{lid}")).json())
+    assert faulty.ticks > 3
+    assert_billed_in_full(closed)
+
+
+async def test_a_start_slower_than_the_gateway_waits_leaves_the_phone_free(env: Env,
+                                                                         host: tuple[MinerHost, FaultyPhone]) -> None:
+    """PB-3: the phone takes longer to start the session than the gateway waits. The host gives up first (its start
+    deadline is below the gateway's provisioning timeout), so no orphan session keeps the phone leased and unbilled:
+    it is rented again right away."""
+    miner, faulty = host
+    provision_s = env.gw.leases.provision_timeout_ms / 1000
+    faulty.start_delay_s = provision_s + 1.5
+    _key, client = await env.renter()
+    asked = time.monotonic()
+    failed = (await client.post("/v1/leases", json={"max_minutes": 1})).json()
+    assert failed["status"] == "failed" and failed["end_reason"] == "provisioning_failed"
+    assert time.monotonic() - asked < provision_s - 1  # the host's LeaseFailed came before the gateway gave up
+    await asyncio.sleep(2.0)  # past the moment the phone would have finished starting the session
+    assert miner.sessions.views() == [] and faulty.inner.agent.open_lease_id is None
+    faulty.start_delay_s = 0.0
+    again = (await client.post("/v1/leases", json={"max_minutes": 1})).json()
+    assert again["status"] == "active", again
+    await client.delete(f"/v1/leases/{again['lease_id']}")

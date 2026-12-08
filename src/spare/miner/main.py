@@ -23,7 +23,7 @@ from pathlib import Path
 
 from ..chain import chain_from_settings
 from ..chain.keys import KeyBundle, bundle_from_spec
-from ..config import KeySpec, Settings, load_settings
+from ..config import KeySpec, NetworkMismatch, Settings, load_settings
 from ..obs import setup_logging
 from ..phones.adb import AdbPhone, AdbPhoneTimeouts
 from ..phones.sim import SimPhoneTimeouts, build_sim_phones
@@ -99,10 +99,11 @@ def host_options(settings: Settings, signer: KeyBundle) -> HostOptions:
     """Host options from the settings (static probe links from ``MinerConfig.validators``)."""
     miner = settings.miner
     return HostOptions(
-        signer=signer, netuid=settings.netuid, timing=settings.timing, gateway_url=settings.gateway_url,
-        host=HostInfo(country=miner.country, network=miner.network), state_dir=settings.state_dir("miner"),
-        gateway_hotkey=settings.owner_hotkey, status_listen=miner.status_listen, public_listen=miner.public_listen,
-        public_url=miner.public_url, static_validators=dict(miner.validators),
+        signer=signer, network=settings.network, netuid=settings.netuid, timing=settings.timing,
+        gateway_url=settings.gateway_url, host=HostInfo(country=miner.country, network=miner.network),
+        state_dir=settings.state_dir("miner"), gateway_hotkey=settings.owner_hotkey,
+        plaintext_bundles=miner.plaintext_bundles, status_listen=miner.status_listen,
+        public_listen=miner.public_listen, public_url=miner.public_url, static_validators=dict(miner.validators),
         discover_validators=miner.discover_validators,
     )
 
@@ -138,7 +139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     setup_logging("miner", settings.instance, json=not args.text_logs)
     try:
         asyncio.run(run(apply_cli(settings, args.validator, no_discover=args.no_discover)))
-    except ConfigError as exc:
+    except (ConfigError, NetworkMismatch) as exc:
         log.error("configuration error: %s", exc, extra={"event": "config_error"})
         return 2
     return 0

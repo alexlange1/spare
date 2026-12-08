@@ -3,7 +3,11 @@
 :class:`WsLink` owns the reconnect loop: it signs the upgrade request with btauth (``GET``, empty body, bound to
 the receiver's hotkey), runs the subclass's session until the socket closes, then waits a jittered exponential
 backoff (full jitter, reset after a session that got past its handshake) and dials again. Sends are serialized
-per socket. Subclasses implement :meth:`WsLink._session`.
+per socket. Subclasses implement :meth:`WsLink._session`; the btauth nonce of the current upgrade request is
+:attr:`WsLink._auth_nonce` (validators sign it in their welcome). A ``ws://`` link carries attestation bundles
+(they hold the phones' serial chains) only with ``plaintext_bundles`` (:attr:`WsLink.carries_bundles`).
+
+:class:`TaskSet` tracks background tasks; :meth:`TaskSet.spawn_supervised` restarts a long-lived loop that fails.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 
 from ..chain.keys import KeyBundle
-from ..net.btauth import websocket_headers
+from ..net.btauth import NONCE_HEADER, websocket_headers
 from ..protocol.common import WireModel
 
 log = logging.getLogger(__name__)
@@ -89,11 +93,14 @@ class WsLink(abc.ABC):
 
     def __init__(self, name: str, url: str, *, signer: KeyBundle, receiver: str | ReceiverResolver,
                  backoff: Backoff | None = None, open_timeout_s: float = 10.0, handshake_timeout_s: float = 10.0,
-                 max_message_bytes: int = MAX_MESSAGE_BYTES) -> None:
+                 max_message_bytes: int = MAX_MESSAGE_BYTES, plaintext_bundles: bool = True) -> None:
         if not url.startswith(("ws://", "wss://")):
             raise ValueError(f"{name}: link url must be ws:// or wss://")
         self.name = name
         self.url = url
+        #: Attestation bundles (serial chains) go out on this link: always over TLS, on ws:// only if allowed.
+        self.carries_bundles = plaintext_bundles or url.startswith("wss://")
+        self._auth_nonce = ""
         self._signer = signer
         self._receiver = receiver
         self._backoff = backoff or Backoff()
@@ -158,6 +165,7 @@ class WsLink(abc.ABC):
         try:
             receiver = await self._receiver_hotkey()
             headers = websocket_headers(self._signer, self.url, receiver_ss58=receiver)
+            self._auth_nonce = headers[NONCE_HEADER]
             async with connect(self.url, additional_headers=headers, open_timeout=self._open_timeout_s,
                                max_size=self._max_message_bytes, ping_interval=20, ping_timeout=20,
                                close_timeout=2) as ws:
@@ -270,6 +278,25 @@ class TaskSet:
         self._tasks.add(task)
         task.add_done_callback(self._done)
         return task
+
+    def spawn_supervised(self, factory: Callable[[], Awaitable[Any]], name: str) -> asyncio.Task[Any]:
+        """Run the long-lived loop ``factory()``: when it fails it is logged and started again after a backoff
+        (1 s doubling to 60 s, jittered); it stops only by returning or being cancelled."""
+        return self.spawn(self._supervise(factory, name), name=name)
+
+    async def _supervise(self, factory: Callable[[], Awaitable[Any]], name: str) -> None:
+        backoff = Backoff(base_s=1.0, cap_s=60.0)
+        while True:
+            try:
+                await factory()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                delay = backoff.next_delay()
+                log.exception("%s loop %s crashed, restarting in %.1f s", self._name, name, delay,
+                              extra={"event": "loop_crashed", "loop": name})
+                await asyncio.sleep(delay)
 
     def _done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -18,9 +19,9 @@ from spare.miner.fleet import (
 )
 from spare.phones.transport import PhoneCapabilities, PhoneError
 from spare.protocol.common import b64d, new_lease_id, new_nonce_hex
-from spare.protocol.hub import SignNonce
+from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL, SignNonce
 
-from .helpers import HOST_INFO, MINER, VALIDATOR_A, FlakyPhone, sim_phones
+from .helpers import HOST_INFO, MINER, VALIDATOR_A, VALIDATOR_B, FlakyPhone, sim_phones
 
 
 def make_fleet(transports: list) -> tuple[Fleet, list[PhoneEvent]]:  # noqa: ANN001
@@ -193,5 +194,42 @@ async def test_nonce_timeout() -> None:
         assert pub is not None
         req = SignNonce(req_id="x", device_pub=pub, nonce=new_nonce_hex(), validator_hotkey=VALIDATOR_A.hotkey_ss58)
         assert (await fleet.answer_nonce(req, 0.2)).error == "timeout"
+    finally:
+        await fleet.close()
+
+
+async def test_one_validator_cannot_flood_a_phones_signer() -> None:
+    """SEC-6: a validator gets one nonce signature at a time per phone and NONCES_PER_PROBE_INTERVAL per probe
+    interval, whatever path its requests take; the rest is refused without asking the phone, and other validators
+    are not affected."""
+    (inner,) = sim_phones(None, 1)
+    flaky = FlakyPhone(inner)
+    fleet = Fleet([flaky], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, probe_interval_s=600)
+    await fleet.start()
+    signed: list[str] = []
+    original = inner.sign_nonce
+
+    async def counting(nonce_hex: str, validator_hotkey: str) -> bytes:
+        signed.append(validator_hotkey)
+        await asyncio.sleep(0.05)  # a StrongBox signature takes a while
+        return await original(nonce_hex, validator_hotkey)
+
+    inner.sign_nonce = counting  # type: ignore[method-assign]
+    try:
+        pub = fleet.phones[0].device_pub
+        assert pub is not None
+
+        def req(validator: str) -> SignNonce:
+            return SignNonce(req_id="x", device_pub=pub, nonce=new_nonce_hex(), validator_hotkey=validator)
+
+        burst = await asyncio.gather(*(fleet.answer_nonce(req(VALIDATOR_A.hotkey_ss58), 2.0) for _ in range(50)))
+        assert sum(a.signature is not None for a in burst) == 1  # one at a time ...
+        assert {a.error for a in burst if a.signature is None} == {"busy"}
+        answers = [await fleet.answer_nonce(req(VALIDATOR_A.hotkey_ss58), 2.0) for _ in range(20)]
+        assert sum(a.signature is not None for a in answers) == NONCES_PER_PROBE_INTERVAL - 1  # ... within a budget
+        assert answers[-1].error == "rate_limited"
+        assert signed.count(VALIDATOR_A.hotkey_ss58) == NONCES_PER_PROBE_INTERVAL
+        other = await fleet.answer_nonce(req(VALIDATOR_B.hotkey_ss58), 2.0)
+        assert other.signature is not None  # another validator's probe still gets through
     finally:
         await fleet.close()

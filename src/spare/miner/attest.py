@@ -8,10 +8,15 @@ Each attestation period ``P`` (``block // attest_period_blocks``) the host:
    bound to the anchor, the hotkey and its own ``K_id``, and signs the bundle preimage with ``K_id``),
 3. pushes each :class:`~spare.protocol.attest.AttestationBundle` on every link (hub and probe links),
 4. commits ``sd1|P|<count>|<root>`` with the miner hotkey, the RFC 6962 root over the sorted ``device_pub`` hex
-   strings of the phones that produced a bundle (once per period, remembered across restarts).
+   strings of the phones that produced a bundle (once per period, remembered across restarts). A refused
+   commitment is retried with backoff until the period ends (a pool refusal such as ``Priority is too low`` when
+   another transaction of the hotkey races it is transient); only a refusal in :data:`PERMANENT_COMMIT_ERRORS`
+   gives the period up.
 
 Phones that join or come back during a period are attested for it on the spot; phones whose attestation failed
-are retried until the period ends.
+are retried until the period ends. A period that fails for any reason (chain unavailable, a full disk) is retried
+with backoff, so attestation never stops for the life of the host; :attr:`Attestor.completed_period` tells
+readiness how far it got.
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ from .store import MinerStore
 log = logging.getLogger(__name__)
 
 BundlePublisher = Callable[[AttestationBundle], Awaitable[None]]
+#: Commitment refusals that retrying within the period cannot fix.
+PERMANENT_COMMIT_ERRORS = frozenset({"HotKeyNotRegisteredInSubNet"})
 
 
 class Attestor:
@@ -59,6 +66,7 @@ class Attestor:
         self._attest_timeout_s = attest_timeout_s
         self._metrics = metrics or MinerMetrics()
         self._period: int | None = None
+        self._completed: int | None = None
         self._anchor_hash: str | None = None
         self._bundles: dict[str, AttestationBundle] = {}
         self._in_flight: set[str] = set()
@@ -73,6 +81,11 @@ class Attestor:
     def period(self) -> int | None:
         """The attestation period of the current bundles (None before the first anchor was read)."""
         return self._period
+
+    @property
+    def completed_period(self) -> int | None:
+        """The latest period whose bundles and commitment attempt completed (None before the first)."""
+        return self._completed
 
     def bundles(self) -> list[AttestationBundle]:
         """Current bundles (the latest period each phone was attested for), sorted by device_pub."""
@@ -90,7 +103,7 @@ class Attestor:
     # ------------------------------------------------------------------ loop
 
     async def run(self) -> None:
-        """Attest every period until cancelled."""
+        """Attest every period until cancelled; a failing period is retried with backoff."""
         backoff = Backoff(base_s=0.5, cap_s=30.0)
         try:
             while True:
@@ -103,6 +116,10 @@ class Attestor:
                     delay = backoff.next_delay()
                     log.warning("chain unavailable for attestation (%s), retry in %.1f s", type(exc).__name__,
                                 delay, extra={"event": "attest_chain_error"})
+                    await asyncio.sleep(delay)
+                except Exception:  # a store or phone defect must not end attestation for the life of the host
+                    delay = backoff.next_delay()
+                    log.exception("attestation failed, retry in %.1f s", delay, extra={"event": "attest_error"})
                     await asyncio.sleep(delay)
         finally:
             await self._tasks.cancel_all()
@@ -122,6 +139,7 @@ class Attestor:
         await asyncio.gather(*(self.attest_phone(p) for p in phones))
         built = [b for b in self._bundles.values() if b.attest_period == period]
         await self._commit_device_set(period, [b.device_pub for b in built])
+        self._completed = period
         self._period_done.set()
         async with self._period_cond:
             self._period_cond.notify_all()
@@ -201,7 +219,8 @@ class Attestor:
         if await self._store.commit_for(period) is not None:
             return
         payload = device_set_payload(period, len(device_pubs), sorted_ascii_root(device_pubs))
-        backoff = Backoff(base_s=0.5, cap_s=10.0)
+        unavailable = Backoff(base_s=0.5, cap_s=10.0)
+        refused = Backoff(base_s=1.0, cap_s=300.0)  # a refused extrinsic may cost a fee: retry more slowly
         end_block = (period + 1) * self._apb
         while True:
             try:
@@ -212,15 +231,21 @@ class Attestor:
                     log.error("device-set commitment missed period %d", period, extra={"event": "device_set_missed",
                                                                                       "period": period})
                     return
-                delay = backoff.next_delay()
+                delay = unavailable.next_delay()
                 log.warning("device-set commit failed (%s), retry in %.1f s", type(exc).__name__, delay)
                 await asyncio.sleep(delay)
                 continue
             if not result.success:
-                self._metrics.commits.inc(ok="false")
-                log.error("device-set commitment rejected: %s", result.message,
-                          extra={"event": "device_set_rejected", "period": period, "reason": result.message})
-                return
+                if result.message in PERMANENT_COMMIT_ERRORS or await self._period_over(end_block):
+                    self._metrics.commits.inc(ok="false")
+                    log.error("device-set commitment rejected: %s", result.message,
+                              extra={"event": "device_set_rejected", "period": period, "reason": result.message})
+                    return
+                delay = refused.next_delay()
+                log.warning("device-set commitment refused (%s), retry in %.1f s", result.message, delay,
+                            extra={"event": "device_set_refused", "period": period, "reason": result.message})
+                await asyncio.sleep(delay)
+                continue
             await self._store.record_commit(period, payload, result.block)
             self._metrics.commits.inc(ok="true")
             log.info("device-set committed: %d phones", len(device_pubs),

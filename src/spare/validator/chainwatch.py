@@ -134,12 +134,16 @@ class ChainWatcher:
                 return
 
     async def run(self, stop: asyncio.Event, *, interval_s: float) -> None:
-        """Scan forever (until ``stop``), sleeping ``interval_s`` whenever caught up."""
+        """Scan forever (until ``stop``), sleeping ``interval_s`` whenever caught up. A failed step (chain error, or
+        any defect, such as an event layout a runtime upgrade changed) is logged and retried after the interval."""
         while not stop.is_set():
             try:
                 scanned = await self.scan_once()
             except ChainError as exc:
                 logger.warning("chain scan failed: %s", exc, extra={"event": "scan_failed"})
+                scanned = 0
+            except Exception:
+                logger.exception("chain scan step failed", extra={"event": "scan_failed"})
                 scanned = 0
             if scanned == 0:
                 await sleep_or_stop(stop, interval_s)

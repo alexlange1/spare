@@ -20,6 +20,10 @@ Errors: ``ok: false`` with ``error`` one of the ``ERR_*`` codes below and ``resu
 a short non-secret hint (for ``unsupported``: ``id_attestation``, ``not_device_owner``,
 ``device_properties_attestation`` or ``not_profile_owner``).
 
+Lanes (Android agent): slow or state-changing ops run one at a time; reads and ticks run concurrently; nonce
+signatures run one at a time behind a short queue and are refused with ``busy`` when it is full, so a flood of
+them never delays ticks or status reads.
+
 Strictness (both the Android agent and the SimAgent): unknown request fields or args are ``bad_args``; hex must
 be lower case, ``lease_id`` ``ls_`` + 24 hex, hotkeys SS58; ``session_tick``/``session_end`` for a lease other
 than the open one return ``no_session``; ``enroll`` with ``force`` while a session is open returns
@@ -54,8 +58,12 @@ sign_nonce         nonce_hex, validator_hotkey                 sig_b64 over nonc
 session_start      lease_id, gateway_nonce, miner_hotkey       user_id, receipt (Receipt JSON, kind start,
                                                                seq 0). Error ``session_open`` if a session is
                                                                already open.
-session_tick       lease_id                                    receipt (kind tick, next seq, served_ms from
-                                                               the phone's monotonic clock)
+session_tick       lease_id, seq (int >= 1)                    receipt (kind tick, served_ms from the phone's
+                                                               monotonic clock) numbered seq: a new one when
+                                                               seq is the next number, the last one issued
+                                                               again when seq is its number (the host lost the
+                                                               answer); ``bad_args`` for any other seq. So a
+                                                               retried tick never skips a number.
 session_end        lease_id                                    receipt (kind end) or error ``no_session``.
                                                                Switches back to user 0 and removes the
                                                                throwaway user.
@@ -102,6 +110,7 @@ ERR_NO_SESSION = "no_session"
 ERR_UNSUPPORTED = "unsupported"
 ERR_BAD_ARGS = "bad_args"
 ERR_INTERNAL = "internal"
+ERR_BUSY = "busy"  # sign_nonce: too many nonce signatures waiting
 
 
 class AgentRequest(WireModel):

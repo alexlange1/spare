@@ -18,6 +18,10 @@
   (a crash after submitting) is recognised and not sent twice. A refused commitment is retried with exponential
   backoff, and after ``SpaceLimitExceeded`` (the hotkey's commitment space of the tempo is used up) not before the
   next tempo.
+* A commitment counts from its inclusion, but is checked again once its block is final
+  (:meth:`LedgerWriter.confirm_final`): its payload must be among the owner's commitments from that block to the
+  finalized head. One a reorg dropped is marked ``retracted``, with the periods it covered, so they are committed
+  again (``spare_gateway_commitments_total{outcome="retracted"}``).
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ COMMIT_RETRY_MAX_MS = 60_000
 SPACE_LIMIT_EXCEEDED = "SpaceLimitExceeded"
 COMMITTED = "committed"
 COVERED = "covered"  # settled by a later period's commitment through the prev chain
+RETRACTED = "retracted"  # included, then dropped by a reorg before it was final: committed again
 
 PERIODS_CLOSED = METRICS.counter("spare_gateway_periods_closed_total", "Ledger periods closed.")
 BUILD_FAILURES = METRICS.counter("spare_gateway_period_build_failures_total",
@@ -87,6 +92,7 @@ class LedgerWriter:
         self._commit_failures = 0
         self._commit_not_before_ms = 0
         self._commit_not_before_block = 0
+        self._final_block: int | None = None  # block of the newest commitment known to be final
         self.caught_up = False
 
     def on_close(self, callback: AfterClose) -> None:
@@ -140,6 +146,7 @@ class LedgerWriter:
                 await callback(period)
         try:
             await self.commit_pending()
+            await self.confirm_final()
         except ChainError as exc:
             log.warning("ledger commit deferred: %s", type(exc).__name__, extra={"event": "commit_deferred"})
 
@@ -289,6 +296,38 @@ class LedgerWriter:
         COMMITS.inc(outcome=outcome)
         log.info("ledger period committed", extra={"event": "period_committed", "period": period, "block": block})
         return block if block is not None else 0
+
+    async def confirm_final(self) -> bool | None:
+        """Check the newest commitment once its block is final: True if its payload is on chain (from that block to
+        the finalized head), False if a reorg dropped it (it is marked retracted, with the periods it covered, so
+        :meth:`commit_pending` commits them again), None while it is not final yet or nothing is to be checked."""
+        async with self._db.read() as tx:
+            row = await tx.one("SELECT period, header_hash, block FROM commitments WHERE status=? "
+                               "AND block IS NOT NULL ORDER BY period DESC LIMIT 1", (COMMITTED,))
+        if row is None or row["block"] == self._final_block:
+            return None
+        block = int(row["block"])
+        finalized = await self._chain.finalized_block()
+        if finalized < block:
+            return None
+        payload = commitment_payload(int(row["period"]), str(row["header_hash"]))
+        owner = self._keys.owner.hotkey_ss58
+        found = [view for view in await self._chain.commitment_history(self._settings.netuid, owner, block, finalized)
+                 if view.data == payload]
+        async with self._db.transaction() as tx:
+            if found:  # final; a reorg may have moved it to a later block
+                await tx.execute("UPDATE commitments SET block=? WHERE block=? AND status IN (?, ?)",
+                                 (found[0].block, block, COMMITTED, COVERED))
+            else:
+                await tx.execute("UPDATE commitments SET status=?, block=NULL, updated_ms=? WHERE block=? "
+                                 "AND status IN (?, ?)", (RETRACTED, self._clock(), block, COMMITTED, COVERED))
+        if found:
+            self._final_block = found[0].block
+            return True
+        COMMITS.inc(outcome=RETRACTED)
+        log.error("ledger commitment dropped by a reorg, committing again", extra={
+            "event": "commit_retracted", "period": int(row["period"]), "block": block})
+        return False
 
     async def _back_off(self, refused: TxResult, head: int) -> None:
         """No commitment before a doubling delay, and after ``SpaceLimitExceeded`` not before the next tempo (each

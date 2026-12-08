@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 from typing import Any
 
 import pytest
 import websockets
 
-from spare.gateway.leases import RECEIPTS_REJECTED
+from spare.gateway.hub import HOST_FAULTS
+from spare.gateway.leases import RECEIPTS_REJECTED, RECEIPTS_STALLED
 from spare.protocol.devices import DeviceStatus
-from spare.protocol.hub import DeviceUpdate, Hello, ReceiptPush, Welcome
+from spare.protocol.hub import Ack, DeviceUpdate, Hello, LeaseEnded, LeaseStop, ReceiptPush, Welcome
+from spare.protocol.leases import EndReason
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.renter import LeaseClosed
 
@@ -178,3 +182,97 @@ async def test_hub_violations_close_the_socket(env: Env) -> None:
     assert await close_code(ws) == 1008
     assert env.gw.leases.is_active(lid) and host.connected  # the real host is unaffected
     await client.delete(f"/v1/leases/{lid}")
+
+
+def acks(host: TestHost) -> list[int]:
+    return [i for m in host.received if isinstance(m, Ack) for i in m.outbox_ids]
+
+
+async def test_outbox_messages_are_acknowledged_after_they_are_stored(env: Env) -> None:
+    """PB-8, ROB-9: Ack is the host's only licence to forget an outbox row, so it follows the database commit; a
+    duplicate is acknowledged too (else the host would resend it forever), and a LeaseEnded is acknowledged only
+    after the lease's stop and reason are persisted (a restart then still ends it with the host's reason)."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 2})).json()["lease_id"]
+    await until(lambda: len(env.gw.leases._live[lid].receipts) >= 2)  # noqa: SLF001
+    accepted = env.gw.leases._live[lid].receipts[1]  # noqa: SLF001
+    await host.send(ReceiptPush(lease_id=lid, receipt=accepted, outbox_id=7))  # a replayed duplicate
+    await until(lambda: 7 in acks(host))
+    original = env.gw.leases.on_receipt
+
+    async def crash(conn: Any, message: ReceiptPush) -> None:
+        raise RuntimeError("the database is gone")
+
+    env.gw.leases.on_receipt = crash  # type: ignore[method-assign]
+    await host.send(ReceiptPush(lease_id=lid, receipt=accepted, outbox_id=8))
+    await until(lambda: not host.connected)  # the socket died with the handler ...
+    assert 8 not in acks(host)  # ... and nothing was acknowledged
+    env.gw.leases.on_receipt = original  # type: ignore[method-assign]
+    await host.connect()
+    session = host.sessions.pop(lid)
+    assert session.ticker is not None
+    session.ticker.cancel()
+    end = env.gw.leases.end
+
+    async def late_end(live: Any, reason: EndReason, *, stop_ms: int | None = None) -> LeaseClosed:
+        await asyncio.sleep(1.0)  # the ending runs late (a busy gateway, or one about to die)
+        return await end(live, reason, stop_ms=stop_ms)
+
+    env.gw.leases.end = late_end  # type: ignore[method-assign]
+    await host.send(LeaseEnded(lease_id=lid, reason=EndReason.HOST_ERROR, last_seq=session.last_seq, outbox_id=9))
+    await until(lambda: 9 in acks(host))
+    async with env.gw.db.read() as tx:
+        rec = await tx.lease(lid)
+    assert rec is not None and rec.stop_reason == EndReason.HOST_ERROR.value
+    closed = await until(lambda: closed_lease(client, lid), within=5)
+    assert closed.lease.end_reason is EndReason.HOST_ERROR
+    await session.phone.end_session(lid)
+
+
+async def test_a_lease_the_gateway_no_longer_has_is_stopped_on_the_host(env: Env) -> None:
+    """PB-3: a host reporting a lease that failed or ended (a session started after provisioning had timed out) is
+    told to stop it, once."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+    await until(lambda: len(env.gw.leases._live[lid].receipts) >= 2)  # noqa: SLF001
+    receipt = env.gw.leases._live[lid].receipts[1]  # noqa: SLF001
+    await client.delete(f"/v1/leases/{lid}")
+    for _ in range(2):
+        await host.send(ReceiptPush(lease_id=lid, receipt=receipt))
+    await until(lambda: any(isinstance(m, LeaseStop) and m.lease_id == lid and m.reason is EndReason.RELEASED
+                            for m in host.received[-5:]))
+    await asyncio.sleep(0.3)
+    stops = [m for m in host.received if isinstance(m, LeaseStop) and m.lease_id == lid]
+    assert len(stops) == 2  # the release itself, then one for the stray receipts (not one per receipt)
+
+
+async def test_a_lease_whose_receipts_stop_ends_host_error(env: Env) -> None:
+    """PB-2: the phone stops signing while its host stays connected: the gateway warns, then ends the lease
+    HOST_ERROR, billed to the last valid receipt, instead of serving unbilled time until the expiry."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    ended = RECEIPTS_STALLED.value(action="ended")
+    host.faults.stop_ticks = True
+    lid = (await client.post("/v1/leases", json={"max_minutes": 2})).json()["lease_id"]
+    closed: LeaseClosed = await until(lambda: closed_lease(client, lid), within=8)
+    assert closed.lease.end_reason is EndReason.HOST_ERROR and closed.lease.cost_uusd == 0
+    assert RECEIPTS_STALLED.value(action="ended") == ended + 1 and RECEIPTS_STALLED.value(action="warned") >= 1
+
+
+async def test_host_fault_metrics_have_a_fixed_set_of_labels(env: Env) -> None:
+    """NEW-2: a registered miner reconnecting with junk cannot mint metric series (memory and /metrics size)."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    before = len(HOST_FAULTS.samples())
+    bad = HOST_FAULTS.value(reason="bad_message")
+    for _ in range(20):
+        ws = await host.open_socket()
+        await ws.send(json.dumps({"type": secrets.token_hex(6)}))
+        assert await close_code(ws) == 1008
+    assert len(HOST_FAULTS.samples()) <= before + 1
+    assert HOST_FAULTS.value(reason="bad_message") == bad + 20

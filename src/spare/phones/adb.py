@@ -9,6 +9,11 @@ actions never share a process.
 Before every action the phone's agent is asked for its status: the action runs only while the lease's
 throwaway user is in the foreground on the same boot. A reboot (new ``boot_id``) or a session the agent no
 longer reports drops the session and answers ``not_in_session``, so a renter can never act on user 0.
+
+The agent's abstract socket name can be taken by any app when the agent is not listening, so whatever answers is
+not trusted by its ``hello``: once the identity chain is known (:meth:`AdbPhone.identity_chain`), the agent proves
+after every connect that it holds ``K_id`` by signing a fresh nonce (``sign_nonce`` bound to the miner hotkey),
+checked against the chain's leaf key. A peer that cannot is disconnected and the phone counts as unreachable.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import hashlib
 import ipaddress
 import logging
 import re
+import secrets
 import socket
 import tempfile
 import time
@@ -27,9 +33,13 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import ValidationError
 
+from ..attestation.bundle import verify_nonce_signature
 from ..protocol.agent import AGENT_PACKAGE, AGENT_SOCKET_NAME, ERR_NO_SESSION, ERR_NOT_ENROLLED
+from ..protocol.attest import device_pub_from_spki
 from ..protocol.common import b64e, slugify
 from ..protocol.devices import DeviceSpec, SecurityLevel
 from ..protocol.leases import (
@@ -110,6 +120,15 @@ class _Session:
     lease_id: str
     user_id: int
     boot_id: str
+
+
+@dataclass(frozen=True)
+class _Identity:
+    """The enrolled ``K_id`` the agent must prove it holds after every connect."""
+
+    spki_der: bytes
+    device_pub: str
+    miner_hotkey: str
 
 
 class _ActionFailed(Exception):
@@ -197,6 +216,7 @@ class AdbPhone:
         self._boot_id: str | None = None
         self._abi: str | None = None
         self._session: _Session | None = None
+        self._identity: _Identity | None = None
         self._tree: UiTree | None = None
         self._display: tuple[int, int] | None = None
 
@@ -243,11 +263,28 @@ class AdbPhone:
         client.start()
         try:
             self._hello = await client.hello()
+            if self._identity is not None:
+                await self._prove(client, self._identity)
         except BaseException:
             await client.close()
             raise
         self._display = (self._hello.screen.width, self._hello.screen.height)
         return client
+
+    async def _prove(self, agent: AgentClient, identity: _Identity) -> None:
+        """The peer must sign a fresh nonce with ``K_id`` (an app squatting the socket name cannot).
+
+        Raises:
+            AdbPhoneError: no valid signature.
+        """
+        nonce = secrets.token_hex(32)
+        try:
+            signature = await agent.sign_nonce(nonce, identity.miner_hotkey)
+        except AgentClientError as exc:
+            raise AdbPhoneError(f"the agent did not prove the phone's identity key: {type(exc).__name__}") from exc
+        if not verify_nonce_signature(identity.spki_der, nonce, identity.miner_hotkey, identity.device_pub, signature):
+            log.error("%s: the agent's identity proof failed", self._label, extra={"event": "agent_unproven"})
+            raise AdbPhoneError("the agent did not prove the phone's identity key")
 
     async def close(self) -> None:
         """Close the agent connection and remove the adb forward. Idempotent."""
@@ -351,7 +388,13 @@ class AdbPhone:
     # ------------------------------------------------------------------ keys
 
     async def identity_chain(self, miner_hotkey: str) -> list[bytes]:
-        """The K_id chain; enrolls K_id for ``miner_hotkey`` when the phone has none yet."""
+        """The K_id chain; enrolls K_id for ``miner_hotkey`` when the phone has none yet. The agent proves that it
+        holds the chain's key, here and after every later connect.
+
+        Raises:
+            AdbPhoneError: the leaf is not a certificate, or the agent cannot prove it holds its key (the connection
+                is closed).
+        """
         agent = await self._agent()
         try:
             identity = await agent.identity()
@@ -360,6 +403,13 @@ class AdbPhone:
                 raise
             log.info("%s enrolling K_id", self._label)
             identity = await agent.enroll(miner_hotkey, timeout_s=self._timeouts.attest_s)
+        enrolled = _identity_of(identity.identity_chain, miner_hotkey)
+        try:
+            await self._prove(agent, enrolled)
+        except AdbPhoneError:
+            await self.close()
+            raise
+        self._identity = enrolled
         return identity.identity_chain
 
     async def serial_attestation(self, anchor_block_hash_hex: str, miner_hotkey: str) -> SerialAttestation:
@@ -383,10 +433,10 @@ class AdbPhone:
         log.info("%s session started", self._label, extra={"event": "session_started", "lease_id": lease_id})
         return started.receipt
 
-    async def tick(self, lease_id: str) -> Receipt:
-        """Next TICK receipt of the open session."""
+    async def tick(self, lease_id: str, seq: int) -> Receipt:
+        """The TICK receipt numbered ``seq`` of the open session (the last one again after a lost answer)."""
         agent = await self._agent()
-        return await agent.session_tick(lease_id)
+        return await agent.session_tick(lease_id, seq)
 
     async def end_session(self, lease_id: str) -> Receipt | None:
         """END receipt, or None when the phone has no open session (e.g. after a reboot). Idempotent."""
@@ -733,6 +783,18 @@ def _elapsed_ms(started: float) -> int:
 def _failure(action: ActionType, started: float, code: ActionError, message: str) -> ActionResult:
     return ActionResult(ok=False, action=action, latency_ms=_elapsed_ms(started), error_code=code,
                         error=message[:MAX_ERROR_CHARS])
+
+
+def _identity_of(chain: list[bytes], miner_hotkey: str) -> _Identity:
+    """The leaf key of a ``K_id`` chain, which the agent must prove it holds."""
+    try:
+        leaf = x509.load_der_x509_certificate(chain[0]) if chain else None
+    except ValueError:
+        leaf = None
+    if leaf is None:
+        raise AdbPhoneError("the identity chain's leaf is not a DER certificate")
+    spki = leaf.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return _Identity(spki_der=spki, device_pub=device_pub_from_spki(spki), miner_hotkey=miner_hotkey)
 
 
 def _flag(value: bool) -> str:

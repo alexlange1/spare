@@ -59,7 +59,14 @@ from scripts.devnet import (  # noqa: E402
 from spare.attestation.simca import SimCA  # noqa: E402
 from spare.chain import AdminError, ChainAdapter, ChainAdmin, ChainError, admin_for, chain_from_settings  # noqa: E402
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri  # noqa: E402
-from spare.config import Network, Profile, Settings, load_settings  # noqa: E402
+from spare.config import (  # noqa: E402
+    Network,
+    NetworkMismatch,
+    Profile,
+    Settings,
+    check_chain_matches_network,
+    load_settings,
+)
 from spare.crypto import sr25519  # noqa: E402
 from spare.protocol.common import RAO_PER_TAO  # noqa: E402
 from spare.protocol.trust import trust_message  # noqa: E402
@@ -249,6 +256,7 @@ async def run(args: argparse.Namespace, ports: Ports | None = None) -> Identitie
     chain = chain_from_settings(settings)
     await chain.connect()
     try:
+        check_chain_matches_network(network, await chain.genesis_hash())  # dev keys never reach a public chain
         admin = admin_for(chain, settings)
         rails = ("fake",) if args.no_gamma else ("fake", "gamma")
         service = None if args.no_gamma else f"http://127.0.0.1:{ports.gateway}"
@@ -266,7 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         ids = asyncio.run(run(args))
-    except (ChainError, TimeoutError) as exc:
+    except (ChainError, TimeoutError, NetworkMismatch) as exc:
         log.error("bootstrap failed: %s: %s", type(exc).__name__, exc)
         return 1
     print(f"netuid {ids.netuid} on {ids.network.value} ({ids.chain_endpoint}); run dir {args.run_dir}")

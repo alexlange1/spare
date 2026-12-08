@@ -12,12 +12,16 @@ from pydantic import ValidationError
 
 from spare.config import (
     DEFAULT_PROFILE,
+    FINNEY_GENESIS,
     PROFILES,
+    TESTNET_GENESIS,
     GatewayConfig,
     Network,
+    NetworkMismatch,
     Profile,
     Settings,
     ValidatorConfig,
+    check_chain_matches_network,
     load_settings,
 )
 from spare.protocol.ledger import Rail
@@ -152,3 +156,27 @@ def test_validator_challenge_base_url_defaults_to_the_public_url() -> None:
     assert ValidatorConfig(public_url="https://v1.example/").effective_challenge_base_url == "https://v1.example/c"
     custom = ValidatorConfig(challenge_base_url="https://check.example/c")
     assert custom.effective_challenge_base_url == "https://check.example/c"
+
+
+@pytest.mark.parametrize(("network", "genesis", "refused"), [
+    (Network.MOCK, FINNEY_GENESIS, "dev network"),
+    (Network.LOCAL, "0x" + TESTNET_GENESIS.upper(), "dev network"),  # a "local" endpoint that is a testnet node
+    (Network.LOCAL, "c916ead137347a6ee33da9fdb69973a1c17f24d2f57f98daed7457aa76ad1f83", None),
+    (Network.TEST, FINNEY_GENESIS, "expects genesis"),
+    (Network.TEST, TESTNET_GENESIS, None),
+    (Network.FINNEY, "ab" * 32, "expects genesis"),
+    (Network.FINNEY, "0x" + FINNEY_GENESIS, None),
+])
+def test_the_chain_must_be_the_networks(network: Network, genesis: str, refused: str | None) -> None:
+    """SEC-4: dev features follow the network label, so the label must match the chain: dev networks never run on
+    Finney or testnet, and test and finney only on their own chain."""
+    if refused is None:
+        check_chain_matches_network(network, genesis)
+    else:
+        with pytest.raises(NetworkMismatch, match=refused):
+            check_chain_matches_network(network, genesis)
+
+
+def test_provisioning_timeout() -> None:
+    assert PROFILES[Profile.PROD].provision_timeout_s == 30.0
+    assert PROFILES[Profile.TEST].provision_timeout_s == 10.0  # never below 10 s

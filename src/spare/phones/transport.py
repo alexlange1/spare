@@ -101,8 +101,9 @@ class PhoneTransport(Protocol):
         """Create and switch to a fresh throwaway user (sim: reset state); returns the START receipt."""
         ...
 
-    async def tick(self, lease_id: str) -> Receipt:
-        """Next TICK receipt for the open session."""
+    async def tick(self, lease_id: str, seq: int) -> Receipt:
+        """The TICK receipt numbered ``seq`` of the open session (agent op ``session_tick``): a new one when ``seq``
+        is the next number, the last one again when its answer was lost, so a retry never leaves a gap."""
         ...
 
     async def end_session(self, lease_id: str) -> Receipt | None:

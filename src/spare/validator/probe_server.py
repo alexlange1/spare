@@ -1,7 +1,9 @@
 """The validator side of the probe link ``WS /v1/probe`` (D8, :mod:`spare.protocol.hub`).
 
 Miner hosts dial in with btauth on the upgrade (receiver = this validator's hotkey); only hotkeys registered on
-the subnet are accepted. The validator greets with :class:`ProbeWelcome`, then receives ``Hello``,
+the subnet are accepted. The validator greets with :class:`ProbeWelcome`, signed by its hotkey over the miner
+hotkey, the btauth nonce of the upgrade request and its clock (:func:`~spare.protocol.hub.probe_welcome_preimage`),
+so the host knows it talks to this validator before it sends anything. It then receives ``Hello``,
 ``DeviceUpdate``, ``DeviceGone``, ``BundlePush``, ``NonceSigned`` and ``Pong``, and sends ``SignNonce`` and
 ``Ping``.
 
@@ -34,7 +36,9 @@ from dataclasses import dataclass, field
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter, ValidationError
 
-from ..net.btauth import WS_POLICY_VIOLATION, AsyncAllowed, NonceStore, authenticate_websocket
+from ..chain.keys import KeyBundle
+from ..crypto import sr25519
+from ..net.btauth import NONCE_HEADER, WS_POLICY_VIOLATION, AsyncAllowed, NonceStore, authenticate_websocket
 from ..obs import METRICS
 from ..protocol.attest import AttestationBundle
 from ..protocol.common import b64d
@@ -55,6 +59,7 @@ from ..protocol.hub import (
     Pong,
     ProbeWelcome,
     SignNonce,
+    probe_welcome_preimage,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,9 +111,10 @@ class _Link:
 class ProbeHub:
     """Live probe links by miner hotkey, with the phones each one owns."""
 
-    def __init__(self, *, validator_hotkey: str, netuid: int, on_bundle: BundleHandler,
+    def __init__(self, *, signer: KeyBundle, netuid: int, on_bundle: BundleHandler,
                  on_announce: AnnounceHandler, on_gone: GoneHandler, ping_s: float) -> None:
-        self._validator_hotkey = validator_hotkey
+        self._signer = signer
+        self._validator_hotkey = signer.hotkey_ss58
         self._netuid = netuid
         self._on_bundle = on_bundle
         self._on_announce = on_announce
@@ -161,12 +167,18 @@ class ProbeHub:
 
     # ------------------------------------------------------------------ serving
 
-    async def serve(self, websocket: WebSocket, hotkey: str) -> None:
+    def welcome(self, miner_hotkey: str, btauth_nonce: str) -> ProbeWelcome:
+        """The signed greeting for the link ``miner_hotkey`` opened with the btauth nonce ``btauth_nonce``."""
+        now_ms = int(time.time() * 1000)
+        signature = sr25519.sign(self._signer.hotkey, probe_welcome_preimage(miner_hotkey, btauth_nonce, now_ms))
+        return ProbeWelcome(validator_hotkey=self._validator_hotkey, netuid=self._netuid, server_time_ms=now_ms,
+                            signature=signature)
+
+    async def serve(self, websocket: WebSocket, hotkey: str, btauth_nonce: str) -> None:
         """Run one accepted, authenticated probe link until it closes."""
         link = _Link(hotkey=hotkey, websocket=websocket)
         try:
-            await link.send(ProbeWelcome(validator_hotkey=self._validator_hotkey, netuid=self._netuid,
-                                         server_time_ms=int(time.time() * 1000)))
+            await link.send(self.welcome(hotkey, btauth_nonce))
             async with asyncio.timeout(HELLO_TIMEOUT_S):
                 first = await self._receive(link)
             if not isinstance(first, Hello):
@@ -325,6 +337,6 @@ def probe_router(hub: ProbeHub, *, self_hotkey: str, allowed: AsyncAllowed,
         if caller is None:
             return
         await websocket.accept()
-        await hub.serve(websocket, caller)
+        await hub.serve(websocket, caller, websocket.headers[NONCE_HEADER])  # btauth verified the nonce header
 
     return router

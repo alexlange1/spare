@@ -18,7 +18,17 @@ Life of a lease:
 
 A phone is never allocated while a lease on it is unfinished, whatever the registry says (after a restart a lease
 can be ending before its host is back), and a host that reconnects gets ``LeaseStop`` again for a lease that is
-being ended and ``LeaseExpiry`` again for the leases it keeps (:meth:`LeaseService.after_welcome`).
+being ended and ``LeaseExpiry`` again for the leases it keeps (:meth:`LeaseService.after_welcome`). A host that
+reports a lease the gateway no longer has open (``LeaseReady`` or ``ReceiptPush``, e.g. a session that started
+after provisioning had timed out) gets ``LeaseStop`` for it, once.
+
+Receipt watchdog: an active lease whose host is connected but from which no receipt was accepted for 2 receipt
+intervals (plus the clock tolerance) is logged and counted (``spare_gateway_receipts_stalled_total``); after 3
+intervals it ends ``HOST_ERROR``, billed up to its last valid receipt, so a phone that cannot sign does not keep
+serving unbilled time.
+
+A ``LeaseEnded`` is acknowledged to the host only after the lease's stop time and reason are persisted, so a gateway
+restart right after it still ends the lease with the host's reason.
 
 Leaf times: ``start_ms`` is when the gateway sent ``LeaseStart`` (the phone's START receipt is signed after
 it, and never before the phone's previous lease ended), ``end_ms`` is when the gateway finalizes the lease,
@@ -53,6 +63,7 @@ from ..config import Settings
 from ..ledger.errors import LedgerError
 from ..ledger.leaves import BuiltLeaf, Candidate, LeaseFacts, build_lease_leaf, renter_pseudonym
 from ..ledger.receipts import ReceiptContext, identity_key, next_receipt_problem
+from ..net.ratelimit import TokenBucket
 from ..obs import METRICS
 from ..protocol.common import WireModel, demand_class, new_lease_id, new_nonce_hex
 from ..protocol.devices import ScreenInfo
@@ -90,13 +101,16 @@ from .errors import ApiError
 from .hub import HOST_FAULTS, HostConnection, HostGone, Hub
 from .registry import Device, DeviceFilter, Registry
 from .stream import StreamHub
-from .util import MS_PER_MIN, Clock, TaskSupervisor, TokenBucket
+from .util import MS_PER_MIN, Clock, TaskSupervisor
 
 log = logging.getLogger(__name__)
 
 OPEN = (LeaseStatus.PROVISIONING.value, LeaseStatus.ACTIVE.value)
 FAILURE_REASONS = frozenset({EndReason.PROVISIONING_FAILED, EndReason.HOST_ERROR})  # the phone's failures
 ENDED_OWNERS_MAX = 10_000
+ORPHANS_STOPPED_MAX = 10_000
+RECEIPT_STALL_WARN = 2  # receipt intervals without an accepted receipt before a warning
+RECEIPT_STALL_END = 3  # ... before the lease ends HOST_ERROR
 ACTION_WAIT_MARGIN_S = 2.0
 EXPIRY_TICK_S = 0.2
 PROVISION_SLACK_MS = 1_000  # create() normally fails the lease first
@@ -113,6 +127,9 @@ LEAF_FAILURES = METRICS.counter("spare_gateway_leaf_failures_total",
 RECEIPTS_REJECTED = METRICS.counter("spare_gateway_receipts_rejected_total", "Receipts refused on arrival.",
                                     ("reason",))
 ACTIONS = METRICS.counter("spare_gateway_actions_total", "Device actions.", ("action", "ok"))
+RECEIPTS_STALLED = METRICS.counter("spare_gateway_receipts_stalled_total",
+                                   "Active leases whose receipts stopped, by what was done (warned, ended).",
+                                   ("action",))
 
 
 @dataclass(eq=False)
@@ -130,6 +147,8 @@ class LiveLease:
     end_reason: EndReason | None = None  # why the lease is being ended (repeated in LeaseStop after a reconnect)
     close_failures: int = 0
     retry_at_ms: int = 0
+    last_receipt_ms: int = 0  # gateway clock when a receipt was last accepted (or the host was last back)
+    stall_warned: bool = False
 
     @property
     def lease_id(self) -> str:
@@ -184,11 +203,12 @@ class LeaseService:
         self._live: dict[str, LiveLease] = {}
         self._owners: dict[str, str] = {}
         self._ended_owners: OrderedDict[str, str] = OrderedDict()
+        self._orphans_stopped: OrderedDict[str, None] = OrderedDict()
         self._alloc_lock = asyncio.Lock()
         self._action_bucket = TokenBucket(rate_per_s=20, burst=40)
         self._min_open_ms: Callable[[], int] = lambda: 0
         self.ledger_lock = asyncio.Lock()
-        self.provision_timeout_ms = int(max(2 * self._timing.action_timeout_s, 10.0) * 1000)
+        self.provision_timeout_ms = int(self._timing.provision_timeout_s * 1000)
         self._end_timeout_s = self._timing.end_receipt_timeout_s
         self._grace_ms = int(self._timing.lease_reconnect_grace_s * 1000)
         self._period_ms = self._timing.ledger_period_ms
@@ -227,6 +247,7 @@ class LeaseService:
                 await self._fail(live, "gateway restarted during provisioning", EndReason.GATEWAY_SHUTDOWN)
                 continue
             live.lost_since_ms = max(min(lost_since, now), rec.started_ms or rec.provision_ms)
+            live.last_receipt_ms = now
             if rec.stop_reason is not None:
                 self._spawn_end(live, EndReason(rec.stop_reason))
         LEASES_OPEN.set(self._open_count())
@@ -498,6 +519,7 @@ class LeaseService:
             self._registry.mark_leased(rec.device_pub, rec.lease_id)
             if reported.get(rec.lease_id) == rec.device_pub:
                 live.lost_since_ms = None
+                live.last_receipt_ms = self._clock()  # the host replays what it buffered while away
                 kept.append(rec.lease_id)
             elif live.closing is not None:
                 continue  # being ended already (or retried after a failure)
@@ -534,7 +556,10 @@ class LeaseService:
 
     async def on_lease_ready(self, conn: HostConnection, message: LeaseReady) -> None:
         live = self._live.get(message.lease_id)
-        if live is None or live.status is not LeaseStatus.PROVISIONING or live.rec.device_pub != message.device_pub:
+        if live is None:
+            await self._stop_orphan(conn, message.lease_id)
+            return
+        if live.status is not LeaseStatus.PROVISIONING or live.rec.device_pub != message.device_pub:
             return
         now = self._clock()
         accepted, reason = self._check_receipt(live, message.start_receipt, now)
@@ -553,6 +578,7 @@ class LeaseService:
             if rec.alloc == AllocMode.FILTER.value:
                 await self._add_demand(tx, rec.renter_ref, rec.demand_class, "served", now)
         live.receipts[0] = message.start_receipt
+        live.last_receipt_ms = now
         rec.status, rec.started_ms, rec.expires_ms = LeaseStatus.ACTIVE.value, now, expires
         rec.screen_json = message.screen.model_dump_json()
         live.ready.set()
@@ -567,6 +593,7 @@ class LeaseService:
     async def on_receipt(self, conn: HostConnection, message: ReceiptPush) -> None:
         live = self._live.get(message.lease_id)
         if live is None or live.rec.status not in OPEN:
+            await self._stop_orphan(conn, message.lease_id)
             return
         await self._accept_receipt(live, message.receipt)
 
@@ -587,7 +614,20 @@ class LeaseService:
             log.warning("host ended a lease as expired before its expiry", extra={
                 "event": "host_fault", "lease_id": rec.lease_id, "miner_hotkey": rec.miner_hotkey,
                 "reason": "early_expiry"})
-        self._spawn_end(live, message.reason)
+        reason = await self._persist_stop(live, message.reason, None)  # before the host is told it is stored
+        self._spawn_end(live, reason)
+
+    async def _stop_orphan(self, conn: HostConnection, lease_id: str) -> None:
+        """The host runs a lease the gateway no longer has open: tell it to stop (once per lease)."""
+        if lease_id in self._orphans_stopped:
+            return
+        self._orphans_stopped[lease_id] = None
+        while len(self._orphans_stopped) > ORPHANS_STOPPED_MAX:
+            self._orphans_stopped.popitem(last=False)
+        log.info("host reports a lease that is not open, stopping it", extra={
+            "event": "orphan_lease_stopped", "lease_id": lease_id, "miner_hotkey": conn.miner_hotkey})
+        with contextlib.suppress(HostGone):
+            await conn.send(LeaseStop(lease_id=lease_id, reason=await self._end_reason(lease_id)))
 
     async def on_device_gone(self, conn: HostConnection, device_pub: str) -> None:
         for live in self._live.values():
@@ -634,6 +674,7 @@ class LeaseService:
         async with self._db.transaction() as tx:
             await tx.insert_receipt(live.lease_id, seq, receipt.model_dump_json())
         live.receipts[seq] = receipt
+        live.last_receipt_ms, live.stall_warned = self._clock(), False
         return True
 
     def last_served_ms(self, lease_id: str) -> int:
@@ -668,18 +709,25 @@ class LeaseService:
                       extra={"event": "lease_close_failed", "lease_id": live.lease_id})
             raise
 
+    async def _persist_stop(self, live: LiveLease, reason: EndReason, stop_ms: int | None) -> EndReason:
+        """Persist an active lease's stop time (never after the paid ``expires_ms``) and reason, once. Returns the
+        reason the lease ends with: a retried or recovered ending keeps its first stop and reason."""
+        rec = live.rec
+        if rec.stop_ms is None:
+            stop = stop_ms if stop_ms is not None else self._clock()
+            if rec.expires_ms is not None:
+                stop = min(stop, rec.expires_ms)  # never meter past the paid time
+            async with self._db.transaction() as tx:
+                await tx.update_lease(rec.lease_id, stop_ms=stop, stop_reason=reason.value)
+            rec.stop_ms, rec.stop_reason = stop, reason.value
+        elif rec.stop_reason is not None:
+            reason = EndReason(rec.stop_reason)
+        return reason
+
     async def _close_once(self, live: LiveLease, reason: EndReason, stop_ms: int | None) -> LeaseClosed:
         rec = live.rec
         if rec.status == LeaseStatus.ACTIVE.value:
-            if rec.stop_ms is None:
-                stop = stop_ms if stop_ms is not None else self._clock()
-                if rec.expires_ms is not None:
-                    stop = min(stop, rec.expires_ms)  # never meter past the paid time
-                async with self._db.transaction() as tx:
-                    await tx.update_lease(rec.lease_id, stop_ms=stop, stop_reason=reason.value)
-                rec.stop_ms, rec.stop_reason = stop, reason.value
-            elif rec.stop_reason is not None:
-                reason = EndReason(rec.stop_reason)  # a retried or recovered ending keeps its first stop and reason
+            reason = await self._persist_stop(live, reason, stop_ms)
             live.end_reason = reason
             if reason is not EndReason.DEVICE_LOST and not live.host_ended.is_set():
                 await self._stop_host(live, reason)
@@ -800,6 +848,22 @@ class LeaseService:
             elif (rec.status == LeaseStatus.PROVISIONING.value
                   and now - rec.provision_ms > self.provision_timeout_ms + PROVISION_SLACK_MS):
                 self._spawn_end(live, EndReason.PROVISIONING_FAILED)
+            elif rec.status == LeaseStatus.ACTIVE.value and live.lost_since_ms is None:
+                self._check_receipts(live, now)
+
+    def _check_receipts(self, live: LiveLease, now: int) -> None:
+        """The receipt watchdog: warn, then end a lease whose connected host stopped delivering receipts."""
+        silent_ms = now - live.last_receipt_ms - self._tolerance_ms
+        if silent_ms > RECEIPT_STALL_END * self._interval_ms:
+            RECEIPTS_STALLED.inc(action="ended")
+            log.warning("no receipts from the phone, ending the lease", extra={
+                "event": "receipts_stalled", "lease_id": live.lease_id, "miner_hotkey": live.rec.miner_hotkey})
+            self._spawn_end(live, EndReason.HOST_ERROR)
+        elif silent_ms > RECEIPT_STALL_WARN * self._interval_ms and not live.stall_warned:
+            live.stall_warned = True
+            RECEIPTS_STALLED.inc(action="warned")
+            log.warning("no receipts from the phone for %d ms", now - live.last_receipt_ms, extra={
+                "event": "receipts_stalled", "lease_id": live.lease_id, "miner_hotkey": live.rec.miner_hotkey})
 
     async def shutdown(self, timeout_s: float) -> None:
         """Let lease endings already in progress finish for up to ``timeout_s``, then cancel the rest.

@@ -162,7 +162,7 @@ async def test_full_session(phones: Phones) -> None:
     assert shot.screenshot is not None and max(shot.screenshot.width, shot.screenshot.height) == 512
     frame = Image.open(io.BytesIO(await phone.frame(max_size=300)))
     assert frame.format == "JPEG" and max(frame.size) == 300
-    tick = await phone.tick(LEASE)
+    tick = await phone.tick(LEASE, 1)
     assert tick.body.seq == 1
     end = await phone.end_session(LEASE)
     assert end is not None and end.body.kind is ReceiptKind.END and end.body.seq == 2
@@ -181,7 +181,7 @@ async def test_resume_session_after_a_host_restart(phones: Phones) -> None:
     assert await phone.resume_session(LEASE)
     assert (await phone.perform(TapAction(x=5, y=5))).ok
     assert await phone.frame()
-    assert (await phone.tick(LEASE)).body.kind is ReceiptKind.TICK
+    assert (await phone.tick(LEASE, 1)).body.kind is ReceiptKind.TICK
     end = await phone.end_session(LEASE)
     assert end is not None and end.body.kind is ReceiptKind.END
     assert not await phone.resume_session(LEASE)  # nothing is open any more
@@ -238,7 +238,7 @@ async def test_frames_and_nonces_do_not_wait_behind_actions(phones: Phones) -> N
     action = asyncio.create_task(phone.perform(ListElementsAction()))
     await asyncio.sleep(0.05)
     started = time.monotonic()
-    await asyncio.gather(phone.frame(), phone.sign_nonce("34" * 32, VALIDATOR), phone.tick(LEASE), phone.health())
+    await asyncio.gather(phone.frame(), phone.sign_nonce("34" * 32, VALIDATOR), phone.tick(LEASE, 1), phone.health())
     assert time.monotonic() - started < 0.4
     assert not action.done()
     assert (await action).ok

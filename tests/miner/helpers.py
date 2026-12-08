@@ -17,6 +17,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+from bittensor import http_auth
 from pydantic import TypeAdapter
 from websockets.asyncio.server import Request, Response, Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -27,6 +28,7 @@ from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain, wall_clock_ms
 from spare.chain.keys import KeyBundle, dev_bundle
 from spare.config import PROFILES, Network, Profile, Settings, SimPhoneSpec, Timing
+from spare.crypto import sr25519
 from spare.miner.host import HostOptions, MinerHost
 from spare.miner.metrics import MinerMetrics
 from spare.net import btauth
@@ -37,6 +39,7 @@ from spare.protocol.devices import DeviceSpec, HostInfo
 from spare.protocol.hub import (
     HUB_PATH,
     PROBE_PATH,
+    Ack,
     BundlePush,
     Hello,
     HostMessage,
@@ -45,6 +48,7 @@ from spare.protocol.hub import (
     ReceiptPush,
     Welcome,
     decode_frame,
+    probe_welcome_preimage,
 )
 from spare.protocol.leases import Action, ActionResult
 from spare.protocol.receipts import Receipt
@@ -185,17 +189,15 @@ class FakeServer:
         conn = self.conn_no
         self._conn = ws
         try:
-            raw = await ws.recv()
-            hello = _HOST_MESSAGE.validate_json(raw)
-            assert isinstance(hello, Hello), hello
-            self.received.hellos.append(hello)
-            await ws.send(self.welcome(hello).model_dump_json())
+            self.received.hellos.append(await self.handshake(ws))
             await self._notify()
             async for raw in ws:
                 if isinstance(raw, bytes):
                     self.received.frames.append(decode_frame(raw))
                 else:
-                    self.received.messages.append((conn, _HOST_MESSAGE.validate_json(raw)))
+                    message = _HOST_MESSAGE.validate_json(raw)
+                    self.received.messages.append((conn, message))
+                    await self.on_message(ws, message)
                 await self._notify()
         except ConnectionClosed:
             pass
@@ -203,8 +205,18 @@ class FakeServer:
             if self._conn is ws:
                 self._conn = None
 
-    def welcome(self, hello: Hello) -> Any:
+    async def handshake(self, ws: ServerConnection) -> Hello:
+        """The opening exchange; returns the host's ``Hello``."""
         raise NotImplementedError
+
+    async def on_message(self, ws: ServerConnection, message: Any) -> None:
+        """Called for every message after the handshake."""
+
+    @staticmethod
+    async def recv_hello(ws: ServerConnection) -> Hello:
+        hello = _HOST_MESSAGE.validate_json(await ws.recv())
+        assert isinstance(hello, Hello), hello
+        return hello
 
     async def _notify(self) -> None:
         async with self._new_message:
@@ -248,7 +260,8 @@ class FakeServer:
 
 
 class FakeGateway(FakeServer):
-    """A gateway hub: answers Hello with Welcome (open leases = Hello's leases it still knows)."""
+    """A gateway hub: answers Hello with Welcome (open leases = Hello's leases it still knows) and acknowledges the
+    host's outbox messages (unless ``ack_outbox`` is False)."""
 
     path = HUB_PATH
 
@@ -258,10 +271,21 @@ class FakeGateway(FakeServer):
         self.netuid = netuid
         self.leases: set[str] = set()
         self.welcome_hotkey: str | None = None  # override to test a wrong hotkey
+        self.ack_outbox = True
 
     @property
     def url(self) -> str:
         return self.http_url
+
+    async def handshake(self, ws: ServerConnection) -> Hello:
+        hello = await self.recv_hello(ws)
+        await ws.send(self.welcome(hello).model_dump_json())
+        return hello
+
+    async def on_message(self, ws: ServerConnection, message: Any) -> None:
+        outbox_id = getattr(message, "outbox_id", None)
+        if outbox_id is not None and self.ack_outbox:
+            await ws.send(Ack(outbox_ids=[outbox_id]).model_dump_json())
 
     def welcome(self, hello: Hello) -> Welcome:
         known = [lease.lease_id for lease in hello.open_leases if lease.lease_id in self.leases]
@@ -286,18 +310,26 @@ class FakeGateway(FakeServer):
 
 
 class FakeValidator(FakeServer):
-    """A validator probe server: answers Hello with ProbeWelcome."""
+    """A validator probe server: greets with a ProbeWelcome signed for the connection, then reads Hello."""
 
     path = PROBE_PATH
 
     def __init__(self, identity: KeyBundle, *, netuid: int = 2) -> None:
         super().__init__(identity)
         self.netuid = netuid
-        self.welcome_hotkey: str | None = None
+        self.welcome_hotkey: str | None = None  # override to test a wrong hotkey
+        self.welcome_signer: KeyBundle | None = None  # override to test a welcome another key signed
 
-    def welcome(self, hello: Hello) -> ProbeWelcome:
-        return ProbeWelcome(validator_hotkey=self.welcome_hotkey or self.hotkey, netuid=self.netuid,
-                            server_time_ms=wall_clock_ms())
+    async def handshake(self, ws: ServerConnection) -> Hello:
+        assert ws.request is not None
+        headers = ws.request.headers
+        now = wall_clock_ms()
+        preimage = probe_welcome_preimage(headers[http_auth.HEADER_HOTKEY], headers[btauth.NONCE_HEADER], now)
+        signer = self.welcome_signer or self.identity
+        await ws.send(ProbeWelcome(validator_hotkey=self.welcome_hotkey or self.hotkey, netuid=self.netuid,
+                                   server_time_ms=now, signature=sr25519.sign(signer.hotkey, preimage))
+                      .model_dump_json())
+        return await self.recv_hello(ws)
 
 
 # ---------------------------------------------------------------------------------------------- hosts
@@ -319,7 +351,8 @@ async def outbox_empty(host: MinerHost, within: float = 10.0) -> None:
 
 def host_options(state_dir: Path, netuid: int, gateway_url: str, **overrides: Any) -> HostOptions:
     values: dict[str, Any] = {
-        "signer": MINER, "netuid": netuid, "timing": timing(), "gateway_url": gateway_url, "host": HOST_INFO,
+        "signer": MINER, "network": Network.MOCK, "netuid": netuid, "timing": timing(), "gateway_url": gateway_url,
+        "host": HOST_INFO,
         "state_dir": state_dir, "gateway_hotkey": GATEWAY.hotkey_ss58, "discover_validators": False,
         "backoff_base_s": 0.05, "backoff_cap_s": 0.3, "health_interval_s": 0.1, "probe_refresh_s": 0.5,
     }
@@ -389,9 +422,9 @@ class FlakyPhone:
         self._check()
         return await self.inner.start_session(lease_id, gateway_nonce, miner_hotkey)
 
-    async def tick(self, lease_id: str) -> Receipt:
+    async def tick(self, lease_id: str, seq: int) -> Receipt:
         self._check()
-        return await self.inner.tick(lease_id)
+        return await self.inner.tick(lease_id, seq)
 
     async def end_session(self, lease_id: str) -> Receipt | None:
         self._check()

@@ -9,9 +9,14 @@ the old one.
 
 Probe link: the host also dials ``WS /v1/probe`` on every validator that serves one (endpoint from the
 validator's on-chain axon or the host's static list), same btauth scheme with the validator hotkey as receiver.
-Proofs (bundles, nonce signatures) therefore reach validators even when the gateway withholds them. A host may
-also serve a public btauth endpoint (``POST`` :data:`PUBLIC_NONCE_PATH`, receiver = the miner hotkey) that
-validators try after the probe link and the gateway relay.
+Proofs (bundles, nonce signatures) therefore reach validators even when the gateway withholds them. The validator
+speaks first: ``ProbeWelcome.signature`` is its hotkey's sr25519 signature over :func:`probe_welcome_preimage`
+(the miner hotkey, the btauth nonce of this upgrade request and ``server_time_ms``), so it proves the hotkey and is
+bound to this connection. The host sends ``Hello`` and bundles only after that signature verified. Axons have no
+TLS, so ``ws://`` probe links carry the bundles' serial chains in clear text; a host that sets
+``MinerConfig.plaintext_bundles`` to false sends bundles only on ``wss://`` links (validators then get them from
+the gateway relay). A host may also serve a public btauth endpoint (``POST`` :data:`PUBLIC_NONCE_PATH`, receiver
+= the miner hotkey) that validators try after the probe link and the gateway relay.
 
 Text frames carry one JSON message each, discriminated by ``type``. Live screen frames travel as binary
 frames on the hub only (:func:`encode_frame`).
@@ -34,11 +39,11 @@ socket's miner hotkey (the enrollment challenge binds ``K_id`` to one hotkey) an
 socket: it never takes, blocks or redirects a ``device_pub``, and nonces for a phone go only to the socket that
 proved it. Its bundles are still taken, and rejected.
 
-Delivery: the host stores ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` in an outbox before sending them.
-Acknowledgement is at the transport level: after each outbox batch the host sends a WebSocket ping, and the pong
-confirms that the gateway received every earlier frame (one ordered connection); only then are those messages
-deleted. Unconfirmed messages are replayed after the next ``Welcome``. The gateway dedupes ``LeaseReady``,
-``ReceiptPush`` on ``(lease_id, seq)`` and ``LeaseEnded``.
+Delivery: the host stores ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` in an outbox before sending them,
+each with its ``outbox_id``. The gateway answers :class:`Ack` with that id once it has committed what the message
+changes to its database (also for a duplicate or a message it ignores), and the host deletes outbox rows only on
+``Ack``. Unacknowledged messages are replayed after the next ``Welcome``. The gateway dedupes ``LeaseReady``,
+``ReceiptPush`` on ``(lease_id, seq)`` and ``LeaseEnded``. WebSocket pings only check that the peer is alive.
 
 Reconnects: the gateway keeps a lease ACTIVE for ``lease_reconnect_grace`` after a host socket drops and ends it
 with DEVICE_LOST afterwards. ``Hello.open_leases`` lists the host's running leases and also the leases it ended
@@ -52,6 +57,10 @@ outbox; then it replays the outbox and re-sends its current bundles.
 
 Sessions: the host sends ``DeviceUpdate`` (status ``available``) after a session ends, and hard-stops a lease at
 ``expires_ms + Welcome.lease_reconnect_grace_ms`` on its estimated gateway clock (from ``Ping`` and ``Welcome``).
+It gives a phone less time to start a session than the gateway's provisioning timeout
+(:attr:`spare.config.Timing.provision_timeout_s`), and a ``LeaseStop`` that arrives while the phone is still
+starting the session ends it as soon as it started (the host answers ``LeaseFailed``). The gateway answers a
+``LeaseReady`` or ``ReceiptPush`` of a lease that is not open with ``LeaseStop`` (once per lease).
 """
 
 from __future__ import annotations
@@ -62,7 +71,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .attest import AttestationBundle
-from .common import B64, SS58, Hex64, LeaseId, WireModel
+from .common import B64, MAX_SAFE_INT, SS58, Hex64, LeaseId, WireModel
 from .devices import DeviceAnnouncement, ScreenInfo
 from .leases import Action, ActionResult, EndReason
 from .receipts import Receipt
@@ -72,11 +81,28 @@ HUB_PATH = "/v1/hub"
 PROBE_PATH = "/v1/probe"
 PUBLIC_NONCE_PATH = "/v1/nonce"  # a miner host's optional public btauth endpoint: NonceRequest -> NonceResponse
 FRAME_MAGIC = b"SPF1"
+TAG_PROBE_WELCOME = b"spare/probe-welcome/v1"
 MAX_DEVICES_PER_HOST = 512  # phones announced on one socket at a time
 MAX_HELLO_BYTES = 4 * 1024 * 1024
 MAX_DEVICE_UPDATE_BYTES = 64 * 1024
 MAX_BUNDLE_PUSH_BYTES = 128 * 1024  # real bundles are 10 to 30 KiB
+MAX_ACK_IDS = 1024
+NONCES_PER_PROBE_INTERVAL = 4
+"""Nonce signatures one validator may ask of one phone per probe interval (the bucket's burst and refill), one at a
+time: a probe tries at most three paths (probe link, gateway relay, public endpoint). Hosts answer more with
+``NonceSigned.error`` ``rate_limited`` or ``busy`` without asking the phone, and the gateway relay with
+``RATE_LIMITED``, so one validator cannot crowd a phone's signer."""
 _LEASE_ID_LEN = 27  # "ls_" + 24 hex
+
+OutboxId = Annotated[int, Field(ge=1, le=MAX_SAFE_INT)]
+"""A row of the host's outbox (``LeaseReady``, ``ReceiptPush``, ``LeaseEnded``), acknowledged by :class:`Ack`."""
+
+
+def probe_welcome_preimage(miner_hotkey: str, btauth_nonce: str, server_time_ms: int) -> bytes:
+    """Bytes the validator hotkey signs in :class:`ProbeWelcome`: ``b"spare/probe-welcome/v1|" + miner_hotkey + "|"
+    + btauth_nonce + "|" + server_time_ms`` (ASCII; the nonce is the decimal ``X-Bittensor-Nonce`` the host signed
+    the upgrade request with)."""
+    return TAG_PROBE_WELCOME + f"|{miner_hotkey}|{btauth_nonce}|{server_time_ms}".encode()
 
 
 # ---- host -> gateway / validator -----------------------------------------------------------------
@@ -114,12 +140,16 @@ class BundlePush(WireModel):
     bundle: AttestationBundle
 
 
+_OUTBOX_ID = "the host's outbox row: the gateway answers Ack with it once stored (None: not sent from an outbox)"
+
+
 class LeaseReady(WireModel):
     type: Literal["lease_ready"] = "lease_ready"
     lease_id: LeaseId
     device_pub: Hex64
     screen: ScreenInfo
     start_receipt: Receipt
+    outbox_id: OutboxId | None = Field(default=None, description=_OUTBOX_ID)
 
 
 class LeaseFailed(WireModel):
@@ -139,6 +169,7 @@ class ReceiptPush(WireModel):
     type: Literal["receipt"] = "receipt"
     lease_id: LeaseId
     receipt: Receipt
+    outbox_id: OutboxId | None = Field(default=None, description=_OUTBOX_ID)
 
 
 class LeaseEnded(WireModel):
@@ -147,6 +178,7 @@ class LeaseEnded(WireModel):
     reason: EndReason
     last_seq: int = Field(ge=0)
     end_receipt: Receipt | None = Field(default=None, description="None if the phone could not sign (lost)")
+    outbox_id: OutboxId | None = Field(default=None, description=_OUTBOX_ID)
 
 
 class NonceSigned(WireModel):
@@ -238,8 +270,15 @@ class Ping(WireModel):
     t_ms: int = Field(ge=0, description="sender clock")
 
 
+class Ack(WireModel):
+    """The gateway has committed these outbox messages (or deliberately ignored them): the host deletes them."""
+
+    type: Literal["ack"] = "ack"
+    outbox_ids: list[OutboxId] = Field(min_length=1, max_length=MAX_ACK_IDS)
+
+
 GatewayMessage = Annotated[
-    Welcome | LeaseStart | LeaseExpiry | ActionCommand | LeaseStop | SignNonce | StreamControl | Ping,
+    Welcome | LeaseStart | LeaseExpiry | ActionCommand | LeaseStop | SignNonce | StreamControl | Ping | Ack,
     Field(discriminator="type"),
 ]
 
@@ -248,10 +287,15 @@ GatewayMessage = Annotated[
 
 
 class ProbeWelcome(WireModel):
+    """The validator's greeting, sent first. ``signature`` proves ``validator_hotkey`` for this connection."""
+
     type: Literal["probe_welcome"] = "probe_welcome"
     validator_hotkey: SS58
     netuid: int
-    server_time_ms: int
+    server_time_ms: int = Field(ge=0)
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$", description="sr25519 by validator_hotkey over "
+                                                                   "probe_welcome_preimage(miner_hotkey, "
+                                                                   "btauth nonce, server_time_ms), hex")
 
 
 ValidatorMessage = Annotated[ProbeWelcome | SignNonce | Ping, Field(discriminator="type")]

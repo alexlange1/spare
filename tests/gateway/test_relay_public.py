@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+from typing import Any
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from spare.gateway.stream import stream_origins
 from spare.net.btauth import BtAuth
 from spare.protocol.attest import AttestationBundle, NonceResponse
 from spare.protocol.common import RAO_PER_TAO, b64d
+from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL
 from spare.protocol.status import NetworkStats
 from spare.protocol.trust import TrustInfo, parse_trust_message
 
@@ -178,3 +180,30 @@ def test_stream_origins_and_their_validation() -> None:
         GatewayConfig(allowed_origins=["localhost:3400"])
     with pytest.raises(ValueError, match="allowed_origins"):
         GatewayConfig(allowed_origins=["http://localhost:3400/console"])
+
+
+async def test_relayed_nonces_are_budgeted_per_validator_and_phone(env: Env) -> None:
+    """SEC-6: one permit holder cannot flood a phone's host (and its signer) through the relay: one nonce at a time
+    per phone and NONCES_PER_PROBE_INTERVAL per probe interval, then RATE_LIMITED before the hub is used."""
+    a, _b = await standard_hosts(env)
+    await env.chain.add_stake(env.netuid, env.validator, 10 * RAO_PER_TAO)
+    validator = signed(env, env.validator)
+    await until(lambda: _status(validator, "/v1/relay/bundles", 200), within=8)
+    asked: list[str] = []
+    original = env.gw.hub.request_nonce
+
+    async def counting(device_pub: str, nonce: str, validator_hotkey: str, wait_s: float) -> Any:
+        asked.append(nonce)
+        return await original(device_pub, nonce, validator_hotkey, wait_s)
+
+    env.gw.hub.request_nonce = counting  # type: ignore[method-assign]
+    body = {"device_pub": a.device_pubs[0], "validator_hotkey": env.validator.hotkey_ss58}
+    flood = await asyncio.gather(*(validator.post("/v1/relay/nonce", json={**body, "nonce": secrets.token_hex(32)})
+                                   for _ in range(30)))
+    codes = [r.status_code for r in flood]
+    assert codes.count(200) <= NONCES_PER_PROBE_INTERVAL and codes.count(429) >= 30 - NONCES_PER_PROBE_INTERVAL
+    assert len(asked) == codes.count(200)  # refused requests never reached the host
+    assert all(r.json()["error"] == "rate_limited" for r in flood if r.status_code == 429)
+    other = await validator.post("/v1/relay/nonce", json={**body, "device_pub": a.device_pubs[1],
+                                                         "nonce": secrets.token_hex(32)})
+    assert other.status_code == 200  # the budget is per phone

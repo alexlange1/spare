@@ -209,6 +209,37 @@ async def test_space_limit_waits_for_the_next_tempo(harness: HarnessFactory) -> 
     assert [r.message for r in h.chain.submitted] == ["Success", "SpaceLimitExceeded", "Success"]
 
 
+async def test_a_commitment_a_reorg_dropped_is_committed_again(harness: HarnessFactory) -> None:
+    """ROB-19: a commitment counts from its inclusion, but is checked again once its block is final; one a reorg
+    dropped (here reported as included, never on the final chain) is committed again, with the period it covered."""
+    h = await harness(P * PERIOD_MS)
+    real_commit = h.chain.commit
+
+    async def included_then_dropped(netuid: int, data: str, signer: KeyBundle) -> TxResult:
+        result = TxResult(True, await h.chain.current_block() + 1, 1, "Success")
+        h.chain.submitted.append(result)
+        return result
+
+    h.chain.commit = included_then_dropped  # type: ignore[method-assign]
+    h.clock.now = (P + 2) * PERIOD_MS + GRACE_MS
+    await h.writer.close_due()
+    assert await h.writer.commit_pending() == 2
+    h.chain.commit = real_commit  # type: ignore[method-assign]
+    assert await h.writer.confirm_final() is None  # not final yet: nothing to say
+    await h.chain.mine(5)
+    assert await h.writer.confirm_final() is False
+    async with h.db.read() as tx:
+        assert [period for period, _ in await tx.uncommitted_periods()] == [P, P + 1]
+    assert (await h.writer.head()).committed is False  # type: ignore[union-attr]
+    assert await h.writer.commit_pending() == 2 and len(h.chain.submitted) == 2
+    await h.chain.mine(5)
+    assert await h.writer.confirm_final() is True
+    assert await h.writer.confirm_final() is None  # final once and for all: not read again
+    owner = h.writer._keys.owner.hotkey_ss58  # noqa: SLF001
+    (only,) = await h.chain.commitment_history(h.netuid, owner, 0, await h.chain.current_block())
+    assert parse_commitment_payload(only.data) == (P + 1, (await h.writer.head()).header_hash)  # type: ignore[union-attr]
+
+
 async def test_a_period_that_cannot_be_built_raises_an_alert(harness: HarnessFactory) -> None:
     """ECO-9: a value canonical JSON cannot encode never escapes as an unhandled error. The period is not closed (it
     is retried every tick), and every attempt counts in spare_gateway_period_build_failures_total; with the spend

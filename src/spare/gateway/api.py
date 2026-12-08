@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request, WebSocket
 from fastapi import Path as PathParam
 from fastapi.responses import Response
 
+from ..net.ratelimit import TokenBucket
 from ..protocol.common import CountryCode, Slug, b64d
 from ..protocol.devices import Offer
 from ..protocol.leases import Action, ActionResult, Lease, LeaseCreate, LeaseExtend
@@ -30,9 +31,9 @@ from .context import Gateway
 from .errors import ApiError
 from .rails import load_topup
 from .registry import DeviceFilter
-from .util import TokenBucket
 
 LEASE_ID = PathParam(pattern=r"^ls_[0-9a-f]{24}$")
+MAX_WEBHOOK_BYTES = 1024 * 1024  # Stripe events are a few KiB; the app's default cap is smaller
 
 
 def renter_router(gw: Gateway) -> APIRouter:
@@ -83,7 +84,7 @@ def renter_router(gw: Gateway) -> APIRouter:
         gamma_allowed(account)
         return await gw.gamma.link(account, body)
 
-    @router.post("/stripe/webhook", include_in_schema=False)
+    @router.post("/stripe/webhook", include_in_schema=False, max_body_size=MAX_WEBHOOK_BYTES)
     async def stripe_webhook(request: Request) -> dict[str, str]:
         payload = await request.body()
         outcome = await gw.card.handle_webhook(payload, request.headers.get("stripe-signature"))

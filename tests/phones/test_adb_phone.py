@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 from PIL import Image
 from pydantic import TypeAdapter
 
+from spare.attestation.bundle import verify_nonce_signature
 from spare.phones.adb import (
     KEYCODES,
     AdbPhone,
@@ -35,7 +36,9 @@ from tests.fixtures.phones.fakes import (
     ALICE,
     CERT_A,
     CERT_B,
+    DEVICE_PUB,
     GATEWAY_NONCE,
+    KID_SPKI,
     LEASE_ID,
     SERIAL,
     VALIDATOR,
@@ -205,10 +208,34 @@ async def test_identity_chain_existing_and_enrollment(rig: Rig) -> None:
     assert enroll[0]["args"] == {"miner_hotkey": ALICE, "force": False}
 
 
+async def test_the_agent_must_prove_its_identity_key_after_every_connect(rig: Rig) -> None:
+    assert await rig.phone.identity_chain(ALICE) == [CERT_A, CERT_B]
+    proofs = [r["args"] for r in rig.agent.requests if r["op"] == "sign_nonce"]
+    assert len(proofs) == 1 and proofs[0]["validator_hotkey"] == ALICE  # a fresh nonce bound to the miner hotkey
+    # The agent died and an app squats its socket name: it answers hello and status, but cannot sign with K_id.
+    rig.agent.overrides["sign_nonce"] = lambda args: {"sig_b64": base64.b64encode(b"\x30\x06forged").decode()}
+    await rig.agent.drop_connections()
+    health = await rig.phone.health()
+    assert not health.online and "identity key" in health.detail
+    with pytest.raises(AdbPhoneError, match="identity key"):
+        await rig.phone.open()
+    assert not rig.adb.forwards  # the impostor's connection and the forward are gone
+    del rig.agent.overrides["sign_nonce"]  # the real agent is back
+    assert (await rig.phone.health()).online
+
+
+async def test_an_agent_without_the_key_is_refused_at_enrollment(rig: Rig) -> None:
+    rig.agent.overrides["sign_nonce"] = lambda args: {"sig_b64": base64.b64encode(b"\x30\x06forged").decode()}
+    with pytest.raises(AdbPhoneError, match="identity key"):
+        await rig.phone.identity_chain(ALICE)
+    assert not rig.adb.forwards
+
+
 async def test_serial_attestation_and_nonce(rig: Rig) -> None:
     proof = await rig.phone.serial_attestation("ef" * 32, ALICE)
     assert proof.serial_chain[1] == CERT_B and proof.identity_sig == b"bundle-sig"
-    assert await rig.phone.sign_nonce("01" * 32, VALIDATOR) == ("sig:" + "01" * 32).encode()
+    signature = await rig.phone.sign_nonce("01" * 32, VALIDATOR)
+    assert verify_nonce_signature(KID_SPKI, "01" * 32, VALIDATOR, DEVICE_PUB, signature)
 
 
 # ------------------------------------------------------------------ sessions
@@ -217,8 +244,9 @@ async def test_serial_attestation_and_nonce(rig: Rig) -> None:
 async def test_session_receipts_and_idempotent_end(rig: Rig) -> None:
     start = await rig.phone.start_session(LEASE_ID, GATEWAY_NONCE, ALICE)
     assert start.body.kind is ReceiptKind.START
-    tick = await rig.phone.tick(LEASE_ID)
+    tick = await rig.phone.tick(LEASE_ID, 1)
     assert tick.body.seq == 1
+    assert await rig.phone.tick(LEASE_ID, 1) == tick  # its answer was lost: the same tick again
     end = await rig.phone.end_session(LEASE_ID)
     assert end is not None and end.body.kind is ReceiptKind.END
     assert await rig.phone.end_session(LEASE_ID) is None
@@ -276,7 +304,7 @@ async def test_resume_session_adopts_the_session_after_a_host_restart(rig: Rig) 
     assert await rig.phone.resume_session(LEASE_ID)
     assert (await rig.phone.perform(action(action="tap", x=1, y=2))).ok
     assert rig.adb.shell_calls("input") == ["input tap 1 2"]
-    assert (await rig.phone.tick(LEASE_ID)).body.kind is ReceiptKind.TICK
+    assert (await rig.phone.tick(LEASE_ID, 1)).body.kind is ReceiptKind.TICK
     end = await rig.phone.end_session(LEASE_ID)
     assert end is not None and not await rig.phone.resume_session(LEASE_ID)
 
@@ -705,7 +733,7 @@ async def test_long_action_does_not_block_keys_or_ticks(rig: Rig) -> None:
     shot = asyncio.create_task(rig.phone.perform(action(action="screenshot")))
     await asyncio.sleep(0.05)
     sig = await asyncio.wait_for(rig.phone.sign_nonce("02" * 32, VALIDATOR), 1.0)
-    tick = await asyncio.wait_for(rig.phone.tick(LEASE_ID), 1.0)
+    tick = await asyncio.wait_for(rig.phone.tick(LEASE_ID, 1), 1.0)
     health = await asyncio.wait_for(rig.phone.health(), 1.0)
     assert sig and tick.body.kind is ReceiptKind.TICK and health.open_lease_id == LEASE_ID
     assert not shot.done()

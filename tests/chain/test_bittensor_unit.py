@@ -257,10 +257,35 @@ def test_chain_from_settings_picks_the_implementation() -> None:
     assert isinstance(remote, RemoteFakeChain)
     local = chain_from_settings(load_settings(network="local", chain_endpoint="ws://127.0.0.1:9944"))
     assert isinstance(local, BittensorChain) and local.network == "local" and local.endpoint == "ws://127.0.0.1:9944"
-    assert local._shield is False
     finney = chain_from_settings(load_settings(network="finney", gateway={"rails": ["card"]}))
-    assert isinstance(finney, BittensorChain) and finney._shield is True
+    assert isinstance(finney, BittensorChain) and finney.network == "finney"
     with pytest.raises(ValueError):
         chain_from_settings(load_settings(network="mock", chain_endpoint="ws://127.0.0.1:9944"))
     with pytest.raises(ValueError):
         BittensorChain.from_settings(load_settings(network="mock"))
+    with pytest.raises(ValueError, match="explicit chain_endpoint"):  # BT_CHAIN_ENDPOINT may name a public node
+        BittensorChain.from_settings(load_settings(network="local"))
+
+
+@pytest.mark.parametrize(("network", "genesis", "shielded"), [
+    ("local", LOCAL_GENESIS, False),  # a localnet: the shield's era is too short for fast blocks
+    ("local", FINNEY_GENESIS, True),  # a "local" endpoint that is really a Finney node: never unshielded
+    ("finney", FINNEY_GENESIS, True),
+])
+async def test_mev_shielding_is_decided_by_the_chain_on_connect(network: str, genesis: str, shielded: bool) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def execute(intent: Any, signer: Any, **kwargs: Any) -> ExtrinsicResult:
+        calls.append(kwargs)
+        return ExtrinsicResult(success=True, message="Success", extrinsic_id="5-0001")
+
+    async def connect() -> None:
+        return None
+
+    client = _client("ws://127.0.0.1:9944", genesis=genesis)
+    client.connect, client.execute = connect, execute
+    chain = BittensorChain(network, "ws://127.0.0.1:9944", client=client)
+    assert chain._shield is None  # not decided by the label
+    await chain.connect()
+    await chain.stake_burn(2, 1_000_000, bundle("owner"), hotkey_ss58=bundle("owner").coldkey_ss58)
+    assert calls[-1]["shielded"] is shielded

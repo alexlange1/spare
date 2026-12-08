@@ -1,8 +1,10 @@
 """Assembly of the validator process: one object that owns the store, the chain, every checker and the HTTP app.
 
-:meth:`ValidatorService.start` refuses to run with the simulation trust root on a chain whose genesis is
+:meth:`ValidatorService.start` refuses a chain that is not the configured network's
+(:func:`~spare.config.check_chain_matches_network`) and the simulation trust root on a chain whose genesis is
 Finney's or testnet's (``TrustAnchors.from_settings`` raises), opens the store and builds the components.
-:meth:`ValidatorService.run` runs every loop in one task group until the stop event is set, then
+:meth:`ValidatorService.run` runs every loop in one task group until the stop event is set, each under a
+:class:`~spare.validator.loops.LoopSupervisor` that restarts a loop that fails (readiness reports such loops), then
 :meth:`ValidatorService.close` shuts everything down. All state that matters lives in the store, so a restart
 resumes from the chain cursor without double counting anything.
 """
@@ -13,7 +15,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -28,7 +30,7 @@ from ..attestation.status import StatusListClient
 from ..chain import chain_from_settings
 from ..chain.adapter import ChainAdapter, ChainError
 from ..chain.keys import KeyBundle, bundle_from_spec
-from ..config import Settings
+from ..config import NetworkMismatch, Settings, check_chain_matches_network
 from ..net.btauth import InMemoryNonceStore
 from ..protocol.status import ValidatorStatus
 from .bundles import BundleService
@@ -37,7 +39,7 @@ from .devicesets import DeviceSetResolver
 from .gateway_client import GatewayClient
 from .hidden_jobs import HiddenJobRunner, HiddenJobSettings
 from .ledger_check import LedgerChecker, LedgerCheckSettings
-from .loops import run_periodic
+from .loops import LoopSupervisor, run_periodic
 from .probe_server import ProbeHub
 from .probes import Prober
 from .runner import WeightRunner
@@ -92,6 +94,7 @@ class ValidatorService:
         self.signer = self.options.signer or signer_from_settings(settings)
         self.state_dir = self.options.state_dir or settings.state_dir("validator")
         self.store = ValidatorStore(self.state_dir / STORE_FILE)
+        self.loops: LoopSupervisor | None = None
         self._started = False
 
     @property
@@ -105,9 +108,10 @@ class ValidatorService:
         await self.chain.connect()
         genesis = await self.chain.genesis_hash()
         try:
+            check_chain_matches_network(self.settings.network, genesis)
             anchors = TrustAnchors.from_settings(self.settings, genesis,
                                                  sim_root_spki_sha256=self.options.sim_root_spki_sha256)
-        except TrustAnchorError as exc:
+        except (NetworkMismatch, TrustAnchorError) as exc:
             await self.chain.close()
             raise ValidatorStartupError(str(exc)) from exc
         block_s = await self.chain.block_time_s()
@@ -127,7 +131,7 @@ class ValidatorService:
         self.bundles = BundleService(
             self.store, self.chain, config=self.config, status=self.status_list,
             device_ttl_ms=int(DEVICE_TTL_PERIODS * timing.attest_period_blocks * block_s * 1000))
-        self.hub = ProbeHub(validator_hotkey=self.hotkey, netuid=settings.netuid, on_bundle=self.bundles.submit,
+        self.hub = ProbeHub(signer=self.signer, netuid=settings.netuid, on_bundle=self.bundles.submit,
                             on_announce=self.bundles.announce, on_gone=self.bundles.gone, ping_s=timing.hub_ping_s)
         self.devicesets = DeviceSetResolver(self.store, attest_period_blocks=timing.attest_period_blocks)
         self.prober = Prober(self.store, self.hub, self.gateway, self.metagraph, signer=self.signer,
@@ -193,7 +197,9 @@ class ValidatorService:
         return await self.runner.status()
 
     async def ready(self) -> dict[str, bool]:
-        return {"chain": await self.watcher.caught_up(), "gateway": self.ledger.gateway_reachable}
+        """Chain scan caught up, gateway reachable, and no loop waiting to be restarted after a crash."""
+        return {"chain": await self.watcher.caught_up(), "gateway": self.ledger.gateway_reachable,
+                "loops": self.loops is None or not self.loops.down}
 
     async def advertise(self) -> None:
         """Publish the probe endpoint (``validator.public_url``) as this hotkey's axon if it changed."""
@@ -217,7 +223,7 @@ class ValidatorService:
     # ------------------------------------------------------------------ running
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Run every loop until ``stop`` is set."""
+        """Run every loop until ``stop`` is set (each restarted after a crash, :class:`LoopSupervisor`)."""
         if not self._started:
             raise RuntimeError("start() the validator first")
         timing = self.timing
@@ -226,22 +232,25 @@ class ValidatorService:
             await self.advertise()
         except (ChainError, OSError, ValueError) as exc:
             logger.warning("probe endpoint not advertised: %s", exc)
+        loops: dict[str, Callable[[], Awaitable[object]]] = {
+            "chainwatch": lambda: self.watcher.run(stop, interval_s=block_s),
+            "bundles": lambda: self.bundles.run(stop, interval_s=max(1.0, block_s * 2)),
+            "status-list": lambda: run_periodic("status-list", stop, STATUS_LIST_REFRESH_S,
+                                                self.bundles.refresh_status_list),
+            "relay-bundles": lambda: run_periodic("relay-bundles", stop, RELAY_BUNDLES_S,
+                                                  lambda: self.bundles.fetch_relay(self.gateway)),
+            "probes": lambda: run_periodic("probes", stop, timing.probe_interval_s, self.prober.probe_all),
+            "hidden-jobs": lambda: self.hidden_jobs.run(stop),
+            "ledger": lambda: run_periodic("ledger", stop, max(1.0, timing.ledger_period_s / 4),
+                                           self.ledger.check_once),
+            "weights": lambda: run_periodic("weights", stop, max(1.0, block_s * 4), self.runner.maybe_set_weights),
+        }
+        if self.options.serve_http:
+            loops["http"] = lambda: self._serve_http(stop)
+        self.loops = LoopSupervisor(stop)
         async with asyncio.TaskGroup() as group:
-            group.create_task(self.watcher.run(stop, interval_s=block_s), name="chainwatch")
-            group.create_task(self.bundles.run(stop, interval_s=max(1.0, block_s * 2)), name="bundles")
-            group.create_task(run_periodic("status-list", stop, STATUS_LIST_REFRESH_S,
-                                           self.bundles.refresh_status_list), name="status-list")
-            group.create_task(run_periodic("relay-bundles", stop, RELAY_BUNDLES_S,
-                                           lambda: self.bundles.fetch_relay(self.gateway)), name="relay-bundles")
-            group.create_task(run_periodic("probes", stop, timing.probe_interval_s, self.prober.probe_all),
-                              name="probes")
-            group.create_task(self.hidden_jobs.run(stop), name="hidden-jobs")
-            group.create_task(run_periodic("ledger", stop, max(1.0, timing.ledger_period_s / 4),
-                                           self.ledger.check_once), name="ledger")
-            group.create_task(run_periodic("weights", stop, max(1.0, block_s * 4), self.runner.maybe_set_weights),
-                              name="weights")
-            if self.options.serve_http:
-                group.create_task(self._serve_http(stop), name="http")
+            for name, loop in loops.items():
+                group.create_task(self.loops.run(name, loop), name=name)
 
     async def _serve_http(self, stop: asyncio.Event) -> None:
         host, port = parse_listen(self.settings.validator.listen)

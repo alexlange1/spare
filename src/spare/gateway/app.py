@@ -1,7 +1,8 @@
 """Builds the gateway: :func:`create_app` wires every service into one FastAPI app (ARCHITECTURE §7).
 
-The lifespan connects the chain, opens the database, pins the attestation trust anchors to the connected
-chain's genesis, loads the status list, recovers open leases, starts the background loops (lease timers,
+The lifespan connects the chain, refuses a chain that is not the configured network's
+(:func:`~spare.config.check_chain_matches_network`), opens the database, pins the attestation trust anchors to the
+connected chain's genesis, loads the status list, recovers open leases, starts the background loops (lease timers,
 ledger writer, buyback burns, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
 hub pings, heartbeat) and enters the MCP session manager. Shutdown closes host sockets (leases survive for
 the reconnect grace and are recovered on the next start), stops every loop and closes the database.
@@ -9,6 +10,9 @@ the reconnect grace and are recovered on the next start), stops every loop and c
 Without a status list no bundle can be verified, so a failed first fetch is retried within seconds (backing off
 to :data:`STATUS_LIST_RETRY_MAX_S`), ``/readyz`` reports ``status_list`` false meanwhile, and every new list
 verifies the bundles that waited for it.
+
+Request bodies are capped at :data:`MAX_BODY_BYTES` (renter bodies are a few KiB at most; the Stripe webhook has
+its own cap), so a large upload is refused before it is read in full, parsed or authenticated.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from ..attestation.roots import TrustAnchors
 from ..attestation.status import StatusList, StatusListClient
 from ..chain import chain_from_settings
 from ..chain.adapter import ChainAdapter, ChainError
-from ..config import Settings
+from ..config import NetworkMismatch, Settings, check_chain_matches_network
 from ..net.btauth import InMemoryNonceStore
 from ..obs import ops_router
 from ..protocol.hub import HUB_PATH
@@ -64,6 +68,7 @@ STATUS_LIST_REFRESH_S = 3600.0
 STATUS_LIST_RETRY_MIN_S = 5.0  # while there is no status list at all
 STATUS_LIST_RETRY_MAX_S = 300.0
 SHUTDOWN_GRACE_S = 3.0
+MAX_BODY_BYTES = 64 * 1024  # every renter, relay and MCP request body; the largest field is type_text (2000 chars)
 
 
 def create_app(
@@ -109,14 +114,14 @@ def create_app(
         finally:
             await _shutdown(gw, manage_chain)
 
-    app = FastAPI(title="Spare gateway", version="1", lifespan=lifespan)
+    app = FastAPI(title="Spare gateway", version="1", lifespan=lifespan, max_body_size=MAX_BODY_BYTES)
     app.state.gateway = gw
     install_error_handlers(app)
     app.include_router(ops_router(ready=lambda: _readiness(gw)))
     app.include_router(renter_router(gw))
     app.include_router(relay_router(owner_hotkey=keys.owner_hotkey, registry=gw.registry, hub=gw.hub,
                                     allowed=gw.relay_allowed, nonce_wait_s=2 * settings.timing.probe_timeout_s,
-                                    nonce_store=gw.nonce_store))
+                                    probe_interval_s=settings.timing.probe_interval_s, nonce_store=gw.nonce_store))
     app.include_router(ledger_router(gw.ledger, gw.db))
 
     @app.get("/v1/network/stats", response_model=NetworkStats, tags=["public"])
@@ -182,8 +187,13 @@ def _status_list(client: StatusListClient | None) -> StatusList | None:
 async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | None, manage_chain: bool) -> None:
     if manage_chain:
         await gw.chain.connect()
-    await gw.db.open()
     genesis = await gw.chain.genesis_hash()
+    try:
+        check_chain_matches_network(gw.settings.network, genesis)
+    except NetworkMismatch as exc:
+        log.error("gateway refuses the chain: %s", exc, extra={"event": "startup_failed"})
+        raise
+    await gw.db.open()
     trusted = anchors if anchors is not None else TrustAnchors.from_settings(gw.settings, genesis,
                                                                              sim_root_spki_sha256=sim_root)
     gw.registry.configure(VerifierConfig.from_settings(gw.settings, trusted))

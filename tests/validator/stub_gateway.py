@@ -348,7 +348,7 @@ class StubGateway:
         while True:
             await asyncio.sleep(self.receipt_interval_ms / 1000 * 0.8)
             try:
-                state.receipts.append(await state.phone.phone.tick(state.lease.lease_id))
+                state.receipts.append(await state.phone.phone.tick(state.lease.lease_id, len(state.receipts)))
             except Exception:  # the session is gone (reboot, failure): the lease will end without more ticks
                 return
 

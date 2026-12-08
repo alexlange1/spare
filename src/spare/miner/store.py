@@ -7,8 +7,8 @@ write is an idempotent upsert on a natural key, so replaying an operation after 
   ``open`` while the phone session runs, ``ended`` once the host ended it but the gateway has not yet
   acknowledged the ``LeaseEnded``). The row is deleted when the lease has ended and its outbox is empty.
 * ``outbox``: ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` messages in creation order, keyed by
-  ``(lease_id, kind, seq)``. Rows are deleted once the gateway acknowledged them (see
-  :mod:`spare.miner.hub_client`).
+  ``(lease_id, kind, seq)``. The row id goes out as the message's ``outbox_id``, and a row is deleted only once the
+  gateway acknowledged it with ``Ack`` (see :mod:`spare.miner.hub_client`).
 * ``device_set_commits``: the ``sd1`` commitment written for each attestation period, so a restarted host does
   not commit twice.
 """

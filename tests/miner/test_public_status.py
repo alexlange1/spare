@@ -21,6 +21,7 @@ from spare.miner.store import MinerStore
 from spare.net.btauth import BtAuth
 from spare.protocol.attest import AttestationBundle, NonceRequest, NonceResponse
 from spare.protocol.common import b64d, new_nonce_hex
+from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL
 
 from .helpers import (
     HOST_INFO,
@@ -102,6 +103,33 @@ async def test_public_nonce(public: tuple[httpx.AsyncClient, Fleet, Attestor]) -
     assert response.status_code == 404
 
 
+async def test_public_nonces_are_budgeted_and_bodies_capped(net: Net) -> None:
+    """SEC-6: a validator beyond its nonce budget for a phone gets 429 without the phone being asked. SEC-2: a body
+    over 4 KiB is refused (413) before it is read in full, parsed or authenticated."""
+    chain, netuid = net
+    fleet = Fleet(sim_phones(None, 1), miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, probe_interval_s=600)
+    await fleet.start()
+    try:
+        app = create_public_app(miner_hotkey=MINER.hotkey_ss58, fleet=fleet, bundles=None,
+                                permits=PermitCache(chain, netuid))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://miner") as client:
+            pub = fleet.phones[0].device_pub
+            assert pub is not None
+            codes = []
+            for _ in range(10):
+                req = NonceRequest(device_pub=pub, nonce=new_nonce_hex(), validator_hotkey=VALIDATOR_A.hotkey_ss58)
+                response = await client.post("/v1/nonce", content=req.model_dump_json(), auth=auth(),
+                                             headers={"content-type": "application/json"})
+                codes.append(response.status_code)
+            assert codes == [200] * NONCES_PER_PROBE_INTERVAL + [429] * (10 - NONCES_PER_PROBE_INTERVAL)
+            big = b'{"pad": "' + b"x" * 8192 + b'"}'
+            response = await client.post("/v1/nonce", content=big, headers={"content-type": "application/json"})
+            assert response.status_code == 413  # not 401 or 422: refused before anything looked at it
+            assert (await client.get("/v1/bundles", auth=auth())).status_code == 404  # plaintext_bundles off
+    finally:
+        await fleet.close()
+
+
 async def test_host_serves_status_and_advertises_public_endpoint(tmp_path: Path, net: Net,
                                                                  gateway: FakeGateway) -> None:
     chain, netuid = net
@@ -135,7 +163,8 @@ async def test_host_serves_status_and_advertises_public_endpoint(tmp_path: Path,
         async with httpx.AsyncClient(base_url=base) as client:
             assert (await client.get("/healthz")).status_code == 200
             ready = await client.get("/readyz")
-            assert ready.status_code == 200 and ready.json()["checks"] == {"chain": True, "hub": True, "phones": True}
+            assert ready.status_code == 200 and ready.json()["checks"] == {"chain": True, "hub": True, "phones": True,
+                                                                          "attest": True}
             status = (await client.get("/v1/status")).json()
             assert status["miner_hotkey"] == MINER.hotkey_ss58 and len(status["phones"]) == 2
             assert status["links"][0]["name"] == "hub" and status["links"][0]["state"] == "connected"

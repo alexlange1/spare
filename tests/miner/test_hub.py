@@ -287,3 +287,97 @@ async def test_receiver_from_trust_resolver(tmp_path: Path, net: Net, gateway: F
     async with h:
         await h.hub.wait_connected(10)
     assert gateway.received.callers == [MINER.hotkey_ss58]
+
+
+async def test_outbox_rows_wait_for_the_gateways_ack(host: MinerHost, gateway: FakeGateway) -> None:
+    """PB-8, ROB-9: the gateway has every message long before it acknowledges it (a pong would have deleted them);
+    the host deletes a row only on Ack, and replays what was not acknowledged after reconnecting."""
+    gateway.ack_outbox = False
+    host.hub._ack_timeout_s = 1.0  # the gateway does not acknowledge: the link is dropped and replayed
+    start = await gateway.start_lease(pubs(host)[0])
+    await gateway.wait_for(ReceiptPush, lambda m: m.lease_id == start.lease_id, count=3)
+    pending = await host.store.pending(limit=100)
+    assert {e.kind.value for e in pending} >= {"lease_ready", "receipt"}  # all sent, none forgotten
+    assert all(m.outbox_id is not None for m in gateway.of_type(ReceiptPush))
+    gateway.ack_outbox = True
+    await gateway.wait_hellos(2, within=10)  # no Ack in time: the host reconnected ...
+    await gateway.send(LeaseStop(lease_id=start.lease_id, reason=EndReason.RELEASED))
+    await gateway.wait_for(LeaseEnded)
+    await outbox_empty(host)  # ... replayed, and dropped each row once it was acknowledged
+    seqs = sorted({m.receipt.body.seq for m in gateway.receipts(start.lease_id)})
+    assert seqs == list(range(1, len(seqs) + 1))
+
+
+class SlowStartPhone(SimPhone):
+    """A phone whose user creation takes ``delay_s`` (a slow phone, or a start queued behind an attestation)."""
+
+    delay_s = 0.0
+
+    async def start_session(self, lease_id: str, gateway_nonce: str, miner_hotkey: str):  # noqa: ANN201
+        await asyncio.sleep(self.delay_s)
+        return await super().start_session(lease_id, gateway_nonce, miner_hotkey)
+
+
+async def test_a_stop_during_a_slow_start_ends_the_session(tmp_path: Path, net: Net, gateway: FakeGateway) -> None:
+    """PB-3: the gateway gave up while the phone was still starting the session; the session the phone then started
+    is ended at once, the gateway gets LeaseFailed (never LeaseReady) and the phone is free again."""
+    chain, netuid = net
+    (plain,) = sim_phones(None, 1)
+    phone = SlowStartPhone(plain.agent)
+    phone.delay_s = 0.5
+    h = make_host(tmp_path / "miner", chain, netuid, gateway.url, [phone])
+    await h.start()
+    try:
+        await h.hub.wait_connected(10)
+        start = await gateway.start_lease(pubs(h)[0])
+        await asyncio.sleep(0.1)  # the phone is creating the user
+        await gateway.send(LeaseStop(lease_id=start.lease_id, reason=EndReason.PROVISIONING_FAILED))
+        (failed,) = await gateway.wait_for(LeaseFailed)
+        assert failed.lease_id == start.lease_id and "stopped" in failed.error
+        assert gateway.of_type(LeaseReady) == [] and not h.sessions.is_open(start.lease_id)
+        assert phone.agent.open_lease_id is None and h.fleet.phones[0].lease_id is None
+        phone.delay_s = 0.0
+        again = await gateway.start_lease(pubs(h)[0])
+        await gateway.wait_for(LeaseReady, lambda m: m.lease_id == again.lease_id)
+    finally:
+        await h.stop()
+
+
+class LostAnswerPhone(SimPhone):
+    """While ``losing``, the phone signs ticks but their answers are lost on the way back."""
+
+    losing = False
+    lost = 0
+
+    async def tick(self, lease_id: str, seq: int):  # noqa: ANN201
+        receipt = await super().tick(lease_id, seq)
+        if self.losing:
+            self.lost += 1
+            raise TimeoutError("answer lost after the phone signed")
+        return receipt
+
+
+async def test_a_tick_whose_answer_was_lost_is_fetched_before_the_end(tmp_path: Path, net: Net,
+                                                                     gateway: FakeGateway) -> None:
+    """PB-2, ROB-8: the phone signed a tick the host never got. Asking again gets the same receipt (no gap), also
+    when the lease is stopped before the next tick: the END receipt then follows the fetched tick."""
+    chain, netuid = net
+    (plain,) = sim_phones(None, 1)
+    phone = LostAnswerPhone(plain.agent)
+    h = make_host(tmp_path / "miner", chain, netuid, gateway.url, [phone])
+    await h.start()
+    try:
+        await h.hub.wait_connected(10)
+        start = await gateway.start_lease(pubs(h)[0])
+        await gateway.wait_for(ReceiptPush, lambda m: m.lease_id == start.lease_id, count=2)
+        phone.losing = True
+        await until(lambda: phone.lost >= 1)
+        await asyncio.sleep(0.1)  # the retries of this tick have run out; the next tick is not due yet
+        phone.losing = False
+        await gateway.send(LeaseStop(lease_id=start.lease_id, reason=EndReason.RELEASED))
+        (ended,) = await gateway.wait_for(LeaseEnded)
+        assert ended.end_receipt is not None
+        seqs = sorted({m.receipt.body.seq for m in gateway.receipts(start.lease_id)})
+        assert seqs == list(range(1, ended.end_receipt.body.seq))  # every tick up to the END receipt
+    finally:
+        await h.stop()

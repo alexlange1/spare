@@ -43,6 +43,7 @@ log = logging.getLogger(__name__)
 PROTOCOL = _http_auth.PROTOCOL
 DEFAULT_MAX_AGE_S = _http_auth.DEFAULT_MAX_AGE
 DEFAULT_ALLOWED_SKEW_S = _http_auth.DEFAULT_ALLOWED_SKEW
+NONCE_HEADER = _http_auth.HEADER_NONCE  # the signer's fresh nanosecond nonce (decimal)
 AUTH_HEADERS = (
     _http_auth.HEADER_VERSION,
     _http_auth.HEADER_HOTKEY,
@@ -394,6 +395,7 @@ __all__ = [
     "BtAuthError",
     "Forbidden",
     "InMemoryNonceStore",
+    "NONCE_HEADER",
     "NonceStore",
     "Unauthenticated",
     "authenticate_websocket",

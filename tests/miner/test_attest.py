@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from spare.attestation.bundle import verify_bundle
 from spare.attestation.status import StatusList
+from spare.chain.adapter import TxResult
 from spare.chain.fake import FakeChain
+from spare.config import FINNEY_GENESIS, Network, NetworkMismatch
 from spare.crypto.merkle import sorted_ascii_root
 from spare.miner.attest import Attestor
 from spare.miner.fleet import Fleet
@@ -201,3 +207,78 @@ async def test_period_zero_anchors_at_block_one_and_verifies(tmp_path: Path) -> 
     finally:
         await fleet.close()
         await chain.close()
+
+
+async def test_a_refused_commitment_is_retried_within_the_period(tmp_path: Path, net: Net) -> None:
+    """ROB-19: a transient pool refusal (another transaction of the hotkey raced the commitment) is retried; only a
+    refusal retrying cannot fix gives the period up (test_unregistered_miner_commit_is_rejected)."""
+    chain, netuid = net
+    fleet = Fleet(sim_phones(None, 1), miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO)
+    await fleet.start()
+    original = chain.commit
+    attempts: list[str] = []
+
+    async def racing(net_id: int, data: str, signer: Any) -> TxResult:
+        attempts.append(data)
+        if len(attempts) == 1:
+            return TxResult(False, message="Priority is too low")
+        return await original(net_id, data, signer)
+
+    chain.commit = racing  # type: ignore[method-assign]
+
+    async def publish(bundle: AttestationBundle) -> None:
+        return None
+
+    async with MinerStore(tmp_path / "s.sqlite3") as store:
+        attestor = Attestor(chain, fleet, store, signer=MINER, netuid=netuid, attest_period_blocks=APB,
+                            publish=publish)
+        period = await chain.current_block() // APB
+        await attestor.run_period(period)
+        assert len(attempts) == 2 and await store.commit_for(period) is not None
+        view = await chain.get_commitment(netuid, MINER.hotkey_ss58)
+        assert view is not None and parse_device_set_payload(view.data) is not None
+    await fleet.close()
+
+
+async def test_attestation_survives_a_failing_store_and_readiness_shows_it(tmp_path: Path, net: Net,
+                                                                          gateway: FakeGateway) -> None:
+    """ROB-13: a store error (a full disk) in one period must not end attestation for the life of the host, and
+    while attestation is stuck the host is not ready."""
+    chain, netuid = net
+    host = make_host(tmp_path / "miner", chain, netuid, gateway.url, sim_phones(None, 1))
+    original = host.store.commit_for
+    broken = True
+
+    async def full_disk(period: int) -> tuple[str, int | None] | None:
+        if broken:
+            raise sqlite3.OperationalError("database or disk is full")
+        return await original(period)
+
+    host.store.commit_for = full_disk  # type: ignore[method-assign]
+    await host.start()
+    try:
+        first = await chain.current_block() // APB
+        await chain.wait_for_block((first + 2) * APB + 1, 20)  # two periods without a finished attestation
+        assert not (await host.ready())["attest"]
+        broken = False
+        await host.attestor.wait_period(first + 2, 60)  # the loop recovered on its own
+        assert (await host.ready())["attest"]
+    finally:
+        await host.stop()
+
+
+async def test_the_host_refuses_a_chain_of_another_network(tmp_path: Path, net: Net, gateway: FakeGateway) -> None:
+    """SEC-4: a host labelled finney on another chain, or a dev host on Finney's chain, refuses to start."""
+    chain, netuid = net
+    finney = make_host(tmp_path / "a", chain, netuid, gateway.url, sim_phones(None, 1), network=Network.FINNEY)
+    with pytest.raises(NetworkMismatch, match="expects genesis"):
+        await finney.start()
+
+    async def public_genesis() -> str:
+        return FINNEY_GENESIS
+
+    chain.genesis_hash = public_genesis  # type: ignore[method-assign]
+    dev = make_host(tmp_path / "b", chain, netuid, gateway.url, sim_phones(None, 1))
+    with pytest.raises(NetworkMismatch, match="dev network"):
+        await dev.start()
+    assert not (tmp_path / "a" / "miner.sqlite3").exists() and not (tmp_path / "b" / "miner.sqlite3").exists()

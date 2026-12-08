@@ -8,10 +8,11 @@ not know are ended on the phone; buffered messages of leases the gateway dropped
 outbox, re-sends its current bundles and serves gateway commands.
 
 Outbox delivery: ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` are written to SQLite before they are sent.
-The sender drains the outbox in creation order and, after each batch, sends a WebSocket ping; the matching pong
-proves the gateway's end received every frame before it (TCP and WebSocket keep order), so the batch is deleted.
-A batch without a pong stays buffered and is replayed after the next ``Welcome``; the gateway dedupes on
-``(lease_id, seq)``.
+The sender drains the outbox in creation order, in batches, each message carrying its outbox row as ``outbox_id``.
+The gateway answers ``Ack`` with the ids once their effect is committed to its database; only acknowledged rows are
+deleted. A batch not acknowledged within ``ack_timeout_s`` drops the link, and everything still buffered is
+replayed after the next ``Welcome`` (the gateway dedupes on ``(lease_id, seq)``). WebSocket pings only check that
+the gateway is alive: a pong says the frames arrived, not that they were stored.
 
 Clock: each ``Ping`` gives a gateway-clock sample (``t_ms`` plus half the WebSocket round trip), and ``Welcome``
 one from the Hello/Welcome round trip; :class:`~spare.miner.clock.GatewayClock` keeps the median of five.
@@ -22,10 +23,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 from websockets.asyncio.client import ClientConnection
 
 from ..chain.keys import KeyBundle
@@ -33,16 +35,20 @@ from ..protocol.attest import AttestationBundle
 from ..protocol.devices import DeviceAnnouncement
 from ..protocol.hub import (
     HUB_PATH,
+    Ack,
     ActionCommand,
     BundlePush,
     DeviceUpdate,
     GatewayMessage,
     Hello,
+    LeaseEnded,
     LeaseExpiry,
+    LeaseReady,
     LeaseStart,
     LeaseStop,
     Ping,
     Pong,
+    ReceiptPush,
     SignNonce,
     StreamControl,
     Welcome,
@@ -58,6 +64,8 @@ from .store import MinerStore, OutboxEntry
 log = logging.getLogger(__name__)
 
 _GATEWAY_MESSAGE: TypeAdapter[GatewayMessage] = TypeAdapter(GatewayMessage)
+_OUTBOX_MESSAGE: TypeAdapter[LeaseReady | ReceiptPush | LeaseEnded] = TypeAdapter(
+    Annotated[LeaseReady | ReceiptPush | LeaseEnded, Field(discriminator="type")])
 TRUST_PATH = "/v1/trust"
 OUTBOX_BATCH = 64
 
@@ -99,13 +107,14 @@ class HubClient(WsLink):
                  bundles: Callable[[], list[AttestationBundle]], host_version: str, boot_ms: int,
                  nonce_timeout_s: float = 5.0, ack_timeout_s: float = 10.0, backoff: Backoff | None = None,
                  trust_resolver: Callable[[], Awaitable[str]] | None = None,
-                 metrics: MinerMetrics | None = None) -> None:
+                 metrics: MinerMetrics | None = None, plaintext_bundles: bool = True) -> None:
         receiver: str | Callable[[], Awaitable[str]]
         if gateway_hotkey:
             receiver = gateway_hotkey
         else:
             receiver = trust_resolver or (lambda: fetch_gateway_hotkey(gateway_url))
-        super().__init__("hub", hub_url(gateway_url), signer=signer, receiver=receiver, backoff=backoff)
+        super().__init__("hub", hub_url(gateway_url), signer=signer, receiver=receiver, backoff=backoff,
+                         plaintext_bundles=plaintext_bundles)
         self._hotkey = signer.hotkey_ss58
         self._fleet = fleet
         self._sessions = sessions
@@ -118,6 +127,8 @@ class HubClient(WsLink):
         self._ack_timeout_s = ack_timeout_s
         self._metrics = metrics or MinerMetrics()
         self._outbox_event = asyncio.Event()
+        self._unacked: set[int] = set()  # outbox ids of the batch in flight that the gateway has not acknowledged
+        self._acked = asyncio.Event()
         self._welcome: Welcome | None = None
         self._handlers = TaskSet("hub")
         sessions.set_sink(self)
@@ -147,6 +158,7 @@ class HubClient(WsLink):
         self._clock.observe(welcome.server_time_ms, self._clock.host_ms() - sent_ms)
         self._metrics.clock_offset.set(self._clock.offset_ms)
         self._welcome = welcome
+        self._unacked = set()
         self._sessions.set_receipt_interval(welcome.receipt_interval_ms)
         self._sessions.set_expiry_grace(welcome.lease_reconnect_grace_ms)
         dropped = await self._sessions.reconcile(set(welcome.open_leases))
@@ -167,8 +179,9 @@ class HubClient(WsLink):
         for ann in self._fleet.announcements():
             if before.get(ann.device_pub) != ann:
                 await self._send_text(ws, DeviceUpdate(device=ann))
-        for bundle in self._bundles():
-            await self._send_text(ws, BundlePush(bundle=bundle))
+        if self.carries_bundles:
+            for bundle in self._bundles():
+                await self._send_text(ws, BundlePush(bundle=bundle))
 
     async def _read_loop(self, ws: ClientConnection) -> None:
         async for raw in ws:
@@ -200,6 +213,9 @@ class HubClient(WsLink):
                 self._handlers.spawn(self._sign(msg), name=f"nonce-{msg.req_id}")
             case StreamControl():
                 await self._sessions.handle_stream(msg)
+            case Ack():
+                self._unacked.difference_update(msg.outbox_ids)
+                self._acked.set()
             case Welcome():
                 log.warning("unexpected second welcome ignored", extra={"event": "hub_bad_message"})
 
@@ -225,7 +241,7 @@ class HubClient(WsLink):
     # ------------------------------------------------------------------ outbox
 
     async def _drain_outbox(self, ws: ClientConnection) -> None:
-        """Send buffered messages in order; delete them once a ping after them was answered."""
+        """Send buffered messages in order; delete them once the gateway acknowledged them."""
         while True:
             self._outbox_event.clear()
             entries = await self._store.pending(limit=OUTBOX_BATCH)
@@ -236,16 +252,20 @@ class HubClient(WsLink):
             await self._send_batch(ws, entries)
 
     async def _send_batch(self, ws: ClientConnection, entries: list[OutboxEntry]) -> None:
+        ids = [e.id for e in entries]
+        self._unacked = set(ids)
         for entry in entries:
+            message = _OUTBOX_MESSAGE.validate_json(entry.payload).model_copy(update={"outbox_id": entry.id})
             async with self._send_lock:
-                await ws.send(entry.payload)
-        pong = await ws.ping()
+                await ws.send(message.model_dump_json())
         try:
             async with asyncio.timeout(self._ack_timeout_s):
-                await pong
+                while self._unacked:
+                    self._acked.clear()
+                    await self._acked.wait()
         except TimeoutError:
             raise LinkError("the gateway did not acknowledge buffered messages") from None
-        done = await self._store.ack([e.id for e in entries])
+        done = await self._store.ack(ids)
         self._metrics.outbox_acked.inc(len(entries))
         self._metrics.outbox.set(await self._store.outbox_size())
         if done:

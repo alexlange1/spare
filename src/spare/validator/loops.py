@@ -1,4 +1,4 @@
-"""Small asyncio helpers shared by the validator's background loops."""
+"""Small asyncio helpers shared by the validator's background loops, and the supervisor that keeps them running."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import logging
 from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
+
+RESTART_MIN_S = 1.0
+RESTART_MAX_S = 60.0
 
 
 async def sleep_or_stop(stop: asyncio.Event, seconds: float) -> bool:
@@ -37,3 +40,31 @@ async def run_periodic(name: str, stop: asyncio.Event, interval_s: float | Calla
         delay = interval_s() if callable(interval_s) else interval_s
         if await sleep_or_stop(stop, delay):
             return
+
+
+class LoopSupervisor:
+    """Runs the validator's long-lived loops until ``stop``: a loop that raises is logged and started again after a
+    backoff (1 s doubling to 60 s), so one unexpected error (a locked database, a changed event layout) never ends
+    the process. :attr:`down` names the loops waiting to be restarted (readiness)."""
+
+    def __init__(self, stop: asyncio.Event) -> None:
+        self._stop = stop
+        self.down: set[str] = set()
+
+    async def run(self, name: str, loop: Callable[[], Awaitable[object]]) -> None:
+        """Run ``loop()`` until it returns or ``stop`` is set, restarting it after a failure."""
+        delay = RESTART_MIN_S
+        while not self._stop.is_set():
+            try:
+                await loop()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.down.add(name)
+                logger.exception("%s loop crashed, restarting in %.0f s", name, delay,
+                                 extra={"event": "loop_crashed", "loop": name})
+            if await sleep_or_stop(self._stop, delay):
+                return
+            self.down.discard(name)
+            delay = min(RESTART_MAX_S, 2 * delay)

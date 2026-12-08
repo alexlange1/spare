@@ -14,9 +14,11 @@ Mapping of the contract onto the SDK (verified against the installed source and 
   previous one, and so on until ``from_block``. That is one state read per commitment, exact except that
   two writes in one block show only the last (as chain state does). Pruned state raises
   ``StateUnavailable``; configure ``archive_endpoints`` to read further back.
-* ``stake_burn`` — ``StakeBurn`` (``add_stake_burn``), MEV-shielded unless ``shielded=False`` or the adapter was
-  built with ``shield_transactions=False`` (the default on localnet, where the SDK's 8-block shield era is
-  anchored at a finalized head that trails by 5-8 fast blocks and the pool rejects the carrier).
+* ``stake_burn`` — ``StakeBurn`` (``add_stake_burn``), MEV-shielded unless ``shielded=False`` or the adapter
+  turned shielding off. By default the adapter decides on :meth:`BittensorChain.connect`, from the chain itself:
+  off only for the ``local`` network on a chain whose genesis is not Finney's or testnet's (a localnet, where the
+  SDK's 8-block shield era is anchored at a finalized head that trails by 5-8 fast blocks and the pool rejects the
+  carrier), on everywhere else.
 * ``buyback_events`` — ``AddStakeBurn`` and ``GammaMinted`` events per block (see :mod:`spare.chain.events`).
 * ``emission_snapshot`` — ``SubnetAlphaOutEmission`` × tempo × the miner slot of the subnet's emission
   weights, plus the EMA price ``SubnetMovingPrice``.
@@ -174,7 +176,7 @@ class BittensorChain:
         *,
         archive_endpoints: list[str] | None = None,
         wait_for_finalization: bool = False,
-        shield_transactions: bool = True,
+        shield_transactions: bool | None = None,
         scan_concurrency: int = DEFAULT_SCAN_CONCURRENCY,
         client: bt.Client | None = None,
     ) -> None:
@@ -182,7 +184,8 @@ class BittensorChain:
         network name or ``ws(s)://`` URL. ``archive_endpoints`` (default: none, i.e. pinned to ``endpoint``)
         serve reads of pruned state. Transactions return once included, or once finalized with
         ``wait_for_finalization``. ``shield_transactions=False`` sends ``stake_burn`` in the clear even when
-        the caller asks for MEV shielding (for fast-block dev chains, see the module docstring)."""
+        the caller asks for MEV shielding; None (the default) decides on :meth:`connect` from the chain's genesis
+        (see the module docstring). Until then shielding is on."""
         self.network = network
         self._shield = shield_transactions
         self._client = client or bt.Client(
@@ -193,19 +196,18 @@ class BittensorChain:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> BittensorChain:
-        """Adapter for ``settings.network`` (``chain_endpoint`` or the network's default endpoint)."""
+        """Adapter for ``settings.network``: ``chain_endpoint``, or for test and finney the network's default
+        endpoint. The local network needs an explicit endpoint (the SDK's default for ``local`` falls back to
+        ``$BT_CHAIN_ENDPOINT``, which may name a public chain's node)."""
         from ..config import Network
 
         if settings.network is Network.MOCK:
             raise ValueError("the mock network uses the fake chain")
+        if settings.network is Network.LOCAL and not settings.chain_endpoint:
+            raise ValueError("the local network needs an explicit chain_endpoint (SPARE_CHAIN_ENDPOINT)")
         endpoint = settings.chain_endpoint or settings.network.value
         archives = default_archive_endpoints(settings.network.value)
-        return cls(
-            settings.network.value,
-            endpoint,
-            archive_endpoints=archives,
-            shield_transactions=settings.network is not Network.LOCAL,
-        )
+        return cls(settings.network.value, endpoint, archive_endpoints=archives)
 
     @property
     def client(self) -> bt.Client:
@@ -287,8 +289,15 @@ class BittensorChain:
     # ------------------------------------------------------------------ lifecycle and blocks
 
     async def connect(self) -> None:
+        """Connect, and unless set explicitly, decide MEV shielding from the chain (see the module docstring)."""
         await self._read(self._client.connect)
-        logger.info("connected to %s (%s)", self.network, self.endpoint)
+        if self._shield is None:
+            from ..config import KNOWN_PUBLIC_GENESIS, Network
+
+            genesis = await self.genesis_hash()
+            self._shield = not (self.network == Network.LOCAL.value and genesis not in KNOWN_PUBLIC_GENESIS)
+        logger.info("connected to %s (%s), stake burns %s", self.network, self.endpoint,
+                    "shielded" if self._shield else "unshielded")
 
     async def close(self) -> None:
         await self._client.close()
@@ -492,7 +501,7 @@ class BittensorChain:
             limit_price=limit_price_rao,
             hotkey_ss58=hotkey_ss58,
         )
-        return await self.submit(self._execute(intent, signer, shielded=shielded and self._shield))
+        return await self.submit(self._execute(intent, signer, shielded=shielded and self._shield is not False))
 
     async def serve_endpoint(self, netuid: int, ip: str, port: int, signer: KeyBundle) -> TxResult:
         axon_endpoint(ip, port)

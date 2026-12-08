@@ -6,7 +6,8 @@ btauth signer. A new socket of the same miner hotkey replaces the old one. The g
 in ``Hello``, reconciles open leases (see :class:`LeaseEvents.on_hello`), answers ``Welcome`` and then repeats
 what the host may have missed for the leases it keeps (:class:`LeaseEvents.after_welcome`).
 
-Rules enforced on every message (a violation closes the socket with 1008 and is logged as a host fault):
+Rules enforced on every message (a violation closes the socket with 1008 and is counted as a host fault under a
+fixed reason code, :attr:`HubViolation.code`; the detail is only logged):
 
 * every announcement, bundle and receipt names the socket's miner hotkey;
 * every ``device_pub`` was announced on this socket, and at most ``MAX_DEVICES_PER_HOST`` are announced at once;
@@ -21,6 +22,11 @@ relays go only to the socket that proved the phone.
 Requests that expect an answer (actions, nonce relays) carry a ``req_id`` and are correlated with futures
 per connection; a dropped socket fails them with :class:`HostGone`. Binary frames are decoded only to read
 the lease id and handed to the stream fan-out (frames of a lease that is not live are dropped).
+
+``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` come from the host's outbox: each is answered with
+:class:`~spare.protocol.hub.Ack` of its ``outbox_id`` once the lease service has handled it (its database
+transaction committed; duplicates and ignored messages are acknowledged too). A message whose handling fails is
+not acknowledged: the socket closes and the host replays it after reconnecting.
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ from ..protocol.hub import (
     MAX_DEVICE_UPDATE_BYTES,
     MAX_DEVICES_PER_HOST,
     MAX_HELLO_BYTES,
+    Ack,
     ActionCommand,
     ActionDone,
     BundlePush,
@@ -83,7 +90,12 @@ HOSTS_CONNECTED = METRICS.gauge("spare_gateway_hosts_connected", "Connected mine
 
 
 class HubViolation(Exception):
-    """A host broke a hub rule; the socket is closed."""
+    """A host broke a hub rule; the socket is closed. ``code`` is a fixed label (the metric's reason), the message
+    the detail for the log."""
+
+    def __init__(self, code: str, detail: str | None = None) -> None:
+        super().__init__(detail or code.replace("_", " "))
+        self.code = code
 
 
 class HostGone(Exception):
@@ -273,9 +285,9 @@ class Hub:
             await self._attach(conn)
             await self._read_loop(conn)
         except HubViolation as exc:
-            HOST_FAULTS.inc(reason=str(exc)[:40])
-            log.warning("host fault: %s", exc, extra={"event": "host_fault", "miner_hotkey": caller,
-                                                       "reason": str(exc)[:200]})
+            HOST_FAULTS.inc(reason=exc.code)
+            log.warning("host fault: %s", str(exc)[:200], extra={"event": "host_fault", "miner_hotkey": caller,
+                                                                  "reason": exc.code})
             with contextlib.suppress(RuntimeError, OSError):
                 await ws.close(code=WS_POLICY_VIOLATION, reason=str(exc)[:120])
         except (WebSocketDisconnect, HostGone):
@@ -289,16 +301,16 @@ class Hub:
             async with asyncio.timeout(HELLO_TIMEOUT_S):
                 text = await ws.receive_text()
         except TimeoutError:
-            raise HubViolation("no hello") from None
+            raise HubViolation("no_hello") from None
         except KeyError:  # a binary frame where text was expected
-            raise HubViolation("hello must be a text frame") from None
+            raise HubViolation("hello_not_text", "hello must be a text frame") from None
         if len(text) > MAX_HELLO_BYTES:
-            raise HubViolation("hello too large")
+            raise HubViolation("hello_too_large")
         message = _parse(text)
         if not isinstance(message, Hello):
-            raise HubViolation("first message must be hello")
+            raise HubViolation("first_not_hello", "first message must be hello")
         if message.miner_hotkey != caller:
-            raise HubViolation("hello names another miner hotkey")
+            raise HubViolation("hello_hotkey", "hello names another miner hotkey")
         return message
 
     async def _attach(self, conn: HostConnection) -> None:
@@ -366,7 +378,7 @@ class Hub:
             elif (text := message.get("text")) is not None:
                 parsed = _parse(text)
                 if len(text) > _MAX_BYTES.get(type(parsed), len(text)):
-                    raise HubViolation(f"{parsed.type} too large")
+                    raise HubViolation("message_too_large", f"{parsed.type} too large")
                 await self._dispatch(conn, parsed)
 
     async def _dispatch(self, conn: HostConnection, message: WireModel) -> None:
@@ -385,6 +397,7 @@ class Hub:
             self._own_device(conn, message.device_pub)
             self._own_receipt(conn, message.start_receipt.body.miner_hotkey)
             await events.on_lease_ready(conn, message)
+            await self._ack(conn, message.outbox_id)
         elif isinstance(message, LeaseFailed):
             await self._own_lease(conn, message.lease_id)
             await events.on_lease_failed(conn, message)
@@ -392,11 +405,13 @@ class Hub:
             await self._own_lease(conn, message.lease_id)
             self._own_receipt(conn, message.receipt.body.miner_hotkey)
             await events.on_receipt(conn, message)
+            await self._ack(conn, message.outbox_id)
         elif isinstance(message, LeaseEnded):
             await self._own_lease(conn, message.lease_id)
             if message.end_receipt is not None:
                 self._own_receipt(conn, message.end_receipt.body.miner_hotkey)
             await events.on_lease_ended(conn, message)
+            await self._ack(conn, message.outbox_id)
         elif isinstance(message, ActionDone):
             await self._own_lease(conn, message.lease_id)
             self._resolve(conn, message.req_id, message)
@@ -406,12 +421,18 @@ class Hub:
         elif isinstance(message, Pong):
             return
         else:  # a second Hello
-            raise HubViolation(f"unexpected {type(message).__name__}")
+            raise HubViolation("unexpected_message", f"unexpected {type(message).__name__}")
+
+    @staticmethod
+    async def _ack(conn: HostConnection, outbox_id: int | None) -> None:
+        """Tell the host its outbox message is handled (it was handled and committed before this is called)."""
+        if outbox_id is not None:
+            await conn.send(Ack(outbox_ids=[outbox_id]))
 
     async def _announce(self, conn: HostConnection, announcement: DeviceAnnouncement) -> None:
         pub = announcement.device_pub
         if pub not in conn.devices and len(conn.devices) >= MAX_DEVICES_PER_HOST:
-            raise HubViolation(f"more than {MAX_DEVICES_PER_HOST} devices on one socket")
+            raise HubViolation("too_many_devices", f"more than {MAX_DEVICES_PER_HOST} devices on one socket")
         conn.devices.add(pub)
         try:
             device = await self._registry.announce(conn.conn_id, conn.miner_hotkey, announcement)
@@ -428,7 +449,7 @@ class Hub:
     async def _on_bundle(self, conn: HostConnection, message: BundlePush) -> None:
         bundle = message.bundle
         if bundle.miner_hotkey != conn.miner_hotkey:
-            raise HubViolation("bundle names another miner hotkey")
+            raise HubViolation("bundle_hotkey", "bundle names another miner hotkey")
         self._own_device(conn, bundle.device_pub)
         try:
             await self._registry.add_bundle(conn.conn_id, bundle)
@@ -439,29 +460,29 @@ class Hub:
         try:
             lease_id, _t_ms, jpeg = decode_frame(data)
         except ValueError:
-            raise HubViolation("malformed frame") from None
+            raise HubViolation("malformed_frame") from None
         owner = self._require_events().live_owner(lease_id)
         if owner is None:
             return  # the lease is over (or unknown): nobody watches it, and no database read
         if owner != conn.miner_hotkey:
-            raise HubViolation("lease was not given to this miner")
+            raise HubViolation("lease_owner", "lease was not given to this miner")
         if self._frames is not None:
             await self._frames(lease_id, jpeg)
 
     @staticmethod
     def _own_device(conn: HostConnection, device_pub: str) -> None:
         if device_pub not in conn.devices:
-            raise HubViolation("device was not announced on this socket")
+            raise HubViolation("not_announced", "device was not announced on this socket")
 
     @staticmethod
     def _own_receipt(conn: HostConnection, miner_hotkey: str) -> None:
         if miner_hotkey != conn.miner_hotkey:
-            raise HubViolation("receipt names another miner hotkey")
+            raise HubViolation("receipt_hotkey", "receipt names another miner hotkey")
 
     async def _own_lease(self, conn: HostConnection, lease_id: str) -> None:
         owner = await self._require_events().lease_owner(lease_id)
         if owner != conn.miner_hotkey:
-            raise HubViolation("lease was not given to this miner")
+            raise HubViolation("lease_owner", "lease was not given to this miner")
 
     @staticmethod
     def _resolve(conn: HostConnection, req_id: str, message: WireModel) -> None:
@@ -479,6 +500,7 @@ def _parse(text: str) -> WireModel:
     try:
         message = _HOST_MESSAGE.validate_json(text)
     except ValidationError as exc:
-        raise HubViolation(f"invalid message: {exc.errors()[0]['msg'] if exc.errors() else 'bad json'}") from None
+        detail = exc.errors()[0]["msg"] if exc.errors() else "bad json"
+        raise HubViolation("bad_message", f"invalid message: {detail}"[:200]) from None
     assert isinstance(message, WireModel)
     return message

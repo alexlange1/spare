@@ -284,7 +284,7 @@ class TestHost:
             await asyncio.sleep(self.receipt_interval_s)
             if self.faults.stop_ticks:
                 continue
-            receipt = await session.phone.tick(session.lease_id)
+            receipt = await session.phone.tick(session.lease_id, session.last_seq + 1)
             session.last_seq, session.served_ms = receipt.body.seq, receipt.body.served_ms
             if self.faults.tamper_receipts:
                 receipt = tampered(receipt)

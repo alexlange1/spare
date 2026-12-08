@@ -13,11 +13,20 @@ from fastapi import Depends, FastAPI
 
 from spare.chain.keys import dev_bundle
 from spare.config import SimPhoneSpec
-from spare.net.btauth import btauth_dependency, websocket_headers
+from spare.crypto import sr25519
+from spare.net.btauth import NONCE_HEADER, btauth_dependency, websocket_headers
 from spare.protocol.attest import NonceRequest, NonceResponse
 from spare.protocol.common import b64e
 from spare.protocol.devices import DeviceAnnouncement, ScreenInfo
-from spare.protocol.hub import MAX_DEVICES_PER_HOST, PROBE_PATH, PUBLIC_NONCE_PATH, DeviceGone, DeviceUpdate
+from spare.protocol.hub import (
+    MAX_DEVICES_PER_HOST,
+    PROBE_PATH,
+    PUBLIC_NONCE_PATH,
+    DeviceGone,
+    DeviceUpdate,
+    ProbeWelcome,
+    probe_welcome_preimage,
+)
 from spare.protocol.renter import ErrorCode
 from spare.protocol.status import ProbeOutcome
 from spare.validator.probes import ProbeTarget, active_devices
@@ -77,6 +86,21 @@ async def test_link_admits_bundles_and_answers_nonces(world: World, service: Val
     assert host.sign_requests == 1
     stored = await service.store.probes(0, 10**9)
     assert [p.nonce for p in stored] == [row.nonce]
+
+
+async def test_the_welcome_proves_the_validator_for_this_connection(world: World, service: ValidatorService,
+                                                                    url: str) -> None:
+    """SEC-11: axons are plain ws://, so the validator signs the miner hotkey, the btauth nonce of this very upgrade
+    request and its clock with its hotkey; hosts check that before they send phones or serial-bearing bundles."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=5)])
+    headers = websocket_headers(miner.keys, url, receiver_ss58=service.hotkey)
+    async with websockets.connect(url, additional_headers=headers) as ws:
+        welcome = ProbeWelcome.model_validate_json(await ws.recv())
+    nonce, at = headers[NONCE_HEADER], welcome.server_time_ms
+    assert welcome.validator_hotkey == service.hotkey
+    assert sr25519.verify(service.hotkey, probe_welcome_preimage(miner.hotkey, nonce, at), welcome.signature)
+    replayed = probe_welcome_preimage(miner.hotkey, str(int(nonce) + 1), at)  # another connection's nonce
+    assert not sr25519.verify(service.hotkey, replayed, welcome.signature)
 
 
 async def test_bad_signature_and_timeout_on_the_link(world: World, service: ValidatorService, url: str) -> None:

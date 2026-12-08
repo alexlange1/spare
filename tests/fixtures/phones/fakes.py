@@ -5,24 +5,46 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import datetime
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.x509.oid import NameOID
+
+from spare.crypto import p256
 from spare.phones.adbtool import AdbResult, AdbTimeoutError
+from spare.protocol.attest import device_pub_from_spki, nonce_preimage
 from spare.protocol.receipts import Receipt, ReceiptBody, ReceiptKind
 
 ALICE = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 VALIDATOR = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
-DEVICE_PUB = "ab" * 32
 GATEWAY_NONCE = "cd" * 32
 LEASE_ID = "ls_" + "0123456789abcdef01234567"
 SERIAL = "R58N12ABCDE"
 
-CERT_A = b"\x30\x82cert-leaf"
+# The agent's K_id: a real P-256 key behind a self-signed leaf, so the host can check its proof of possession.
+KID = p256.derive_private_key(b"spare-fake-agent-kid")
+
+
+def _leaf_cert(key: Any) -> bytes:
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "fake K_id")])
+    start = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(start).not_valid_after(start + datetime.timedelta(days=3650))
+            .sign(key, hashes.SHA256()))
+    return cert.public_bytes(Encoding.DER)
+
+
+CERT_A = _leaf_cert(KID)
 CERT_B = b"\x30\x82cert-root"
+KID_SPKI = KID.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+DEVICE_PUB = device_pub_from_spki(KID_SPKI)
 
 
 def ok(stdout: bytes | str = b"", stderr: bytes | str = b"", returncode: int = 0) -> AdbResult:
@@ -176,7 +198,8 @@ class FakeAgent:
         return {"serial_chain_b64": chain, "identity_sig_b64": base64.b64encode(b"bundle-sig").decode()}
 
     def handle_sign_nonce(self, args: dict[str, Any]) -> dict[str, Any]:
-        return {"sig_b64": base64.b64encode(("sig:" + args["nonce_hex"]).encode()).decode()}
+        signature = p256.sign(KID, nonce_preimage(args["nonce_hex"], args["validator_hotkey"], DEVICE_PUB))
+        return {"sig_b64": base64.b64encode(signature).decode()}
 
     def handle_session_start(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.open_lease is not None:
@@ -187,8 +210,11 @@ class FakeAgent:
     def handle_session_tick(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.open_lease != args["lease_id"]:
             raise AgentFailure("no_session")
-        self.seq += 1
-        return {"receipt": make_receipt(args["lease_id"], ReceiptKind.TICK, self.seq, served_ms=self.seq * 500)}
+        if args["seq"] == self.seq + 1:
+            self.seq += 1
+        elif args["seq"] != self.seq or self.seq == 0:  # only the next tick, or the last one again
+            raise AgentFailure("bad_args")
+        return {"receipt": make_receipt(args["lease_id"], ReceiptKind.TICK, args["seq"], served_ms=args["seq"] * 500)}
 
     def handle_session_end(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.open_lease != args["lease_id"]:

@@ -2,11 +2,14 @@
 
 Bundles and nonce answers reach every validator directly, so the gateway cannot withhold a miner's proofs.
 :class:`ProbeManager` discovers validators on the metagraph (validator permit and a served axon) plus an optional
-static list, and keeps one :class:`ProbeLink` per validator: btauth upgrade bound to that validator's hotkey,
-``Hello`` with the enrolled phones, ``ProbeWelcome`` (its hotkey must match), the current bundles, then
-``SignNonce`` -> ``NonceSigned`` and ``Ping`` -> ``Pong`` until the socket drops; reconnects with backoff.
+static list, and keeps one :class:`ProbeLink` per validator: btauth upgrade bound to that validator's hotkey, the
+validator's ``ProbeWelcome`` (its hotkey must match and its signature over this connection's btauth nonce must
+verify, :func:`~spare.protocol.hub.probe_welcome_preimage`), then ``Hello`` with the enrolled phones, the current
+bundles, and ``SignNonce`` -> ``NonceSigned`` and ``Ping`` -> ``Pong`` until the socket drops; reconnects with
+backoff. Axons have no TLS: a ``ws://`` link gets bundles only with ``MinerConfig.plaintext_bundles``.
 
-A validator may only ask for nonce signatures bound to its own hotkey on its link.
+A validator may only ask for nonce signatures bound to its own hotkey on its link, within its nonce budget
+(:meth:`~spare.miner.fleet.Fleet.answer_nonce`).
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from websockets.asyncio.client import ClientConnection
 from ..chain import ChainError
 from ..chain.adapter import ChainAdapter, MetagraphView
 from ..chain.keys import KeyBundle
+from ..crypto import sr25519
 from ..protocol.attest import AttestationBundle
 from ..protocol.common import WireModel
 from ..protocol.hub import (
@@ -34,6 +38,7 @@ from ..protocol.hub import (
     ProbeWelcome,
     SignNonce,
     ValidatorMessage,
+    probe_welcome_preimage,
 )
 from .clock import wall_ms
 from .fleet import Fleet
@@ -77,9 +82,9 @@ class ProbeLink(WsLink):
     def __init__(self, target: ValidatorTarget, *, signer: KeyBundle, fleet: Fleet,
                  bundles: Callable[[], list[AttestationBundle]], host_version: str, boot_ms: int,
                  nonce_timeout_s: float = 5.0, backoff: Backoff | None = None,
-                 metrics: MinerMetrics | None = None) -> None:
+                 metrics: MinerMetrics | None = None, plaintext_bundles: bool = True) -> None:
         super().__init__(f"probe:{target.hotkey[:10]}", target.url, signer=signer, receiver=target.hotkey,
-                         backoff=backoff)
+                         backoff=backoff, plaintext_bundles=plaintext_bundles)
         self.target = target
         self._hotkey = signer.hotkey_ss58
         self._fleet = fleet
@@ -91,19 +96,23 @@ class ProbeLink(WsLink):
         self._handlers = TaskSet(self.name)
 
     async def _session(self, ws: ClientConnection) -> None:
-        hello = Hello(miner_hotkey=self._hotkey, host_version=self._host_version, boot_ms=self._boot_ms,
-                      devices=self._fleet.announcements()[:512])
-        await self._send_text(ws, hello)
         welcome = await self._recv_json(ws, _VALIDATOR_MESSAGE, timeout_s=self._handshake_timeout_s)
         if not isinstance(welcome, ProbeWelcome):
             raise LinkError(f"expected probe_welcome, got {welcome.type}")
         if welcome.validator_hotkey != self.target.hotkey:
             raise LinkError("the validator answered with another hotkey than it authenticated for")
+        signed = probe_welcome_preimage(self._hotkey, self._auth_nonce, welcome.server_time_ms)
+        if not sr25519.verify(self.target.hotkey, signed, welcome.signature):
+            raise LinkError("the validator's welcome is not signed by its hotkey for this connection")
+        hello = Hello(miner_hotkey=self._hotkey, host_version=self._host_version, boot_ms=self._boot_ms,
+                      devices=self._fleet.announcements()[:512])
+        await self._send_text(ws, hello)
         self._mark_up()
         self._metrics.link_up.set(1, link=self.name)
         try:
-            for bundle in self._bundles():
-                await self._send_text(ws, BundlePush(bundle=bundle))
+            if self.carries_bundles:
+                for bundle in self._bundles():
+                    await self._send_text(ws, BundlePush(bundle=bundle))
             await self._read_loop(ws)
         finally:
             self._metrics.link_up.set(0, link=self.name)
@@ -141,7 +150,7 @@ class ProbeManager:
                  bundles: Callable[[], list[AttestationBundle]], host_version: str, boot_ms: int,
                  static: Mapping[str, str] | None = None, discover: bool = True, refresh_s: float = 60.0,
                  nonce_timeout_s: float = 5.0, backoff_factory: Callable[[], Backoff] | None = None,
-                 metrics: MinerMetrics | None = None) -> None:
+                 metrics: MinerMetrics | None = None, plaintext_bundles: bool = True) -> None:
         self._chain = chain
         self._netuid = netuid
         self._signer = signer
@@ -156,6 +165,7 @@ class ProbeManager:
         self._nonce_timeout_s = nonce_timeout_s
         self._backoff_factory = backoff_factory or Backoff
         self._metrics = metrics or MinerMetrics()
+        self._plaintext_bundles = plaintext_bundles
         self._links: dict[str, tuple[ProbeLink, asyncio.Task[None]]] = {}
 
     @property
@@ -166,8 +176,9 @@ class ProbeManager:
         return [link.status() for link in self.links]
 
     async def broadcast(self, model: WireModel) -> None:
-        """Send a message on every connected probe link."""
-        await asyncio.gather(*(link.send(model) for link in self.links))
+        """Send a message on every connected probe link (a bundle only on links that carry bundles)."""
+        links = [link for link in self.links if link.carries_bundles or not isinstance(model, BundlePush)]
+        await asyncio.gather(*(link.send(model) for link in links))
 
     async def run(self) -> None:
         """Refresh the validator set forever (cancel to stop; all links are closed)."""
@@ -201,7 +212,7 @@ class ProbeManager:
         link = ProbeLink(target, signer=self._signer, fleet=self._fleet, bundles=self._bundles,
                          host_version=self._host_version, boot_ms=self._boot_ms,
                          nonce_timeout_s=self._nonce_timeout_s, backoff=self._backoff_factory(),
-                         metrics=self._metrics)
+                         metrics=self._metrics, plaintext_bundles=self._plaintext_bundles)
         task = asyncio.create_task(link.run(), name=link.name)
         self._links[target.hotkey] = (link, task)
         log.info("probe link added", extra={"event": "probe_link_added", "validator": target.hotkey})

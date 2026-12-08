@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import AsyncIterator
 from typing import Any
 
 from spare.config import Economics
+from spare.gateway.api import MAX_WEBHOOK_BYTES
+from spare.gateway.app import MAX_BODY_BYTES
 from spare.ledger.leaves import Candidate, candidates_root
 from spare.ledger.receipts import verify_receipts
 from spare.protocol.leases import ActionType
@@ -211,3 +214,25 @@ async def test_provisioning_failure_expiry_and_timeouts(make_env: EnvFactory) ->
 async def _closed(client: Any, lease_id: str) -> dict[str, Any] | None:
     body = (await client.get(f"/v1/leases/{lease_id}")).json()
     return body if "leaf" in body else None
+
+
+async def test_large_bodies_are_refused_before_they_are_read(env: Env) -> None:
+    """SEC-2: bodies are capped before they are read in full, parsed or authenticated (413, not 401 or 422); the
+    Stripe webhook has its own, larger cap; ordinary requests are unaffected."""
+    anon = env.client()
+    big = b'{"max_minutes": 1, "pad": "' + b"x" * (MAX_BODY_BYTES + 1) + b'"}'
+    response = await anon.post("/v1/leases", content=big, headers={"content-type": "application/json"})
+    assert response.status_code == 413
+    streamed = await anon.post("/v1/leases", content=_chunks(big), headers={"content-type": "application/json"})
+    assert error(streamed) is ErrorCode.INVALID_REQUEST  # no Content-Length: cut off while it streams in
+    assert streamed.json()["message"] == "Content Too Large"
+    webhook = b"x" * (MAX_WEBHOOK_BYTES + 1)
+    assert (await anon.post("/v1/stripe/webhook", content=webhook)).status_code == 413
+    assert (await anon.post("/v1/stripe/webhook", content=b"x" * (MAX_BODY_BYTES + 1))).status_code != 413
+    _key, client = await env.renter()
+    assert (await client.get("/v1/balance")).status_code == 200
+
+
+async def _chunks(data: bytes) -> AsyncIterator[bytes]:
+    for start in range(0, len(data), 16 * 1024):
+        yield data[start:start + 16 * 1024]

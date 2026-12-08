@@ -5,7 +5,8 @@ optional ``.env``). Timing comes from a profile and can be overridden field by f
 the network's (``demo`` on mock and local, ``testnet`` on test, ``prod`` on finney); finney runs only ``prod``,
 testnet ``testnet`` or ``prod``, and the ``demo`` and ``test`` profiles only mock and local. Dev-only features
 (the fake rail, the simulation trust root and its pin, dev key URIs, simulated phones, skipping Google's status
-list) are refused unless the network is ``mock`` or ``local``.
+list) are refused unless the network is ``mock`` or ``local``. The label alone is not trusted: every process checks
+the chain it connected to with :func:`check_chain_matches_network` before it does anything else.
 """
 
 from __future__ import annotations
@@ -108,6 +109,12 @@ class Timing(BaseModel):
     @property
     def ledger_period_ms(self) -> int:
         return int(self.ledger_period_s * 1000)
+
+    @property
+    def provision_timeout_s(self) -> float:
+        """How long the gateway waits for a phone to start a session (``LeaseReady``): two action timeouts, at
+        least 10 s. Miner hosts give the phone less, so a start the gateway gave up on is never left running."""
+        return max(2 * self.action_timeout_s, 10.0)
 
 
 PROFILES: dict[Profile, Timing] = {
@@ -295,6 +302,10 @@ class MinerConfig(BaseModel):
     discover_validators: bool = Field(
         default=True, description="also dial every validator with a permit and an axon on the metagraph "
                                   "(the CLI's --no-discover turns it off)")
+    plaintext_bundles: bool = Field(
+        default=True, description="also send attestation bundles, whose serial chains carry the phones' serial "
+                                  "numbers, on plaintext ws:// probe links and the public HTTP endpoint; false: "
+                                  "only on wss:// links (validators then get them from the gateway relay)")
 
 
 class ValidatorConfig(BaseModel):
@@ -446,6 +457,31 @@ def allow_sim_root(settings: Settings, genesis_hash_hex: str) -> bool:
     """The Spare simulation trust root is accepted only on dev networks whose genesis is not public."""
     genesis = genesis_hash_hex.lower().removeprefix("0x")
     return settings.is_dev_network and genesis not in KNOWN_PUBLIC_GENESIS
+
+
+class NetworkMismatch(ValueError):
+    """The chain a process connected to is not the network its settings name."""
+
+
+_PUBLIC_GENESIS: dict[Network, str] = {Network.FINNEY: FINNEY_GENESIS, Network.TEST: TESTNET_GENESIS}
+
+
+def check_chain_matches_network(network: Network, genesis_hash_hex: str) -> None:
+    """Refuse a chain whose genesis does not fit ``network``: the dev networks (mock, local), whose dev features
+    (fake rail, dev keys, relaxed attestation rules) follow the label, never run on Finney or testnet, and test and
+    finney run only on their own chain. Every process calls it right after connecting.
+
+    Raises:
+        NetworkMismatch: the genesis belongs to another network.
+    """
+    genesis = genesis_hash_hex.lower().removeprefix("0x")
+    expected = _PUBLIC_GENESIS.get(network)
+    if expected is None and genesis in KNOWN_PUBLIC_GENESIS:
+        public = next(name for name, value in _PUBLIC_GENESIS.items() if value == genesis)
+        raise NetworkMismatch(f"network {network.value} is a dev network, but the chain is {public.value}")
+    if expected is not None and genesis != expected:
+        raise NetworkMismatch(f"network {network.value} expects genesis {expected[:16]}..., the chain has "
+                              f"{genesis[:16]}...")
 
 
 def load_settings(**overrides: object) -> Settings:

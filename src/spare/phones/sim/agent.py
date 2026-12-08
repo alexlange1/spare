@@ -15,7 +15,8 @@ What it simulates, configured by a :class:`~spare.config.SimPhoneSpec`:
 * Every signed preimage is built here from typed arguments with the :mod:`spare.protocol` functions; there is
   no "sign these bytes" op.
 * Receipts per :mod:`spare.protocol.receipts`: ``served_ms`` from a monotonic clock, ``t_ms`` from the phone's
-  wall clock shifted by ``clock_skew_ms``. One open session at a time.
+  wall clock shifted by ``clock_skew_ms``. One open session at a time. ``session_tick`` names the seq it wants, so
+  a tick whose answer was lost is sent again instead of skipped.
 * Faults from the seed: ``session_fail_rate`` makes ``session_start`` fail (``internal``), ``nonce_drop_rate``
   makes ``sign_nonce`` never answer (the host sees a timeout). ``reboot_every_s`` reboots the phone: a new
   ``boot_id``, the open session is lost and every connection drops.
@@ -149,6 +150,12 @@ class _Args:
             raise _OpError(ERR_BAD_ARGS, f"{name} must be a boolean")
         return value
 
+    def integer(self, name: str, minimum: int) -> int:
+        value = self._fields.get(name)
+        if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value <= MAX_SAFE_INT:
+            raise _OpError(ERR_BAD_ARGS, f"{name} must be an integer >= {minimum}")
+        return value
+
 
 Handler = Callable[[_Args], Awaitable[object]]
 
@@ -174,6 +181,7 @@ class _Session:
     next_seq: int = 0
     last_t_ms: int = 0
     last_served_ms: int = 0
+    last_tick: Receipt | None = None  # sent again when the host asks for its seq (it lost the answer)
 
 
 class _Connection:
@@ -241,7 +249,7 @@ class SimAgent:
             "sign_nonce": _OpSpec(False, frozenset({"nonce_hex", "validator_hotkey"}), self._sign_nonce),
             "session_start": _OpSpec(True, frozenset({"lease_id", "gateway_nonce", "miner_hotkey"}),
                                      self._session_start),
-            "session_tick": _OpSpec(False, frozenset({"lease_id"}), self._session_tick),
+            "session_tick": _OpSpec(False, frozenset({"lease_id", "seq"}), self._session_tick),
             "session_end": _OpSpec(True, frozenset({"lease_id"}), self._session_end),
             "status": _OpSpec(False, frozenset(), self._status),
             "policy_apply": _OpSpec(True, frozenset(), self._policy_apply),
@@ -558,7 +566,13 @@ class SimAgent:
 
     async def _session_tick(self, args: _Args) -> dict[str, Any]:
         session, identity = self._open_session(args.string("lease_id", _LEASE_ID))
-        receipt = self._next_receipt(session, identity, ReceiptKind.TICK)
+        seq = args.integer("seq", 1)
+        if seq == session.next_seq:
+            receipt = session.last_tick = self._next_receipt(session, identity, ReceiptKind.TICK)
+        elif session.last_tick is not None and seq == session.last_tick.body.seq:
+            receipt = session.last_tick
+        else:
+            raise _OpError(ERR_BAD_ARGS, "seq is neither the next receipt nor the last tick")
         return {"receipt": receipt.model_dump(mode="json")}
 
     async def _session_end(self, args: _Args) -> dict[str, Any]:

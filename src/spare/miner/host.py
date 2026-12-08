@@ -4,8 +4,10 @@
 :class:`~spare.config.Settings` and runs it until SIGTERM. Tests build it directly with a
 :class:`~spare.chain.fake.FakeChain` and simulated phones.
 
-Startup order: open the store, enroll the phones, resume persisted leases, then start the health loop, the
-attestation loop, the hub link, the probe links and the HTTP servers. Shutdown cancels the loops in reverse
+Startup order: refuse a chain that is not the configured network's
+(:func:`~spare.config.check_chain_matches_network`), open the store, enroll the phones, resume persisted leases,
+then start the health loop, the attestation loop, the hub link and the probe links (each restarted after a crash,
+:meth:`~spare.miner.link.TaskSet.spawn_supervised`) and the HTTP servers. Shutdown cancels the loops in reverse
 order; running sessions stay open on the phones and in the store, so a restarted host resumes them.
 """
 
@@ -22,7 +24,7 @@ from typing import Any
 from ..chain import ChainError
 from ..chain.adapter import ChainAdapter
 from ..chain.keys import KeyBundle
-from ..config import Timing
+from ..config import Network, Timing, check_chain_matches_network
 from ..net.btauth import NonceStore
 from ..phones.transport import PhoneTransport
 from ..protocol.attest import AttestationBundle
@@ -46,6 +48,7 @@ log = logging.getLogger(__name__)
 
 HOST_VERSION = "spare-miner/0.1.0"
 STORE_FILE = "miner.sqlite3"
+START_MARGIN_S = 2.0  # a phone gets this much less time to start a session than the gateway waits for it
 
 
 @dataclass(frozen=True)
@@ -53,12 +56,14 @@ class HostOptions:
     """Everything the host needs besides the chain and the phones."""
 
     signer: KeyBundle  # miner hotkey (signs btauth and the sd1 commitments)
+    network: Network  # the chain must be this network's (checked against its genesis at start)
     netuid: int
     timing: Timing
     gateway_url: str
     host: HostInfo
     state_dir: Path
     gateway_hotkey: str | None = None  # None: read it from the gateway's GET /v1/trust
+    plaintext_bundles: bool = True  # bundles (serial chains) also on ws:// links and the public HTTP endpoint
     status_listen: str | None = None
     public_listen: str | None = None
     public_url: str | None = None
@@ -88,11 +93,13 @@ class MinerHost:
         self.store = MinerStore(options.state_dir / STORE_FILE)
         health_s = options.health_interval_s or max(0.1, min(2.0, timing.receipt_interval_s))
         self.fleet = Fleet(transports, miner_hotkey=hotkey, host=options.host, health_interval_s=health_s,
-                           health_timeout_s=max(1.0, timing.action_timeout_s))
+                           health_timeout_s=max(1.0, timing.action_timeout_s),
+                           probe_interval_s=timing.probe_interval_s)
         self.sessions = SessionManager(
             self.fleet, self.store, miner_hotkey=hotkey, clock=self.clock,
             receipt_interval_s=timing.receipt_interval_s,
             expiry_grace_ms=int(timing.lease_reconnect_grace_s * 1000),
+            start_timeout_s=max(1.0, timing.provision_timeout_s - START_MARGIN_S),
             end_timeout_s=max(5.0, timing.end_receipt_timeout_s * 4), metrics=self.metrics,
         )
         self.attestor = Attestor(chain, self.fleet, self.store, signer=options.signer, netuid=options.netuid,
@@ -103,13 +110,14 @@ class MinerHost:
                              fleet=self.fleet, sessions=self.sessions, store=self.store, clock=self.clock,
                              bundles=self.attestor.bundles, host_version=options.host_version,
                              boot_ms=self.boot_ms, nonce_timeout_s=nonce_timeout_s, backoff=self._backoff(),
-                             trust_resolver=trust_resolver, metrics=self.metrics)
+                             trust_resolver=trust_resolver, metrics=self.metrics,
+                             plaintext_bundles=options.plaintext_bundles)
         self.probes = ProbeManager(chain, netuid=options.netuid, signer=options.signer, fleet=self.fleet,
                                    bundles=self.attestor.bundles, host_version=options.host_version,
                                    boot_ms=self.boot_ms, static=options.static_validators,
                                    discover=options.discover_validators, refresh_s=options.probe_refresh_s,
                                    nonce_timeout_s=nonce_timeout_s, backoff_factory=self._backoff,
-                                   metrics=self.metrics)
+                                   metrics=self.metrics, plaintext_bundles=options.plaintext_bundles)
         self.permits = PermitCache(chain, options.netuid, extra=options.static_validators.keys())
         self._nonce_store = nonce_store
         self._nonce_timeout_s = nonce_timeout_s
@@ -127,17 +135,22 @@ class MinerHost:
     # ------------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:
-        """Bring everything up (returns once the loops run)."""
+        """Bring everything up (returns once the loops run).
+
+        Raises:
+            NetworkMismatch: the chain is not the network's (a dev network on Finney or testnet, or the other way).
+        """
         if self._started:
             return
+        check_chain_matches_network(self.options.network, await self.chain.genesis_hash())
         self._started = True
         await self.store.open()
         await self.fleet.start()
         await self.sessions.restore()
-        self._tasks.spawn(self.fleet.run_health(), name="health")
-        self._tasks.spawn(self.attestor.run(), name="attest")
-        self._tasks.spawn(self.hub.run(), name="hub")
-        self._tasks.spawn(self.probes.run(), name="probes")
+        self._tasks.spawn_supervised(self.fleet.run_health, name="health")
+        self._tasks.spawn_supervised(self.attestor.run, name="attest")
+        self._tasks.spawn_supervised(self.hub.run, name="hub")
+        self._tasks.spawn_supervised(self.probes.run, name="probes")
         await self._start_servers()
         log.info("miner host started", extra={"event": "host_started", "miner_hotkey": self.hotkey,
                                               "phones": len(self.fleet.phones)})
@@ -150,7 +163,8 @@ class MinerHost:
             await self.status_server.start()
             self._servers.append(self.status_server)
         if opts.public_listen:
-            app = create_public_app(miner_hotkey=self.hotkey, fleet=self.fleet, bundles=self.attestor.bundles,
+            app = create_public_app(miner_hotkey=self.hotkey, fleet=self.fleet,
+                                    bundles=self.attestor.bundles if opts.plaintext_bundles else None,
                                     permits=self.permits, nonce_timeout_s=self._nonce_timeout_s,
                                     nonce_store=self._nonce_store)
             self.public_server = AsgiServer(app, opts.public_listen, name="public")
@@ -218,8 +232,11 @@ class MinerHost:
     # ------------------------------------------------------------------ fan-out to links
 
     async def broadcast(self, model: WireModel) -> None:
-        """Send a message on the hub and every probe link that is up."""
-        await asyncio.gather(self.hub.send(model), self.probes.broadcast(model))
+        """Send a message on the hub and every probe link that is up (a bundle only on links that carry bundles)."""
+        sends = [self.probes.broadcast(model)]
+        if self.hub.carries_bundles or not isinstance(model, BundlePush):
+            sends.append(self.hub.send(model))
+        await asyncio.gather(*sends)
 
     async def _publish_bundle(self, bundle: AttestationBundle) -> None:
         await self.broadcast(BundlePush(bundle=bundle))
@@ -241,14 +258,20 @@ class MinerHost:
     # ------------------------------------------------------------------ status
 
     async def ready(self) -> Mapping[str, bool]:
-        """Readiness checks: chain reachable, hub connected, at least one phone enrolled and online."""
+        """Readiness checks: chain reachable, hub connected, at least one phone enrolled and online, and the
+        attestation loop done with the current or the previous attestation period."""
+        head: int | None = None
         try:
             async with asyncio.timeout(3.0):
-                await self.chain.current_block()
+                head = await self.chain.current_block()
             self._chain_ok = True
         except (ChainError, TimeoutError):
             self._chain_ok = False
-        return {"chain": self._chain_ok, "hub": self.hub.connected, "phones": bool(self.fleet.ready())}
+        attested = self.attestor.completed_period
+        current = None if head is None else head // self.options.timing.attest_period_blocks
+        attest_ok = attested is not None and current is not None and attested >= current - 1
+        return {"chain": self._chain_ok, "hub": self.hub.connected, "phones": bool(self.fleet.ready()),
+                "attest": attest_ok}
 
     async def status(self) -> dict[str, Any]:
         """The ``/v1/status`` document (no secrets)."""

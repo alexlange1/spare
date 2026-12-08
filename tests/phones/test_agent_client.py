@@ -13,6 +13,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from spare.attestation.bundle import verify_nonce_signature
 from spare.phones.agent_client import (
     AgentClient,
     AgentConnectionError,
@@ -30,6 +31,7 @@ from tests.fixtures.phones.fakes import (
     CERT_B,
     DEVICE_PUB,
     GATEWAY_NONCE,
+    KID_SPKI,
     LEASE_ID,
     VALIDATOR,
     AgentFailure,
@@ -123,7 +125,7 @@ async def test_serial_attest_and_sign_nonce(client: AgentClient, agent: FakeAgen
     assert proof.identity_sig == b"bundle-sig"
     assert agent.requests[-1]["args"] == {"anchor_block_hash_hex": "ef" * 32, "miner_hotkey": ALICE}
     sig = await client.sign_nonce("12" * 32, VALIDATOR)
-    assert sig == ("sig:" + "12" * 32).encode()
+    assert agent.requests[-1]["args"] == {"nonce_hex": "12" * 32, "validator_hotkey": VALIDATOR} and sig
 
 
 async def test_session_lifecycle(client: AgentClient) -> None:
@@ -132,7 +134,7 @@ async def test_session_lifecycle(client: AgentClient) -> None:
     assert started.receipt.body.kind is ReceiptKind.START and started.receipt.body.seq == 0
     with pytest.raises(AgentError, match="session_open"):
         await client.session_start(LEASE_ID, GATEWAY_NONCE, ALICE)
-    tick = await client.session_tick(LEASE_ID)
+    tick = await client.session_tick(LEASE_ID, 1)
     assert tick.body.kind is ReceiptKind.TICK and tick.body.seq == 1 and tick.body.served_ms == 500
     status = await client.status()
     assert status.open_lease_id == LEASE_ID and status.current_user == 10 and status.users == [0, 10]
@@ -173,7 +175,7 @@ async def test_pipelined_requests_complete_out_of_order(client: AgentClient, age
     start = asyncio.create_task(client.session_start(LEASE_ID, GATEWAY_NONCE, ALICE))
     await asyncio.sleep(0.01)
     sig = await asyncio.wait_for(client.sign_nonce("34" * 32, VALIDATOR), 1.0)  # not blocked by the slow op
-    assert sig.startswith(b"sig:")
+    assert sig
     assert not start.done() and client.pending_count == 1
     release.set()
     assert (await start).user_id == 10
@@ -202,7 +204,8 @@ async def test_timeout_then_late_response_is_dropped(client: AgentClient, agent:
 async def test_many_concurrent_requests(client: AgentClient) -> None:
     nonces = [f"{i:064x}" for i in range(50)]
     sigs = await asyncio.gather(*(client.sign_nonce(n, VALIDATOR) for n in nonces))
-    assert sigs == [("sig:" + n).encode() for n in nonces]
+    assert all(verify_nonce_signature(KID_SPKI, n, VALIDATOR, DEVICE_PUB, sig) for n, sig in zip(nonces, sigs,
+                                                                                                strict=True))
 
 
 # ------------------------------------------------------------------ connection and framing
@@ -373,7 +376,7 @@ CALLS: dict[str, Callable[[AgentClient], Awaitable[Any]]] = {
     "sign_nonce": lambda c: c.sign_nonce("ab" * 32, VALIDATOR),
     "status": lambda c: c.status(),
     "policy_apply": lambda c: c.policy_apply(),
-    "session_tick": lambda c: c.session_tick(LEASE_ID),
+    "session_tick": lambda c: c.session_tick(LEASE_ID, 1),
     "session_start": lambda c: c.session_start(LEASE_ID, GATEWAY_NONCE, ALICE),
     "hello": lambda c: c.hello(),
 }

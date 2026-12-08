@@ -8,7 +8,10 @@ Validators normally get bundles and nonce answers over their probe link. A host 
 
 Both are btauth-signed requests bound to the miner hotkey; the caller must hold a validator permit on the subnet
 (read from a cached metagraph) or be listed as a static validator. A nonce may only be bound to the caller's own
-hotkey. The endpoint is advertised on chain with ``serve_endpoint`` (``ServeAxon``) at startup.
+hotkey, and a caller beyond its nonce budget for a phone gets 429 (:meth:`~spare.miner.fleet.Fleet.answer_nonce`).
+Request bodies above :data:`MAX_BODY_BYTES` are refused (413) before they are read in full. The endpoint is plain
+HTTP, so the bundles (serial chains) are served only with ``MinerConfig.plaintext_bundles``. It is advertised on
+chain with ``serve_endpoint`` (``ServeAxon``) at startup.
 """
 
 from __future__ import annotations
@@ -28,11 +31,15 @@ from ..net.btauth import NonceStore, btauth_dependency
 from ..protocol.attest import AttestationBundle, NonceRequest, NonceResponse
 from ..protocol.hub import PUBLIC_NONCE_PATH, SignNonce
 from .asgi import split_listen
-from .fleet import Fleet
+from .fleet import NONCE_BUSY, NONCE_RATE_LIMITED, Fleet
 
 log = logging.getLogger(__name__)
 
 BUNDLES_PATH = "/v1/bundles"
+MAX_BODY_BYTES = 4096  # a NonceRequest is about 250 bytes
+_NONCE_ERROR_STATUS = {"unknown_device": status.HTTP_404_NOT_FOUND, "timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+                       NONCE_BUSY: status.HTTP_429_TOO_MANY_REQUESTS,
+                       NONCE_RATE_LIMITED: status.HTTP_429_TOO_MANY_REQUESTS}
 
 
 class PermitCache:
@@ -68,17 +75,21 @@ class PermitCache:
         return self._permits is not None and hotkey in self._permits
 
 
-def create_public_app(*, miner_hotkey: str, fleet: Fleet, bundles: Callable[[], list[AttestationBundle]],
+def create_public_app(*, miner_hotkey: str, fleet: Fleet, bundles: Callable[[], list[AttestationBundle]] | None,
                       permits: PermitCache, nonce_timeout_s: float = 5.0,
                       nonce_store: NonceStore | None = None) -> FastAPI:
-    """The public btauth API of the host."""
-    app = FastAPI(title="Spare miner host", docs_url=None, redoc_url=None, openapi_url=None)
+    """The public btauth API of the host (``bundles`` None: no ``GET /v1/bundles``)."""
+    app = FastAPI(title="Spare miner host", docs_url=None, redoc_url=None, openapi_url=None,
+                  max_body_size=MAX_BODY_BYTES)
     caller = btauth_dependency(miner_hotkey, allowed=permits.allowed, nonce_store=nonce_store)
 
-    @app.get(BUNDLES_PATH)
-    async def get_bundles(hotkey: str = Depends(caller)) -> list[AttestationBundle]:
-        log.debug("bundles requested by %s", hotkey)
-        return bundles()
+    if bundles is not None:
+        current_bundles = bundles
+
+        @app.get(BUNDLES_PATH)
+        async def get_bundles(hotkey: str = Depends(caller)) -> list[AttestationBundle]:
+            log.debug("bundles requested by %s", hotkey)
+            return current_bundles()
 
     @app.post(PUBLIC_NONCE_PATH)
     async def sign_nonce(req: NonceRequest, hotkey: str = Depends(caller)) -> NonceResponse:
@@ -89,8 +100,7 @@ def create_public_app(*, miner_hotkey: str, fleet: Fleet, bundles: Callable[[], 
             nonce_timeout_s,
         )
         if answer.signature is None:
-            code = {"unknown_device": status.HTTP_404_NOT_FOUND, "timeout": status.HTTP_504_GATEWAY_TIMEOUT}.get(
-                answer.error or "", status.HTTP_503_SERVICE_UNAVAILABLE)
+            code = _NONCE_ERROR_STATUS.get(answer.error or "", status.HTTP_503_SERVICE_UNAVAILABLE)
             raise HTTPException(code, answer.error or "not signed")
         return NonceResponse(device_pub=req.device_pub, nonce=req.nonce, signature=answer.signature)
 

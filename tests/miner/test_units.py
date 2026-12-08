@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 from pathlib import Path
 
 import aiosqlite
@@ -166,6 +167,25 @@ async def test_first_completed_and_taskset() -> None:
     assert len(tasks) == 1  # the failed one was logged and dropped
     await tasks.cancel_all()
     assert len(tasks) == 0
+
+
+async def test_a_supervised_loop_is_restarted_after_a_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ROB-13: a long-lived loop that raises (a full disk, a bug) is logged and started again, not lost."""
+    monkeypatch.setattr(Backoff, "next_delay", lambda self: 0.01)
+    runs: list[int] = []
+    done = asyncio.Event()
+
+    async def loop() -> None:
+        runs.append(len(runs))
+        if len(runs) < 3:
+            raise sqlite3.OperationalError("database is locked")
+        done.set()
+
+    tasks = TaskSet("t")
+    tasks.spawn_supervised(loop, name="attest")
+    await asyncio.wait_for(done.wait(), 2)
+    assert runs == [0, 1, 2]
+    await tasks.cancel_all()
 
 
 class RecordingSink:

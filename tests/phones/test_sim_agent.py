@@ -226,7 +226,7 @@ async def test_serial_attest_and_nonce_signatures(client: AgentClient, ca: SimCA
 async def test_session_lifecycle_and_errors(client: AgentClient, clock: ManualClock) -> None:
     identity = await client.enroll(HOTKEY)
     with pytest.raises(AgentError) as info:
-        await client.session_tick(LEASE)
+        await client.session_tick(LEASE, 1)
     assert info.value.code == ERR_NO_SESSION
     started = await client.session_start(LEASE, GATEWAY_NONCE, HOTKEY)
     assert started.user_id == FIRST_SESSION_USER_ID
@@ -236,7 +236,7 @@ async def test_session_lifecycle_and_errors(client: AgentClient, clock: ManualCl
         await client.session_start(OTHER_LEASE, GATEWAY_NONCE, HOTKEY)
     assert info.value.code == ERR_SESSION_OPEN
     with pytest.raises(AgentError) as info:
-        await client.session_tick(OTHER_LEASE)
+        await client.session_tick(OTHER_LEASE, 1)
     assert info.value.code == ERR_NO_SESSION
     with pytest.raises(AgentError) as info:
         await client.enroll(OTHER_HOTKEY, force=True)
@@ -244,7 +244,7 @@ async def test_session_lifecycle_and_errors(client: AgentClient, clock: ManualCl
     status = await client.status()
     assert (status.current_user, status.users, status.open_lease_id) == (started.user_id, [0, started.user_id], LEASE)
     clock.advance(1500)
-    tick = await client.session_tick(LEASE)
+    tick = await client.session_tick(LEASE, 1)
     assert (tick.body.seq, tick.body.served_ms, tick.body.kind) == (1, 1500, ReceiptKind.TICK)
     clock.advance(700)
     end = await client.session_end(LEASE)
@@ -258,13 +258,29 @@ async def test_session_lifecycle_and_errors(client: AgentClient, clock: ManualCl
     assert nxt.user_id == FIRST_SESSION_USER_ID + 1
 
 
+async def test_a_tick_asked_for_again_is_the_same_receipt(client: AgentClient, clock: ManualClock) -> None:
+    await client.enroll(HOTKEY)
+    await client.session_start(LEASE, GATEWAY_NONCE, HOTKEY)
+    clock.advance(500)
+    first = await client.session_tick(LEASE, 1)
+    clock.advance(500)
+    assert await client.session_tick(LEASE, 1) == first  # the host lost the answer: no new number is used up
+    second = await client.session_tick(LEASE, 2)
+    assert (second.body.seq, second.body.served_ms) == (2, 1000)
+    for bad in (1, 4, 0):  # no longer the last tick, a skipped number, never a tick
+        with pytest.raises(AgentError) as info:
+            await client.session_tick(LEASE, bad)
+        assert info.value.code == ERR_BAD_ARGS
+    assert (await client.session_end(LEASE)).body.seq == 3
+
+
 async def test_receipts_are_signed_by_k_id(client: AgentClient, clock: ManualClock) -> None:
     identity = await client.enroll(HOTKEY)
     spki = leaf_spki(identity.identity_chain)
     receipts = [(await client.session_start(LEASE, GATEWAY_NONCE, HOTKEY)).receipt]
-    for _ in range(3):
+    for seq in range(1, 4):
         clock.advance(500)
-        receipts.append(await client.session_tick(LEASE))
+        receipts.append(await client.session_tick(LEASE, seq))
     receipts.append(await client.session_end(LEASE))
     from spare.protocol.common import b64d
 
@@ -286,7 +302,7 @@ async def test_receipt_clock_is_skewed_and_monotonic(rig: Rig, clock: ManualCloc
     assert start.body.t_ms == NOW_MS - 4000
     clock.mono += 1000  # wall clock stepped backwards relative to the monotonic clock
     clock.wall -= 60_000
-    tick = await client.session_tick(LEASE)
+    tick = await client.session_tick(LEASE, 1)
     assert tick.body.served_ms == 1000
     assert tick.body.t_ms >= start.body.t_ms + tick.body.served_ms
 
@@ -492,7 +508,7 @@ async def test_reboot_loses_the_session_and_drops_connections(rig: Rig) -> None:
     status = await fresh.status()
     assert (status.boot_id, status.open_lease_id, status.current_user) == (agent.boot_id, None, 0)
     with pytest.raises(AgentError) as info:
-        await fresh.session_tick(LEASE)
+        await fresh.session_tick(LEASE, 1)
     assert info.value.code == ERR_NO_SESSION
     assert (await fresh.identity()).device_pub == identity.device_pub
     assert (await fresh.session_start(LEASE, GATEWAY_NONCE, HOTKEY)).receipt.body.seq == 0
@@ -584,7 +600,7 @@ def test_receipt_sequencing_property(steps: list[int], skew: int) -> None:
             for i, step in enumerate(steps):
                 clock.mono += step
                 clock.wall += step if i % 2 else -step  # a wall clock that jumps around
-                receipts.append(await client.session_tick(LEASE))
+                receipts.append(await client.session_tick(LEASE, i + 1))
             receipts.append(await client.session_end(LEASE))
         finally:
             await client.close()

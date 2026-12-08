@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
+import pytest
+
+from spare.chain.fake import FakeChain
+from spare.config import FINNEY_GENESIS, NetworkMismatch
+from spare.gateway.app import DB_FILE, create_app
 from spare.ledger.period import verify_period_file
 from spare.protocol.common import ZERO_HASH
 from spare.protocol.ledger import PeriodFile, parse_commitment_payload
 from spare.protocol.renter import LeaseClosed
 from spare.protocol.status import PeriodVerdict
 
-from .env import EnvFactory, phone, until
+from .env import EnvFactory, free_port, make_settings, phone, until
 
 
 async def test_quick_restart_keeps_accounts_leases_and_the_ledger(make_env: EnvFactory) -> None:
@@ -95,3 +101,22 @@ async def _committed_through(gw: object, period: int) -> bool:
         pending = await tx.uncommitted_periods()
         latest = await tx.latest_period()
     return latest is not None and latest >= period and not pending
+
+
+async def test_a_dev_gateway_refuses_a_public_chain(tmp_path: Path) -> None:
+    """SEC-4: a gateway labelled mock (fake rail, dev keys, relaxed attestation rules) refuses to start on a chain
+    whose genesis is Finney's, before it opens its database."""
+
+    class FinneyNode(FakeChain):
+        async def genesis_hash(self) -> str:
+            return FINNEY_GENESIS
+
+    chain = FinneyNode()
+    await chain.connect()
+    settings = make_settings(tmp_path / "data", free_port())
+    app = create_app(settings, chain, manage_chain=False)
+    with pytest.raises(NetworkMismatch, match="dev network"):
+        async with app.router.lifespan_context(app):
+            pass
+    assert not (settings.state_dir("gateway") / DB_FILE).exists()
+    await chain.close()

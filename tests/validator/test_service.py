@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,13 +14,14 @@ from pydantic import ValidationError
 from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain
 from spare.config import FINNEY_GENESIS, TESTNET_GENESIS, Network, Settings, ValidatorConfig
+from spare.validator import loops
 from spare.validator.hidden_jobs import HiddenJobRunner
 from spare.validator.main import parse_args, run_validator, sim_root_from_args
 from spare.validator.service import ServiceOptions, ValidatorStartupError
 from spare.validator.status_api import parse_listen
 from spare.validator.store import ProbeRow, ValidatorStore, VerdictRow
 
-from .helpers import SIM_CA, World, validator_service
+from .helpers import SIM_CA, World, eventually, validator_service
 
 
 class _PublicGenesisChain(FakeChain):
@@ -32,9 +34,11 @@ class _PublicGenesisChain(FakeChain):
 
 
 @pytest.mark.parametrize("genesis", [FINNEY_GENESIS, "0x" + TESTNET_GENESIS])
-async def test_sim_anchors_are_refused_on_a_public_genesis(world: World, tmp_path: Path, genesis: str) -> None:
+async def test_a_dev_network_is_refused_on_a_public_chain(world: World, tmp_path: Path, genesis: str) -> None:
+    """The mock label (fake burns, relaxed attestation rules, the sim trust root) is refused on Finney's or
+    testnet's chain right after connecting, before anything is opened."""
     svc = validator_service(world, tmp_path / "v", chain=_PublicGenesisChain(genesis))
-    with pytest.raises(ValidatorStartupError, match="simulation trust root"):
+    with pytest.raises(ValidatorStartupError, match="dev network"):
         await svc.start()
     assert not (tmp_path / "v" / "validator.sqlite3").exists()
 
@@ -89,6 +93,58 @@ async def test_run_loop_serves_advertises_and_stops_cleanly(world: World, tmp_pa
         assert await store.chain_cursor() is not None
     finally:
         await store.close()
+
+
+async def test_a_crashing_loop_is_restarted_and_shows_in_readiness(world: World, tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """ROB-13: an error no loop expected (a locked database, an event layout a runtime upgrade changed) neither ends
+    the validator nor its loop: the chain scan retries the step, any other loop is restarted, and readiness reports
+    the loop while it waits for its restart."""
+    monkeypatch.setattr(loops, "RESTART_MIN_S", 0.3)
+    svc = validator_service(world, tmp_path / "v")
+    await svc.start()
+    crashes = 0
+    run_jobs = svc.hidden_jobs.run
+
+    async def locked(stop: asyncio.Event) -> None:
+        nonlocal crashes
+        crashes += 1
+        if crashes == 1:
+            raise sqlite3.OperationalError("database is locked")
+        await run_jobs(stop)
+
+    scans = 0
+    scan_once = svc.watcher.scan_once
+
+    async def new_layout() -> int:
+        nonlocal scans
+        scans += 1
+        if scans == 1:
+            raise KeyError("amount")
+        return await scan_once()
+
+    monkeypatch.setattr(svc.hidden_jobs, "run", locked)
+    monkeypatch.setattr(svc.watcher, "scan_once", new_layout)
+    stop = asyncio.Event()
+    task = asyncio.create_task(svc.run(stop))
+    try:
+        async def down() -> bool:
+            return svc.loops is not None and "hidden-jobs" in svc.loops.down
+
+        await eventually(down)
+        assert not (await svc.ready())["loops"]
+
+        async def recovered() -> bool:
+            return crashes == 2 and scans >= 2 and not await down()
+
+        await eventually(recovered)
+        assert (await svc.ready())["loops"] and not task.done()
+    finally:
+        stop.set()
+        try:
+            await asyncio.wait_for(task, 10)
+        finally:
+            await svc.close()
 
 
 def test_cli_arguments(tmp_path: Path) -> None:

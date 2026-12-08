@@ -247,9 +247,9 @@ class SimPhone:
         self._session = _Session(lease_id=lease_id, user_id=started.user_id, boot_id=self._boot_id or "")
         return started.receipt
 
-    async def tick(self, lease_id: str) -> Receipt:
+    async def tick(self, lease_id: str, seq: int) -> Receipt:
         client = await self._client_ready()
-        return await client.session_tick(lease_id)
+        return await client.session_tick(lease_id, seq)
 
     async def end_session(self, lease_id: str) -> Receipt | None:
         """END receipt, or None when the phone has no open session (e.g. after a reboot). Idempotent."""

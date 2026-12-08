@@ -343,10 +343,14 @@ class AgentClient:
             raise AgentProtocolError(f"session_start: user_id {user_id} is not a secondary user")
         return SessionStarted(user_id=user_id, receipt=receipt)
 
-    async def session_tick(self, lease_id: str, *, timeout_s: float | None = None) -> Receipt:
-        """Next TICK receipt of the open session."""
-        r = await self.request("session_tick", {"lease_id": lease_id}, timeout_s=timeout_s)
-        return _receipt(r, lease_id, ReceiptKind.TICK)
+    async def session_tick(self, lease_id: str, seq: int, *, timeout_s: float | None = None) -> Receipt:
+        """The TICK receipt numbered ``seq`` of the open session: issued now if ``seq`` is the next number, the last
+        one again if it was just issued (a retry after a lost answer). ``AgentError('bad_args')`` otherwise."""
+        r = await self.request("session_tick", {"lease_id": lease_id, "seq": seq}, timeout_s=timeout_s)
+        receipt = _receipt(r, lease_id, ReceiptKind.TICK)
+        if receipt.body.seq != seq:
+            raise AgentProtocolError(f"session_tick: receipt has seq {receipt.body.seq}, expected {seq}")
+        return receipt
 
     async def session_end(self, lease_id: str, *, timeout_s: float | None = None) -> Receipt:
         """END receipt; the phone switches back to user 0 and removes the throwaway user.
