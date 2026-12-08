@@ -12,10 +12,11 @@ from spare.ledger.leaves import build_adjustment_leaf
 from spare.protocol.common import new_lease_id
 from spare.protocol.ledger import LeafKind, LedgerLeaf, Rail
 from spare.validator.adjustments import IgnoredAdjustment, adjustment_row, card_floor, check_adjustments, lease_row
+from spare.validator.runner import Round
 from spare.validator.service import ValidatorService
 from tests.scoring.builders import adjustment_leaf, lease_id, lease_leaf
 
-from .helpers import World, announcement, device_pub_of, make_bundle
+from .helpers import Miner, World, announcement, device_pub_of, make_bundle
 
 Why = IgnoredAdjustment
 
@@ -61,9 +62,8 @@ def test_the_card_index_horizon_is_180_days() -> None:
     assert card_floor(10_000, 7_000_000) == 10_000 - 2_222  # rounded up: never a period too few
 
 
-async def test_invented_refunds_are_left_out_and_counted(world: World, service: ValidatorService) -> None:
-    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=41)])
-    stranger = await world.add_miner(2, [])
+async def _card_lease(world: World, service: ValidatorService, miner: Miner) -> LedgerLeaf:
+    """A verified phone of ``miner`` rented and released on the card rail: its lease leaf (its period still open)."""
     phone = miner.phones[0]
     period = await world.current_attest_period()
     await world.enter_attest_period(period)
@@ -78,7 +78,25 @@ async def test_invented_refunds_are_left_out_and_counted(world: World, service: 
             "device_pub": await device_pub_of(miner, phone), "max_minutes": 1})).json()
         await asyncio.sleep(1.2)
         closed = (await client.delete(f"/v1/leases/{lease['lease_id']}", headers=headers)).json()
-    original = LedgerLeaf.model_validate(closed["leaf"])
+    return LedgerLeaf.model_validate(closed["leaf"])
+
+
+async def _score_after(world: World, service: ValidatorService, period: int) -> Round:
+    """Close, commit and settle ``period``, then run one validator round over a window that holds it."""
+    while (period + 1 + world.settings.timing.settlement_periods) * world.period_ms > world.clock():
+        await world.advance(1)
+    await world.advance(1)
+    await service.watcher.scan_to_head()
+    await service.ledger.check_once()
+    current = await service.runner.score_round()
+    assert current is not None and current.window.first_period <= period <= current.window.last_period
+    return current
+
+
+async def test_invented_refunds_are_left_out_and_counted(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=41)])
+    stranger = await world.add_miner(2, [])
+    original = await _card_lease(world, service, miner)
     later = original.period + 1
     honest = build_adjustment_leaf(original, period=later, adj_seq=1, amount_uusd=-10)
     world.gateway.extra_leaves[later] = [
@@ -87,14 +105,25 @@ async def test_invented_refunds_are_left_out_and_counted(world: World, service: 
         honest.model_copy(update={"adj_seq": 3, "miner_hotkey": stranger.hotkey}),  # charged to another miner
         honest.model_copy(update={"lease_id": new_lease_id()}),  # a lease that never was
     ]
-    while (later + 1 + world.settings.timing.settlement_periods) * world.period_ms > world.clock():
-        await world.advance(1)
-    await world.advance(1)
-    await service.watcher.scan_to_head()
-    await service.ledger.check_once()
-    current = await service.runner.score_round()
-    assert current is not None and current.window.first_period <= original.period < later <= current.window.last_period
+    current = await _score_after(world, service, later)
+    assert current.window.first_period <= original.period
     assert current.ignored_adjustments == {"exceeds_lease": 1, "lease_mismatch": 1, "no_lease": 1}
     kept = [leaf for p in current.inputs.periods for leaf in p.leaves if leaf.kind is LeafKind.ADJUSTMENT]
     assert kept == [honest]
     assert (await service.runner.status()).ignored_adjustments == current.ignored_adjustments
+
+
+async def test_an_unpaid_charge_taken_back_in_its_lease_s_own_period_counts(world: World,
+                                                                            service: ValidatorService) -> None:
+    """G.3 x H.1: when a card lease of a disputed account ends, the gateway takes its unpaid charge back as an
+    adjustment in the lease leaf's own period (ref_period == period, adj_seq 1, spare.gateway.refunds
+    .take_back_unpaid). Validators count it like any other refund of that lease."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=41)])
+    original = await _card_lease(world, service, miner)
+    assert original.amount_uusd > 0
+    clawback = build_adjustment_leaf(original, period=original.period, adj_seq=1, amount_uusd=-original.amount_uusd)
+    world.gateway.extra_leaves[original.period] = [clawback]
+    current = await _score_after(world, service, original.period)
+    assert current.ignored_adjustments == {}
+    kept = [leaf for p in current.inputs.periods for leaf in p.leaves if leaf.lease_id == original.lease_id]
+    assert sorted(kept, key=lambda leaf: leaf.adj_seq) == [original, clawback]
