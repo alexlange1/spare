@@ -255,6 +255,8 @@ async def test_gamma_mint_spend_and_reads(localnet: Localnet) -> None:
     assert finalized >= spent.block
     after = await chain.gamma_spent(netuid, service.hotkey_ss58, renter.hotkey_ss58, finalized)
     assert after - before == 2 * 10**9
+    assert (await chain.gamma_spends(netuid, service.hotkey_ss58, finalized))[renter.hotkey_ss58] == after
+    assert await chain.account_nonce(renter.coldkey_ss58) > 0
 
 
 async def test_serving_and_service(localnet: Localnet) -> None:

@@ -145,6 +145,25 @@ async def test_reads_map_pruned_state_and_transport_failures() -> None:
         await chain._read(offline)
 
 
+async def test_gamma_spends_and_account_nonce_decode_their_reads() -> None:
+    seen: list[Any] = []
+
+    async def query_map(item: Any, params: Any = None, *, block: int | None = None) -> list[tuple[Any, Any]]:
+        seen.append((item, params, block))
+        return [(("5Renter1",), 2_000), ("5Renter2", 0), ("5Renter3", 7)]
+
+    async def query(item: Any, params: Any = None, *, block: int | None = None) -> Any:
+        seen.append((item, params, block))
+        return {"nonce": 41, "data": {"free": 5}}
+
+    chain = BittensorChain("local", "ws://127.0.0.1:9944",
+                           client=SimpleNamespace(endpoint="ws://127.0.0.1:9944", query_map=query_map, query=query))
+    assert await chain.gamma_spends(2, "5Service", 900) == {"5Renter1": 2_000, "5Renter3": 7}
+    assert await chain.account_nonce("5Buyback") == 41
+    assert seen[0][1:] == ([2, "5Service"], 900) and seen[0][0][1] == "GammaSpent"
+    assert seen[1][1:] == (["5Buyback"], None) and seen[1][0][1] == "Account"
+
+
 async def test_genesis_hash_is_normalised() -> None:
     assert await _chain().genesis_hash() == LOCAL_GENESIS
 

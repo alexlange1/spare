@@ -76,6 +76,32 @@ async def test_gamma_mint_spend_and_spent_reads(net: Net) -> None:
     assert await chain.gamma_spent(netuid, "owner-hot", "nobody", spent.block) == 0
 
 
+async def test_gamma_spends_lists_every_spender_at_a_service_in_one_read(net: Net) -> None:
+    chain, netuid = net.chain, net.netuid
+    await chain.sudo_set(netuid, "gamma_enabled", True)
+    await chain.sudo_set(netuid, "tao_usd_uusd", UUSD_400)
+    assert (await chain.set_service(netuid, "https://gateway.spare.test/services", net.owner)).success
+    for renter in net.miners:
+        assert (await chain.mint_gamma(netuid, renter, TAO)).success
+    first = await chain.spend_gamma(netuid, "owner-hot", "miner0-hot", 2 * 10**9)
+    second = await chain.spend_gamma(netuid, "owner-hot", "miner1-hot", 3 * 10**9)
+    assert await chain.gamma_spends(netuid, "owner-hot", first.block - 1) == {}
+    assert await chain.gamma_spends(netuid, "owner-hot", first.block) == {"miner0-hot": 2 * 10**9}
+    assert await chain.gamma_spends(netuid, "owner-hot", second.block) == {"miner0-hot": 2 * 10**9,
+                                                                           "miner1-hot": 3 * 10**9}
+    assert await chain.gamma_spends(netuid, "miner0-hot", second.block) == {}  # another service
+
+
+async def test_account_nonce_counts_included_extrinsics(net: Net) -> None:
+    chain, netuid = net.chain, net.netuid
+    before = await chain.account_nonce("owner-cold")
+    assert (await chain.stake_burn(netuid, 3 * TAO, net.owner, hotkey_ss58="owner-hot")).success
+    refused = await chain.stake_burn(netuid, 1_000, net.owner, hotkey_ss58="owner-hot")
+    assert not refused.success  # a failed extrinsic is included all the same and uses its nonce
+    assert await chain.account_nonce("owner-cold") == before + 2
+    assert await chain.account_nonce("nobody") == 0
+
+
 async def test_tiny_gamma_mints_are_refused(net: Net) -> None:
     await net.chain.sudo_set(net.netuid, "gamma_enabled", True)
     await net.chain.sudo_set(net.netuid, "tao_usd_uusd", UUSD_400)

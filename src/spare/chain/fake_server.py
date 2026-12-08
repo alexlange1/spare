@@ -162,6 +162,8 @@ HANDLERS: dict[str, Handler] = {
     "gamma_spent": lambda c, p: c.gamma_spent(
         _int(p, "netuid"), _str(p, "service_hotkey"), _str(p, "hotkey"), _int(p, "block")
     ),
+    "gamma_spends": lambda c, p: c.gamma_spends(_int(p, "netuid"), _str(p, "service_hotkey"), _int(p, "block")),
+    "account_nonce": lambda c, p: c.account_nonce(_str(p, "ss58")),
     "serve_endpoint": lambda c, p: c.serve_endpoint(
         _int(p, "netuid"), _str(p, "ip"), _int(p, "port"), decode_signer(p["signer"])
     ),

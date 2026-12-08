@@ -411,6 +411,7 @@ class FakeChain:
         self._tao_usd.set(0, None)
         self._gamma_deposits: dict[tuple[int, str], int] = {}
         self._gamma_spent: dict[tuple[int, str, str], _History[int]] = {}
+        self._nonces: dict[str, int] = {}  # included extrinsics per signer
         self._snapshot(0)
 
     # ------------------------------------------------------------------ lifecycle
@@ -467,6 +468,8 @@ class FakeChain:
             hashlib.sha256(body).digest(),
         )
         self._blocks.append(_Block(number, block_hash, timestamp, extrinsics))
+        for extrinsic in extrinsics:
+            self._nonces[extrinsic.signer] = self._nonces.get(extrinsic.signer, 0) + 1
         self._pending = []
         self._snapshot(number)
         waiters, self._waiters = self._waiters, []
@@ -727,6 +730,16 @@ class FakeChain:
         history = self._gamma_spent.get((netuid, service_hotkey, hotkey))
         value = history.at(at) if history is not None else None
         return value or 0
+
+    async def gamma_spends(self, netuid: int, service_hotkey: str, block: int) -> dict[str, int]:
+        at = self._check_state(block)
+        spends = {key[2]: history.at(at) or 0 for key, history in self._gamma_spent.items()
+                  if key[:2] == (netuid, service_hotkey)}
+        return {hotkey: units for hotkey, units in sorted(spends.items()) if units}
+
+    async def account_nonce(self, ss58: str) -> int:
+        self._ensure_available()
+        return self._nonces.get(ss58, 0)
 
     # ------------------------------------------------------------------ ChainAdapter: transactions
 

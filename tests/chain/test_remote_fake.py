@@ -92,6 +92,8 @@ async def _scenario(chain: Any) -> list[Any]:
         await chain.tao_usd_uusd(),
         await chain.tao_usd_uusd(1),
         await chain.gamma_spent(netuid, "owner-hot", "miner1-hot", head),
+        await chain.gamma_spends(netuid, "owner-hot", head),
+        await chain.account_nonce("owner-cold"),
         await chain.service_url(netuid, "owner-hot"),
         await chain.wait_for_block(head, 1.0),
     ]

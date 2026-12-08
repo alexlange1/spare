@@ -21,7 +21,9 @@ Mapping of the contract onto the SDK (verified against the installed source and 
 * ``emission_snapshot`` — ``SubnetAlphaOutEmission`` × tempo × the miner slot of the subnet's emission
   weights, plus the EMA price ``SubnetMovingPrice``.
 * ``tao_usd_uusd`` — the accepted price of ``TaoUsdPrice`` at the block (the chain's ``tao_usd_price_at``).
-* ``gamma_spent`` — raw ``GammaSpent`` units (10^9 per gamma, one gamma per US dollar).
+* ``gamma_spent`` — raw ``GammaSpent`` units (10^9 per gamma, one gamma per US dollar); ``gamma_spends`` iterates
+  ``GammaSpent`` under the ``(netuid, service_hotkey)`` prefix at a block in one ``query_map``.
+* ``account_nonce`` — ``System.Account`` nonce at the head (included extrinsics only, not the pool).
 * ``block_timestamp_ms`` — the ``Timestamp.set`` inherent of the block body (survives state pruning), else
   ``Timestamp.Now`` at the block.
 
@@ -439,6 +441,16 @@ class BittensorChain:
 
     async def gamma_spent(self, netuid: int, service_hotkey: str, hotkey: str, block: int) -> int:
         return int(await self.query(st.SubtensorModule.GammaSpent, [netuid, service_hotkey, hotkey], block) or 0)
+
+    async def gamma_spends(self, netuid: int, service_hotkey: str, block: int) -> dict[str, int]:
+        rows = await self._read(lambda: self._client.query_map(st.SubtensorModule.GammaSpent, [netuid, service_hotkey],
+                                                               block=block))
+        spends = {str(key[0] if isinstance(key, (tuple, list)) else key): int(units or 0) for key, units in rows}
+        return {hotkey: units for hotkey, units in sorted(spends.items()) if units}
+
+    async def account_nonce(self, ss58: str) -> int:
+        account = await self.query(st.System.Account, [ss58])
+        return int(account["nonce"]) if account else 0
 
     # ------------------------------------------------------------------ transactions
 

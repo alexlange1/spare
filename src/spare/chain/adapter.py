@@ -173,6 +173,15 @@ class ChainAdapter(Protocol):
         """Cumulative gamma units ``hotkey`` spent at ``service_hotkey`` (read at a finalized block)."""
         ...
 
+    async def gamma_spends(self, netuid: int, service_hotkey: str, block: int) -> dict[str, int]:
+        """Cumulative gamma units every hotkey that ever spent at ``service_hotkey`` has spent there, by hotkey,
+        read at ``block`` in one query (``GammaSpent`` iterated under the ``(netuid, service_hotkey)`` prefix)."""
+        ...
+
+    async def account_nonce(self, ss58: str) -> int:
+        """The account's nonce at the head: how many of its extrinsics are included so far (failed ones too)."""
+        ...
+
     async def serve_endpoint(self, netuid: int, ip: str, port: int, signer: KeyBundle) -> TxResult:
         """Publish ``ip:port`` for ``signer.hotkey`` (``ServeAxon``)."""
         ...

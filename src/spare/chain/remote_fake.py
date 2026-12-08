@@ -181,6 +181,13 @@ class RemoteFakeChain:
             await self._call("gamma_spent", netuid=netuid, service_hotkey=service_hotkey, hotkey=hotkey, block=block)
         )
 
+    async def gamma_spends(self, netuid: int, service_hotkey: str, block: int) -> dict[str, int]:
+        spends = await self._call("gamma_spends", netuid=netuid, service_hotkey=service_hotkey, block=block)
+        return {str(hotkey): int(units) for hotkey, units in spends.items()}
+
+    async def account_nonce(self, ss58: str) -> int:
+        return int(await self._call("account_nonce", ss58=ss58))
+
     async def serve_endpoint(self, netuid: int, ip: str, port: int, signer: KeyBundle) -> TxResult:
         return decode_tx(
             await self._call("serve_endpoint", netuid=netuid, ip=ip, port=port, signer=encode_signer(signer))
