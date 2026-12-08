@@ -43,18 +43,37 @@ Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", m
 """Lower-case slug, e.g. ``pixel-8a``."""
 
 
-def _check_b64(value: str) -> str:
+def _decode_b64(value: str) -> bytes:
     try:
         decoded = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("not valid base64") from exc
     if not decoded:
         raise ValueError("base64 value must not be empty")
+    return decoded
+
+
+def _check_b64(value: str) -> str:
+    _decode_b64(value)
     return value
 
 
 B64 = Annotated[str, StringConstraints(min_length=4, max_length=8_000_000), AfterValidator(_check_b64)]
 """Standard base64 with padding, non-empty, strictly validated."""
+
+MAX_CERT_BYTES = 16 * 1024
+"""Largest DER certificate accepted in an attestation chain (real ones are 0.5 to 1.5 KiB)."""
+
+
+def _check_cert_b64(value: str) -> str:
+    if len(_decode_b64(value)) > MAX_CERT_BYTES:
+        raise ValueError(f"certificate larger than {MAX_CERT_BYTES} bytes")
+    return value
+
+
+CertB64 = Annotated[str, StringConstraints(min_length=4, max_length=4 * ((MAX_CERT_BYTES + 2) // 3)),
+                    AfterValidator(_check_cert_b64)]
+"""One DER certificate of an attestation chain in base64 (at most :data:`MAX_CERT_BYTES` decoded)."""
 
 SigHex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{128}$")]
 """A 64-byte sr25519 or ed25519 signature as 128 lower-case hex characters."""

@@ -82,6 +82,13 @@ export const MinerScoreSchema = z.object({
 });
 export type MinerScore = z.infer<typeof MinerScoreSchema>;
 
+export const FactoryBatchSchema = z.object({
+  batch: hex64(),
+  device_ids: nonNegInt(),
+  hotkeys: nonNegInt(),
+  flagged: z.boolean(),
+});
+
 export const ValidatorStatusSchema = z.object({
   generated_ms: int(),
   version: z.string(),
@@ -101,6 +108,7 @@ export const ValidatorStatusSchema = z.object({
   emission_rao: nonNegInt(),
   u_eff: ratio(),
   miners: z.array(MinerScoreSchema).default([]),
+  factory_batches: z.array(FactoryBatchSchema).default([]),
 });
 export type ValidatorStatus = z.infer<typeof ValidatorStatusSchema>;
 
@@ -215,6 +223,7 @@ export const WIRE_SCHEMAS = {
   ValidatorStatus: ValidatorStatusSchema,
   MinerScore: MinerScoreSchema,
   DeviceVerdict: DeviceVerdictSchema,
+  FactoryBatch: FactoryBatchSchema,
   ScreenInfo: ScreenInfoSchema,
   Offer: OfferSchema,
   Lease: LeaseSchema,

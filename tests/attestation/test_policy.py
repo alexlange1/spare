@@ -24,8 +24,17 @@ from spare.protocol.status import RejectReason
 
 def test_every_rule_maps_to_a_reason_and_defaults() -> None:
     assert set(RULE_REASON) == set(Rule)
-    assert DEFAULT_MODES[Rule.UNKNOWN_TAG] is Mode.SHADOW
-    assert all(mode is Mode.ENFORCE for rule, mode in DEFAULT_MODES.items() if rule is not Rule.UNKNOWN_TAG)
+    assert {rule for rule, mode in DEFAULT_MODES.items() if mode is Mode.SHADOW} == {Rule.UNKNOWN_TAG,
+                                                                                      Rule.RKP_REQUIRED}
+    assert all(mode is Mode.ENFORCE for rule, mode in DEFAULT_MODES.items()
+               if rule not in (Rule.UNKNOWN_TAG, Rule.RKP_REQUIRED))
+
+
+def test_rkp_required_models_from_settings() -> None:
+    assert "pixel-9" in PolicyConfig.from_settings(Settings(network=Network.MOCK)).rkp_required_models
+    custom = Settings(network=Network.MOCK, attestation_rkp_required_models=["fairphone-5"])
+    assert PolicyConfig.from_settings(custom).rkp_required_models == {"fairphone-5"}
+    assert PolicyConfig().rkp_required_models == frozenset()
 
 
 def test_from_settings_parses_modes() -> None:

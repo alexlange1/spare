@@ -234,6 +234,14 @@ class SimPhoneSpec(BaseModel):
     seed: int = 0
 
 
+# Attested model slugs of phones that ship with remote key provisioning (Pixel 6 and later): their attestation keys
+# should never be factory (keybox) keys. Feeds the attestation rule ``rkp_required`` (shadow until enforced).
+DEFAULT_RKP_REQUIRED_MODELS = (
+    "pixel-6", "pixel-6-pro", "pixel-6a", "pixel-7", "pixel-7-pro", "pixel-7a", "pixel-fold", "pixel-tablet",
+    "pixel-8", "pixel-8-pro", "pixel-8a", "pixel-9", "pixel-9-pro", "pixel-9-pro-xl", "pixel-9-pro-fold", "pixel-9a",
+    "pixel-10", "pixel-10-pro", "pixel-10-pro-xl", "pixel-10-pro-fold",
+)
+
 _ORIGIN_RE = re.compile(r"^https?://[^/?#\s]+$")
 
 
@@ -297,6 +305,9 @@ class ValidatorConfig(BaseModel):
     renter_api_key_file: Path | None = None
     challenge_base_url: str | None = None  # hidden-job page base URL; None: public_url + "/c"
     version_key: int = 100  # major*10000 + minor*100 + patch
+    factory_fanout_max: int = Field(
+        default=16, ge=1, description="device_ids one factory batch key may back under one hotkey before the "
+                                      "devices get the factory_fanout shadow reason")
 
     @property
     def effective_challenge_base_url(self) -> str:
@@ -350,9 +361,12 @@ class Settings(BaseSettings):
         default_factory=dict,
         description=("rule -> enforce|shadow|off; rules: root, chain, expiry, revocation, lost_device, status_list, "
                      "unknown_tag, security_level, locked, verified_boot, challenge, key_params, app_id, id_fields, "
-                     "patch_age, model_match, bundle_sig, anchor, freshness"),
+                     "patch_age, model_match, bundle_sig, anchor, freshness, rkp_required"),
     )
     attestation_max_patch_age_months: int = Field(default=24, ge=1)
+    attestation_rkp_required_models: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_RKP_REQUIRED_MODELS),
+        description="attested model slugs that must present RKP chains (rule rkp_required)")
     agent_signing_digests: list[str] = Field(
         default_factory=list, description="SHA-256 hex of the agent release signing certs (':' separators allowed)"
     )

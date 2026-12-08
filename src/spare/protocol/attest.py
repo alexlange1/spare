@@ -14,7 +14,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from .common import B64, SS58, Hex64, WireModel
+from .common import B64, SS58, CertB64, Hex64, WireModel
 from .devices import HostInfo
 
 TAG_BUNDLE = b"spare/bundle/v1"
@@ -52,8 +52,8 @@ class AttestationBundle(WireModel):
     attest_period: int = Field(ge=0)
     anchor_block: int = Field(ge=0)
     anchor_block_hash: Hex64
-    identity_chain: list[B64] = Field(min_length=2, max_length=8)
-    serial_chain: list[B64] = Field(min_length=2, max_length=8)
+    identity_chain: list[CertB64] = Field(min_length=2, max_length=8)
+    serial_chain: list[CertB64] = Field(min_length=2, max_length=8)
     identity_sig: B64
     host: HostInfo
     created_ms: int = Field(ge=0)

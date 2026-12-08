@@ -7,8 +7,10 @@
   every certificate in both chains, the ``K_id`` bundle signature and the device-property match
   (docs/ARCHITECTURE.md §6 and D5/D6).
 * :func:`verify_nonce_signature` — a ``K_id`` answer to a validator's liveness nonce.
+* :func:`proves_ownership` — whether an identity verdict proves that its announcer holds a ``device_pub``.
 
-Signatures are ECDSA P-256 with SHA-256 (DER encoded), verified with ``cryptography`` directly.
+Signatures are ECDSA P-256 with SHA-256 (DER encoded), verified with ``cryptography`` directly. Every malformed
+input maps to a rejection: neither verifier raises for bad input.
 """
 
 from __future__ import annotations
@@ -136,6 +138,7 @@ class IdentityVerdict:
     model: str | None
     security_level: SecurityLevel | None
     flags: tuple[str, ...]
+    factory_batch: str | None = None  # SPKI SHA-256 of the batch key of a factory chain (see ChainReport)
 
 
 @dataclass(frozen=True)
@@ -155,6 +158,7 @@ class BundleVerdict:
     facts: AttestedFacts
     cert_serials: tuple[str, ...]  # X.509 serials of both chains (status-list keys), for later re-checks
     flags: tuple[str, ...]
+    factory_batches: tuple[str, ...] = ()  # batch keys of the factory chains among K_id and K_ser (sorted)
 
     def to_device_verdict(self) -> DeviceVerdict:
         return DeviceVerdict(device_pub=self.device_pub, ok=self.ok, reasons=list(self.reasons),
@@ -236,7 +240,21 @@ def _common_findings(report: ChainReport, key: str) -> list[Violation]:
     return found
 
 
+def _checker_failed(exc: Exception) -> Violation:
+    """The fatal violation for an unexpected exception while checking attacker-supplied input."""
+    logger.warning("attestation check failed: %s", type(exc).__name__, exc_info=True)
+    return Violation(Rule.CHAIN, f"attestation could not be checked ({type(exc).__name__})", fatal=True)
+
+
 # ---------------------------------------------------------------------------------------------- K_id
+
+
+def proves_ownership(identity: IdentityVerdict, device_pub: str) -> bool:
+    """True if ``identity`` proves that its announcer holds ``device_pub``'s ``K_id``: the chain verifies for the
+    announcing hotkey (``K_id`` was attested with that hotkey's enrollment challenge, so no other hotkey can present
+    a verifying chain for it) and its leaf key is ``device_pub``. Only a proven announcement may claim a
+    ``device_pub`` on the gateway hub or a validator's probe link."""
+    return identity.ok and identity.device_pub == device_pub
 
 
 def verify_identity_chain(identity_chain: Sequence[bytes], *, miner_hotkey: str,
@@ -246,8 +264,22 @@ def verify_identity_chain(identity_chain: Sequence[bytes], *, miner_hotkey: str,
     Checks: chain and root pin (expiry ignored), challenge ``enroll_challenge(miner_hotkey)``, EC P-256 SIGN
     GENERATED, app id ``network.spare.agent`` with an allowed signing digest, hardware security level,
     locked + Verified boot, attested brand/model/manufacturer, unknown tags. No revocation (see
-    :func:`verify_bundle`), so the verdict is time independent.
+    :func:`verify_bundle`), so the verdict is time independent. Never raises: a chain that cannot be checked is
+    rejected with ``BAD_CHAIN``.
     """
+    try:
+        return _verify_identity_chain(identity_chain, miner_hotkey, config)
+    except Exception as exc:
+        result = evaluate([_checker_failed(exc)], config.policy)
+        return IdentityVerdict(
+            ok=False, reasons=result.reasons, shadow_reasons=(), findings=result.violations,
+            chain_fingerprint=chain_fingerprint(identity_chain), miner_hotkey=miner_hotkey, identity_spki_der=None,
+            device_pub=None, kind=ChainKind.OTHER, root_label=None, cert_serials=(), manufacturer=None, brand=None,
+            model=None, security_level=None, flags=())
+
+
+def _verify_identity_chain(identity_chain: Sequence[bytes], miner_hotkey: str,
+                           config: VerifierConfig) -> IdentityVerdict:
     report = verify_chain(identity_chain, config.anchors, expiry=ExpiryPolicy.IGNORE)
     findings = list(report.violations)
     kd = report.key_description
@@ -270,7 +302,7 @@ def verify_identity_chain(identity_chain: Sequence[bytes], *, miner_hotkey: str,
         manufacturer=kd.id_text("attestation_id_manufacturer") if kd else None,
         brand=kd.id_text("attestation_id_brand") if kd else None,
         model=kd.id_text("attestation_id_model") if kd else None,
-        security_level=level, flags=tuple(_record_flags(kd, "identity")))
+        security_level=level, flags=tuple(_record_flags(kd, "identity")), factory_batch=report.factory_batch)
 
 
 # ---------------------------------------------------------------------------------------------- bundle
@@ -321,6 +353,13 @@ def _spec_findings(spec: DeviceSpec | None, identity: IdentityVerdict) -> list[V
     return out
 
 
+def _rkp_findings(facts: AttestedFacts, policy: PolicyConfig) -> list[Violation]:
+    """A model that ships with remote key provisioning must present RKP chains for both keys."""
+    if facts.model_slug not in policy.rkp_required_models or (facts.identity_rkp and facts.serial_rkp):
+        return []
+    return [Violation(Rule.RKP_REQUIRED, "this model uses remote key provisioning, but a chain is not an RKP chain")]
+
+
 def _signature_findings(bundle: AttestationBundle, identity: IdentityVerdict,
                         serial_report: ChainReport) -> list[Violation]:
     if identity.device_pub is not None and identity.device_pub != bundle.device_pub:
@@ -360,6 +399,11 @@ def _facts(identity: IdentityVerdict, serial_kd: KeyDescription | None, serial_r
         identity_rkp=identity.kind is ChainKind.RKP, serial_rkp=serial_report.kind is ChainKind.RKP)
 
 
+_NO_FACTS = AttestedFacts(manufacturer=None, brand=None, model=None, model_slug=None, os_version=None,
+                          android_release=None, sdk_int=None, os_patch_level=None, security_level=None,
+                          identity_rkp=False, serial_rkp=False)
+
+
 def verify_bundle(bundle: AttestationBundle, *, config: VerifierConfig, anchor: AnchorBlock,
                   current_attest_period: int, status_list: StatusList, now: datetime | None = None,
                   identity: IdentityVerdict | None = None, announced_spec: DeviceSpec | None = None,
@@ -369,11 +413,26 @@ def verify_bundle(bundle: AttestationBundle, *, config: VerifierConfig, anchor: 
     ``anchor`` is the caller's own finalized read of block ``bundle.anchor_block``; ``K_ser`` validity is
     evaluated as of ``anchor.timestamp``. ``identity`` may be a cached :class:`IdentityVerdict`; it is used
     only if it matches this bundle's identity chain and miner hotkey. ``now`` (default: the current time) only
-    decides status-list staleness, which blocks ``new_admission`` s.
+    decides status-list staleness, which blocks ``new_admission`` s. Never raises for bad input (a bundle that
+    cannot be checked is rejected with ``BAD_CHAIN``); a naive ``anchor.timestamp`` is a caller bug (ValueError).
     """
     if anchor.timestamp.tzinfo is None:
         raise ValueError("anchor.timestamp must be timezone aware")
     now = now or datetime.now(UTC)
+    try:
+        return _verify_bundle(bundle, config, anchor, current_attest_period, status_list, now, identity,
+                              announced_spec, new_admission)
+    except Exception as exc:
+        result = evaluate([_checker_failed(exc)], config.policy)
+        return BundleVerdict(
+            ok=False, reasons=result.reasons, shadow_reasons=(), violations=result.violations,
+            device_pub=bundle.device_pub, miner_hotkey=bundle.miner_hotkey, attest_period=bundle.attest_period,
+            device_id=None, identity_spki_der=None, facts=_NO_FACTS, cert_serials=(), flags=())
+
+
+def _verify_bundle(bundle: AttestationBundle, config: VerifierConfig, anchor: AnchorBlock, current_attest_period: int,
+                   status_list: StatusList, now: datetime, identity: IdentityVerdict | None,
+                   announced_spec: DeviceSpec | None, new_admission: bool) -> BundleVerdict:
     identity_der = _decode_chain(bundle.identity_chain)
     serial_der = _decode_chain(bundle.serial_chain)
     if (identity is None or identity.chain_fingerprint != chain_fingerprint(identity_der)
@@ -391,6 +450,8 @@ def verify_bundle(bundle: AttestationBundle, *, config: VerifierConfig, anchor: 
                                      max_age=config.status_list_max_age, now=now)
     findings += _signature_findings(bundle, identity, serial_report)
     findings += _spec_findings(announced_spec, identity)
+    facts = _facts(identity, serial_kd, serial_report)
+    findings += _rkp_findings(facts, config.policy)
     result = evaluate(findings, config.policy)
 
     serial_text = serial_kd.id_text("attestation_id_serial") if serial_kd else None
@@ -399,11 +460,12 @@ def verify_bundle(bundle: AttestationBundle, *, config: VerifierConfig, anchor: 
     flags = list(identity.flags) + _record_flags(serial_kd, "serial")
     if identity.root_label == SIM_ROOT_LABEL or serial_report.root_label == SIM_ROOT_LABEL:
         flags.append("sim_root")
+    batches = {b for b in (identity.factory_batch, serial_report.factory_batch) if b is not None}
     verdict = BundleVerdict(
         ok=result.ok, reasons=result.reasons, shadow_reasons=result.shadow_reasons, violations=result.violations,
         device_pub=bundle.device_pub, miner_hotkey=bundle.miner_hotkey, attest_period=bundle.attest_period,
-        device_id=device_id, identity_spki_der=identity.identity_spki_der,
-        facts=_facts(identity, serial_kd, serial_report), cert_serials=cert_serials, flags=tuple(flags))
+        device_id=device_id, identity_spki_der=identity.identity_spki_der, facts=facts, cert_serials=cert_serials,
+        flags=tuple(flags), factory_batches=tuple(sorted(batches)))
     logger.info("attestation bundle device_pub=%s period=%d ok=%s reasons=%s shadow=%s", bundle.device_pub,
                 bundle.attest_period, verdict.ok, [r.value for r in verdict.reasons],
                 [r.value for r in verdict.shadow_reasons])

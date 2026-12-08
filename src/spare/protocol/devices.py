@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from .common import B64, CountryCode, Hex64, Slug, WireModel
+from .common import CertB64, CountryCode, Hex64, Slug, WireModel
 
 
 class SecurityLevel(str, Enum):
@@ -66,7 +66,7 @@ class DeviceAnnouncement(WireModel):
     spec: DeviceSpec
     host: HostInfo
     status: DeviceStatus
-    identity_chain: list[B64] = Field(min_length=2, max_length=8, description="K_id chain, DER, leaf first")
+    identity_chain: list[CertB64] = Field(min_length=2, max_length=8, description="K_id chain, DER, leaf first")
 
 
 class Offer(WireModel):

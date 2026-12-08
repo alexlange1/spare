@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import replace
 from datetime import timedelta
 
@@ -27,7 +28,7 @@ from spare.attestation.roots import TrustAnchors
 from spare.attestation.simca import SIM_AGENT_SIGNING_DIGEST, ChainOptions, SimCA, SimDevice
 from spare.attestation.status import StatusList, serial_key
 from spare.protocol.attest import device_id_from_attestation, device_pub_from_spki, enroll_challenge, nonce_preimage
-from spare.protocol.common import b64e
+from spare.protocol.common import b64d, b64e
 from spare.protocol.devices import DeviceSpec, ScreenInfo, SecurityLevel
 from spare.protocol.status import RejectReason
 
@@ -163,7 +164,8 @@ def test_negative_case(case: str, factory: BundleFactory, config: VerifierConfig
 
 def test_every_reason_the_module_emits_has_a_negative_test() -> None:
     covered = {reason for _, _, reason in NEGATIVE_CASES.values()}
-    covered |= {RejectReason.REVOKED, RejectReason.STATUS_LIST_STALE, RejectReason.UNKNOWN_TAG}  # tests below
+    covered |= {RejectReason.REVOKED, RejectReason.STATUS_LIST_STALE, RejectReason.UNKNOWN_TAG,
+                RejectReason.RKP_REQUIRED}  # tests below
     assert covered == set(RULE_REASON.values())
 
 
@@ -210,6 +212,75 @@ def test_rule_modes(factory: BundleFactory, sim_ca: SimCA, mode: str, ok: bool, 
     verdict = _verify(factory.make(serial_options=ChainOptions(locked=False)), config)
     assert verdict.ok is ok
     assert (RejectReason.NOT_LOCKED in verdict.shadow_reasons) is in_shadow
+
+
+def test_factory_chain_on_an_rkp_model_is_shadow_by_default_and_enforceable(factory: BundleFactory,
+                                                                           sim_ca: SimCA) -> None:
+    keybox = ChainOptions(factory=True)
+    kit = factory.make(identity_options=keybox, serial_options=keybox)
+    listed = dev_settings(attestation_rkp_required_models=["pixel-8a"])
+    shadow = _verify(kit, verifier_config(sim_ca, listed))
+    assert shadow.ok and shadow.shadow_reasons == (RejectReason.RKP_REQUIRED,)
+    assert not shadow.facts.identity_rkp and not shadow.facts.serial_rkp
+    (batch,) = shadow.factory_batches  # both chains hang off the CA's one batch key
+    enforced = verifier_config(sim_ca, dev_settings(attestation_rkp_required_models=["pixel-8a"],
+                                                    attestation_policy={"rkp_required": "enforce"}))
+    assert _verify(kit, enforced).reasons == (RejectReason.RKP_REQUIRED,)
+    unlisted = _verify(kit, verifier_config(sim_ca, dev_settings(attestation_rkp_required_models=["pixel-9"])))
+    assert unlisted.ok and unlisted.shadow_reasons == () and unlisted.factory_batches == (batch,)
+    rkp = _verify(factory.make(), verifier_config(sim_ca, listed))
+    assert rkp.ok and rkp.shadow_reasons == () and rkp.factory_batches == ()
+
+
+def test_default_rkp_models_list_pixels(factory: BundleFactory, config: VerifierConfig) -> None:
+    assert "pixel-8a" in config.policy.rkp_required_models
+    keybox = ChainOptions(factory=True)
+    verdict = _verify(factory.make(identity_options=keybox, serial_options=keybox), config)
+    assert verdict.ok and verdict.shadow_reasons == (RejectReason.RKP_REQUIRED,)
+
+
+def test_serial_key_provisioned_after_the_anchor_is_fresh(factory: BundleFactory, config: VerifierConfig) -> None:
+    kit = factory.make(serial_now=NOW + timedelta(hours=25))  # RKP certificates issued a day after the anchor
+    assert _verify(kit, config, anchor=replace(kit.anchor, timestamp=NOW)).ok
+
+
+def _flip(chain: list[str], rng: random.Random) -> list[str]:
+    certs = [b64d(c) for c in chain]
+    index = rng.randrange(len(certs))
+    cert = bytearray(certs[index])
+    for _ in range(rng.choice((1, 1, 2, 3))):
+        cert[rng.randrange(len(cert))] ^= rng.randrange(1, 256)
+    certs[index] = bytes(cert)
+    return [b64e(c) for c in certs]
+
+
+def test_random_certificate_mutations_never_raise(factory: BundleFactory, config: VerifierConfig) -> None:
+    kit = factory.make()
+    rng = random.Random(1208)  # noqa: S311 - reproducible fuzzing, not crypto
+    for _ in range(300):
+        field = rng.choice(("identity_chain", "serial_chain"))
+        bundle = kit.bundle.model_copy(update={field: _flip(getattr(kit.bundle, field), rng)})
+        verdict = _verify(BundleKit(bundle, kit.anchor, kit.identity_key, kit.serial_key, [], []), config)
+        assert not verdict.ok and verdict.reasons and verdict.device_id is None
+        identity = verify_identity_chain([b64d(c) for c in bundle.identity_chain], miner_hotkey=HOTKEY,
+                                         config=config)
+        assert identity.ok is (field == "serial_chain")
+
+
+def test_unexpected_checker_errors_reject_instead_of_raising(factory: BundleFactory, config: VerifierConfig,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    kit = factory.make()
+
+    def broken(*_args: object, **_kwargs: object) -> list[object]:
+        raise RuntimeError("checker bug")
+
+    monkeypatch.setattr("spare.attestation.policy.check_app_id", broken)
+    identity = verify_identity_chain(kit.identity_chain, miner_hotkey=HOTKEY, config=config)
+    assert not identity.ok and identity.reasons == (RejectReason.BAD_CHAIN,) and identity.device_pub is None
+    verdict = _verify(kit, config)
+    assert not verdict.ok and verdict.reasons == (RejectReason.BAD_CHAIN,) and verdict.device_id is None
+    monkeypatch.setattr("spare.attestation.bundle._signature_findings", broken)
+    assert _verify(kit, config, identity=identity).reasons == (RejectReason.BAD_CHAIN,)
 
 
 def test_sim_chains_fail_under_google_only_anchors(factory: BundleFactory, sim_ca: SimCA) -> None:

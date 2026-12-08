@@ -86,6 +86,7 @@ from .renter import (
 from .status import (
     DayMinutes,
     DeviceVerdict,
+    FactoryBatch,
     LedgerHead,
     MinerScore,
     NetworkStats,
@@ -121,6 +122,7 @@ __all__ = [
     "EndReason",
     "ErrorBody",
     "ErrorCode",
+    "FactoryBatch",
     "GammaChallenge",
     "GammaLink",
     "GammaLinkRequest",

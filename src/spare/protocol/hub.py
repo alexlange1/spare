@@ -20,10 +20,19 @@ Rules the receiving side enforces (violations close the socket and are logged as
 
 * ``Hello.miner_hotkey`` equals the btauth signer of the socket.
 * Every announcement, bundle and receipt on the socket names that same miner hotkey.
-* Every ``device_pub`` was announced on this socket and is not live on another socket.
+* Every ``device_pub`` a message names was announced on this socket; at most :data:`MAX_DEVICES_PER_HOST` are
+  announced on one socket at a time.
+* ``Hello``, ``DeviceUpdate`` and ``BundlePush`` fit :data:`MAX_HELLO_BYTES`, :data:`MAX_DEVICE_UPDATE_BYTES` and
+  :data:`MAX_BUNDLE_PUSH_BYTES`.
 * ``LeaseReady``, ``LeaseFailed``, ``ReceiptPush``, ``LeaseEnded`` and ``ActionDone`` refer to leases the gateway
   gave to this miner hotkey, so after a reconnect the gateway accepts ``LeaseEnded`` and ``ReceiptPush`` on the
   new socket for the leases in ``Welcome.open_leases``.
+
+Ownership: an announcement claims its ``device_pub`` only if it proves it: the ``K_id`` chain verifies for the
+socket's miner hotkey (the enrollment challenge binds ``K_id`` to one hotkey) and its leaf key is that
+``device_pub``. An announcement that proves nothing is logged as a host fault and ignored, without closing the
+socket: it never takes, blocks or redirects a ``device_pub``, and nonces for a phone go only to the socket that
+proved it. Its bundles are still taken, and rejected.
 
 Delivery: the host stores ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` in an outbox before sending them.
 Acknowledgement is at the transport level: after each outbox batch the host sends a WebSocket ping, and the pong
@@ -61,6 +70,10 @@ HUB_PATH = "/v1/hub"
 PROBE_PATH = "/v1/probe"
 PUBLIC_NONCE_PATH = "/v1/nonce"  # a miner host's optional public btauth endpoint: NonceRequest -> NonceResponse
 FRAME_MAGIC = b"SPF1"
+MAX_DEVICES_PER_HOST = 512  # phones announced on one socket at a time
+MAX_HELLO_BYTES = 4 * 1024 * 1024
+MAX_DEVICE_UPDATE_BYTES = 64 * 1024
+MAX_BUNDLE_PUSH_BYTES = 128 * 1024  # real bundles are 10 to 30 KiB
 _LEASE_ID_LEN = 27  # "ls_" + 24 hex
 
 
@@ -80,8 +93,8 @@ class Hello(WireModel):
     miner_hotkey: SS58
     host_version: str = Field(max_length=32)
     boot_ms: int = Field(ge=0, description="host process start time, detects host restarts")
-    devices: list[DeviceAnnouncement] = Field(default_factory=list, max_length=512)
-    open_leases: list[OpenLease] = Field(default_factory=list, max_length=512)
+    devices: list[DeviceAnnouncement] = Field(default_factory=list, max_length=MAX_DEVICES_PER_HOST)
+    open_leases: list[OpenLease] = Field(default_factory=list, max_length=MAX_DEVICES_PER_HOST)
 
 
 class DeviceUpdate(WireModel):

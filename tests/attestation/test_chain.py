@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from datetime import timedelta
 
 import pytest
@@ -16,7 +17,7 @@ from spare.attestation.chain import (
     verify_chain,
 )
 from spare.attestation.policy import Rule
-from spare.attestation.roots import TrustAnchors
+from spare.attestation.roots import TrustAnchors, spki_sha256
 from spare.attestation.simca import ChainOptions, SimCA, SimDevice
 
 from .helpers import (
@@ -135,9 +136,10 @@ def test_rkp_expiry_enforced_as_of_and_ignored_for_identity(sim_ca: SimCA) -> No
     anchors = sim_anchors(sim_ca)
     later = verify_chain(chain, anchors, expiry=ExpiryPolicy.RKP_ONLY, as_of=NOW + timedelta(days=60))
     assert {v.detail for v in later.violations} == {"cert 1 expired", "cert 2 expired"}
+    assert all(v.rule is Rule.EXPIRY for v in later.violations)
+    # Certificates issued after as_of (an RKP key provisioned later in the attestation period) are fine.
     earlier = verify_chain(chain, anchors, expiry=ExpiryPolicy.RKP_ONLY, as_of=NOW - timedelta(days=30))
-    assert {v.detail for v in earlier.violations} == {"cert 1 not yet valid", "cert 2 not yet valid"}
-    assert all(v.rule is Rule.EXPIRY for v in later.violations + earlier.violations)
+    assert earlier.violations == ()
     assert verify_chain(chain, anchors, expiry=ExpiryPolicy.IGNORE).violations == ()
     with pytest.raises(ValueError, match="timezone-aware"):
         verify_chain(chain, anchors, expiry=ExpiryPolicy.RKP_ONLY)
@@ -168,6 +170,75 @@ def test_unrecognised_chain_kind_is_treated_like_rkp() -> None:
                      extensions=((OID_KEY_DESCRIPTION, minimal_key_description()),))
     report = verify_chain(to_der([leaf, root]), TrustAnchors.google(), expiry=ExpiryPolicy.RKP_ONLY, as_of=NOW)
     assert report.kind is ChainKind.OTHER and Rule.EXPIRY in _rules(report.violations)
+
+
+def test_factory_batch_key(sim_ca: SimCA) -> None:
+    factory = [verify_chain(_sim_chain(sim_ca, factory=True), sim_anchors(sim_ca), expiry=ExpiryPolicy.RKP_ONLY,
+                            as_of=NOW) for _ in range(2)]
+    assert all(r.kind is ChainKind.FACTORY and r.violations == () for r in factory)
+    assert factory[0].factory_batch == factory[1].factory_batch == spki_sha256(factory[0].certs[1])
+    assert verify_chain(_sim_chain(sim_ca), sim_anchors(sim_ca), expiry=ExpiryPolicy.IGNORE).factory_batch is None
+
+
+# ---------------------------------------------------------------------------------------------- malformed input
+
+EC_PUBLIC_KEY = bytes.fromhex("06072a8648ce3d0201")  # id-ecPublicKey in a SubjectPublicKeyInfo
+UNKNOWN_KEY = bytes.fromhex("06072a8648ce3d0209")
+MALFORMED = {  # name -> (cert index, bytes to find, replacement)
+    "leaf_key_algorithm": (0, EC_PUBLIC_KEY, UNKNOWN_KEY),
+    "intermediate_key_algorithm": (2, EC_PUBLIC_KEY, UNKNOWN_KEY),
+    "root_key_algorithm": (4, EC_PUBLIC_KEY, UNKNOWN_KEY),
+    "subject_not_utf8": (1, b"\x0c\x03TEE", b"\x0c\x03\xff\xfe\xfd"),
+    "certificate_version": (0, b"\xa0\x03\x02\x01\x02", b"\xa0\x03\x02\x01\x07"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED))
+def test_malformed_certificates_are_fatal_violations(sim_ca: SimCA, case: str) -> None:
+    index, old, new = MALFORMED[case]
+    chain = _sim_chain(sim_ca)
+    assert chain[index].count(old) == 1
+    chain[index] = chain[index].replace(old, new)
+    for expiry, as_of in ((ExpiryPolicy.IGNORE, None), (ExpiryPolicy.RKP_ONLY, NOW)):
+        report = verify_chain(chain, sim_anchors(sim_ca), expiry=expiry, as_of=as_of)
+        assert report.violations[0].fatal and report.violations[0].rule is Rule.CHAIN, report.violations
+        assert report.leaf_spki_der is None and report.cert_serials == () and report.factory_batch is None
+
+
+def test_random_certificate_mutations_never_raise(sim_ca: SimCA) -> None:
+    rng = random.Random(20261208)  # noqa: S311 - reproducible fuzzing, not crypto
+    chains = [_sim_chain(sim_ca), _sim_chain(sim_ca, factory=True)]
+    for _ in range(400):
+        chain = list(rng.choice(chains))
+        index = rng.randrange(len(chain))
+        cert = bytearray(chain[index])
+        for _ in range(rng.choice((1, 1, 2, 3))):
+            cert[rng.randrange(len(cert))] ^= rng.randrange(1, 256)
+        chain[index] = bytes(cert)
+        report = verify_chain(chain, sim_anchors(sim_ca), expiry=ExpiryPolicy.RKP_ONLY, as_of=NOW)
+        assert report.violations  # every flipped byte breaks a parse or a signature
+        _ = (report.leaf_spki_der, report.cert_serials, report.factory_batch)
+
+
+def test_random_extension_mutations_never_raise(sim_ca: SimCA) -> None:
+    leaf, attestation = (x509.load_der_x509_certificate(c) for c in _sim_chain(sim_ca)[:2])
+    key_description = leaf.extensions.get_extension_for_oid(OID_KEY_DESCRIPTION).value.value
+    provisioning = attestation.extensions.get_extension_for_oid(OID_PROVISIONING_INFO).value.value
+    key = ec.generate_private_key(ec.SECP256R1())
+    root_n, mid_n = name(CN="Root"), name(CN="Mid")
+    root = make_cert(root_n, root_n, key.public_key(), key)
+    anchors = anchors_pinning(root)
+    rng = random.Random(8)  # noqa: S311 - reproducible fuzzing, not crypto
+    for _ in range(300):
+        kd, prov = bytearray(key_description), bytearray(provisioning)
+        target = rng.choice((kd, prov))
+        for _ in range(rng.choice((1, 2, 4))):
+            target[rng.randrange(len(target))] ^= rng.randrange(1, 256)
+        mid = make_cert(mid_n, root_n, key.public_key(), key, extensions=((OID_PROVISIONING_INFO, bytes(prov)),))
+        leaf_cert = make_cert(name(CN="leaf"), mid_n, key.public_key(), key,
+                              extensions=((OID_KEY_DESCRIPTION, bytes(kd)),))
+        report = verify_chain(to_der([leaf_cert, mid, root]), anchors, expiry=ExpiryPolicy.IGNORE)
+        assert report.key_description is not None or any(v.rule is Rule.CHAIN for v in report.violations)
 
 
 def test_chain_fingerprint_is_length_prefixed() -> None:

@@ -4,9 +4,6 @@
     "6681152659205225093": {"status": "REVOKED", "reason": "KEY_COMPROMISE"},
     "00c8966fcb2fbe32a2": {"status": "SUSPENDED", "reason": "SOFTWARE_FLAW", "expires": "2027-01-31"},
     "8350192447815228107": {"status": "REVOKED", "reason": "SOFTWARE_FLAW", "comment": "sample entry"},
-    "ABCDEF0123": {"status": "PAUSED"},
-    "not-hex": {"status": "REVOKED"},
-    "1234abcd": "REVOKED",
-    "deadbeef": {"reason": "UNSPECIFIED"}
+    "ABCDEF0123": {"status": "PAUSED"}
   }
 }

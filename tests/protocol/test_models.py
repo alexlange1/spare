@@ -194,3 +194,12 @@ def test_action_union_dispatches_on_action() -> None:
 )
 def test_parse_commitment_payload_edges(data: str, expected: tuple[int, str] | None) -> None:
     assert parse_commitment_payload(data) == expected
+
+
+def test_attestation_certificates_are_capped_at_16_kib() -> None:
+    from spare.protocol.common import MAX_CERT_BYTES, CertB64
+
+    certs = TypeAdapter(list[CertB64])
+    assert certs.validate_python([b64e(b"\x30" * MAX_CERT_BYTES)])
+    with pytest.raises(ValidationError):
+        certs.validate_python([b64e(b"\x30" * (MAX_CERT_BYTES + 1))])

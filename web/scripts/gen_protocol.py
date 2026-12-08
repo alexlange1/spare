@@ -56,6 +56,7 @@ MODELS: tuple[type[BaseModel], ...] = (
     status.ValidatorStatus,
     status.MinerScore,
     status.DeviceVerdict,
+    status.FactoryBatch,
 )
 
 ENUMS: tuple[type[Enum], ...] = (

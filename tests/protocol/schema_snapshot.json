@@ -123,7 +123,7 @@
       },
       "identity_chain": {
         "items": {
-          "maxLength": 8000000,
+          "maxLength": 21848,
           "minLength": 4,
           "type": "string"
         },
@@ -147,7 +147,7 @@
       },
       "serial_chain": {
         "items": {
-          "maxLength": 8000000,
+          "maxLength": 21848,
           "minLength": 4,
           "type": "string"
         },
@@ -399,7 +399,7 @@
       "identity_chain": {
         "description": "K_id chain, DER, leaf first",
         "items": {
-          "maxLength": 8000000,
+          "maxLength": 21848,
           "minLength": 4,
           "type": "string"
         },
@@ -1588,7 +1588,7 @@
           },
           "identity_chain": {
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -1612,7 +1612,7 @@
           },
           "serial_chain": {
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -1726,7 +1726,7 @@
           "identity_chain": {
             "description": "K_id chain, DER, leaf first",
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -2760,7 +2760,7 @@
           "identity_chain": {
             "description": "K_id chain, DER, leaf first",
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -3287,7 +3287,7 @@
           },
           "identity_chain": {
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -3311,7 +3311,7 @@
           },
           "serial_chain": {
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -3376,7 +3376,7 @@
           "identity_chain": {
             "description": "K_id chain, DER, leaf first",
             "items": {
-              "maxLength": 8000000,
+              "maxLength": 21848,
               "minLength": 4,
               "type": "string"
             },
@@ -9088,7 +9088,9 @@
           "receipt_billed",
           "owner_hotkey",
           "overlap",
-          "unknown_tag"
+          "unknown_tag",
+          "rkp_required",
+          "factory_fanout"
         ],
         "title": "RejectReason",
         "type": "string"
@@ -9125,6 +9127,42 @@
       "ok"
     ],
     "title": "DeviceVerdict",
+    "type": "object"
+  },
+  "spare.protocol.status.FactoryBatch": {
+    "additionalProperties": false,
+    "description": "A factory (keybox) attestation batch key behind verified bundles in the scoring history. A leaked keybox\nsigns any number of phones, so a batch key behind many phones of one miner, or under several miners, is\nflagged (shadow reason ``factory_fanout``; nothing is enforced yet).",
+    "properties": {
+      "batch": {
+        "description": "SHA-256 of the batch key's SubjectPublicKeyInfo (no device identifier)",
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Batch",
+        "type": "string"
+      },
+      "device_ids": {
+        "description": "distinct phones behind it",
+        "minimum": 0,
+        "title": "Device Ids",
+        "type": "integer"
+      },
+      "flagged": {
+        "title": "Flagged",
+        "type": "boolean"
+      },
+      "hotkeys": {
+        "description": "distinct miner hotkeys behind it",
+        "minimum": 0,
+        "title": "Hotkeys",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "batch",
+      "device_ids",
+      "hotkeys",
+      "flagged"
+    ],
+    "title": "FactoryBatch",
     "type": "object"
   },
   "spare.protocol.status.LedgerHead": {
@@ -9228,7 +9266,9 @@
           "receipt_billed",
           "owner_hotkey",
           "overlap",
-          "unknown_tag"
+          "unknown_tag",
+          "rkp_required",
+          "factory_fanout"
         ],
         "title": "RejectReason",
         "type": "string"
@@ -9532,6 +9572,42 @@
         "title": "DeviceVerdict",
         "type": "object"
       },
+      "FactoryBatch": {
+        "additionalProperties": false,
+        "description": "A factory (keybox) attestation batch key behind verified bundles in the scoring history. A leaked keybox\nsigns any number of phones, so a batch key behind many phones of one miner, or under several miners, is\nflagged (shadow reason ``factory_fanout``; nothing is enforced yet).",
+        "properties": {
+          "batch": {
+            "description": "SHA-256 of the batch key's SubjectPublicKeyInfo (no device identifier)",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Batch",
+            "type": "string"
+          },
+          "device_ids": {
+            "description": "distinct phones behind it",
+            "minimum": 0,
+            "title": "Device Ids",
+            "type": "integer"
+          },
+          "flagged": {
+            "title": "Flagged",
+            "type": "boolean"
+          },
+          "hotkeys": {
+            "description": "distinct miner hotkeys behind it",
+            "minimum": 0,
+            "title": "Hotkeys",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "batch",
+          "device_ids",
+          "hotkeys",
+          "flagged"
+        ],
+        "title": "FactoryBatch",
+        "type": "object"
+      },
       "MinerScore": {
         "additionalProperties": false,
         "properties": {
@@ -9692,7 +9768,9 @@
           "receipt_billed",
           "owner_hotkey",
           "overlap",
-          "unknown_tag"
+          "unknown_tag",
+          "rkp_required",
+          "factory_fanout"
         ],
         "title": "RejectReason",
         "type": "string"
@@ -9718,6 +9796,14 @@
         "minimum": 0,
         "title": "Emission Rao",
         "type": "integer"
+      },
+      "factory_batches": {
+        "description": "flagged first, at most 100",
+        "items": {
+          "$ref": "#/$defs/FactoryBatch"
+        },
+        "title": "Factory Batches",
+        "type": "array"
       },
       "gateway_fraud": {
         "title": "Gateway Fraud",

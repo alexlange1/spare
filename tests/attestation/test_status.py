@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import json
+import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -27,7 +29,7 @@ def _sample() -> StatusList:
     return StatusList.parse(SAMPLE.read_bytes(), fetched_at=NOW, source="fixture")
 
 
-def test_parse_sample_normalises_keys_and_skips_malformed_entries() -> None:
+def test_parse_sample_normalises_keys() -> None:
     status = _sample()
     assert set(status.entries) == {"2c8cdddfd5e03bfc", "6681152659205225093", "c8966fcb2fbe32a2",
                                    "8350192447815228107", "abcdef0123"}
@@ -76,6 +78,33 @@ def test_parse_rejects_bad_documents(payload: bytes) -> None:
         StatusList.parse(payload, fetched_at=NOW, source="x")
 
 
+MALFORMED_ENTRIES = {"not-hex": {"status": "REVOKED"}, "1234abcd": "REVOKED", "deadbeef": {"reason": "UNSPECIFIED"}}
+
+
+def _document(valid: int, malformed: dict[str, object]) -> bytes:
+    entries: dict[str, object] = {format(0xA000 + i, "x"): {"status": "REVOKED"} for i in range(valid)}
+    return json.dumps({"entries": {**entries, **malformed}}).encode()
+
+
+def test_a_few_malformed_entries_are_skipped() -> None:
+    status = StatusList.parse(_document(297, MALFORMED_ENTRIES), fetched_at=NOW, source="x")  # 3 of 300 = 1 %
+    assert len(status.entries) == 297 and status.is_revoked("a000") and not status.is_revoked("1234abcd")
+
+
+@pytest.mark.parametrize(("valid", "malformed"), [(0, MALFORMED_ENTRIES), (296, MALFORMED_ENTRIES),
+                                                  (5, {"deadbeef": {"status": 1}})])
+def test_a_format_change_is_refused_not_read_as_a_short_list(valid: int, malformed: dict[str, object]) -> None:
+    with pytest.raises(StatusListError, match="malformed"):
+        StatusList.parse(_document(valid, malformed), fetched_at=NOW, source="x")
+
+
+async def test_refresh_keeps_the_last_good_copy_on_a_format_change() -> None:
+    client = StatusListClient(transport=_transport(200, SAMPLE.read_bytes()))
+    first = await client.fetch()
+    client._transport = _transport(200, _document(0, MALFORMED_ENTRIES))
+    assert await client.refresh() is first and first.is_revoked("2c8cdddfd5e03bfc")
+
+
 def _transport(status_code: int, body: bytes) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == GOOGLE_STATUS_URL
@@ -118,6 +147,16 @@ async def test_file_url(tmp_path: Path) -> None:
     assert status.is_revoked("8350192447815228107")
     with pytest.raises(StatusListError, match="cannot read"):
         await StatusListClient((tmp_path / "missing.json").as_uri()).fetch()
+
+
+async def test_a_file_copy_is_as_old_as_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    path.write_bytes(SAMPLE.read_bytes())
+    ten_days_ago = (datetime.now(UTC) - timedelta(days=10)).timestamp()
+    os.utime(path, (ten_days_ago, ten_days_ago))
+    status = await StatusListClient(path.as_uri()).fetch()
+    assert status.fetched_at == datetime.fromtimestamp(ten_days_ago, UTC)
+    assert status.is_stale(timedelta(hours=72))  # a copy nobody updates stops new admissions
 
 
 async def test_none_only_on_dev_networks() -> None:

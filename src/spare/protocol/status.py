@@ -40,6 +40,8 @@ class RejectReason(str, Enum):
     OWNER_HOTKEY = "owner_hotkey"
     OVERLAP = "overlap"
     UNKNOWN_TAG = "unknown_tag"
+    RKP_REQUIRED = "rkp_required"  # a factory (keybox) chain on a model that ships with remote key provisioning
+    FACTORY_FANOUT = "factory_fanout"  # one factory batch key behind too many devices (validator, shadow only)
 
 
 class PeriodVerdict(str, Enum):
@@ -118,6 +120,17 @@ class MinerScore(WireModel):
     weight: float = Field(ge=0, le=1)
 
 
+class FactoryBatch(WireModel):
+    """A factory (keybox) attestation batch key behind verified bundles in the scoring history. A leaked keybox
+    signs any number of phones, so a batch key behind many phones of one miner, or under several miners, is
+    flagged (shadow reason ``factory_fanout``; nothing is enforced yet)."""
+
+    batch: Hex64 = Field(description="SHA-256 of the batch key's SubjectPublicKeyInfo (no device identifier)")
+    device_ids: int = Field(ge=0, description="distinct phones behind it")
+    hotkeys: int = Field(ge=0, description="distinct miner hotkeys behind it")
+    flagged: bool
+
+
 class ValidatorStatus(WireModel):
     """``GET /v1/status`` on a validator."""
 
@@ -139,3 +152,4 @@ class ValidatorStatus(WireModel):
     emission_rao: int = Field(ge=0)
     u_eff: float = Field(ge=0, le=1)
     miners: list[MinerScore] = Field(default_factory=list)
+    factory_batches: list[FactoryBatch] = Field(default_factory=list, description="flagged first, at most 100")

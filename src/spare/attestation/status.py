@@ -6,9 +6,11 @@ Keys are X.509 certificate serial numbers as **lower-case hex without leading ze
 decimal numbers are still hex). SUSPENDED is treated as REVOKED, as in Google's own verifier; an unknown
 status value is treated as revoked too (fail closed).
 
-Sources: ``https://...`` (async httpx), ``file:///path`` (a saved copy) and ``none`` (dev networks only: an
-empty list that never goes stale). :class:`StatusListClient` keeps the last good copy when a refresh fails;
-callers decide staleness with :meth:`StatusList.is_stale`.
+Sources: ``https://...`` (async httpx), ``file:///path`` (a saved copy, as fresh as the file's modification time)
+and ``none`` (dev networks only: an empty list that never goes stale). :class:`StatusListClient` keeps the last
+good copy when a refresh fails; callers decide staleness with :meth:`StatusList.is_stale`. Both rails fail closed:
+a copy nobody updates goes stale, and a document with more than :data:`MAX_SKIPPED_SHARE` malformed entries (a
+format change on Google's side) is refused rather than read as a short list.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ logger = logging.getLogger(__name__)
 GOOGLE_STATUS_URL = "https://android.googleapis.com/attestation/status"
 DISABLED_SOURCE = "none"
 MAX_STATUS_BYTES = 16 * 1024 * 1024
+MAX_SKIPPED_SHARE = 0.01  # share of malformed entries tolerated in one document
 DEFAULT_TIMEOUT_S = 20.0
 _HEX = re.compile(r"^[0-9a-f]+$")
 
@@ -77,7 +80,8 @@ class StatusList:
 
     @classmethod
     def parse(cls, payload: bytes, *, fetched_at: datetime, source: str) -> StatusList:
-        """Parse the JSON document. Malformed keys or entries are skipped with a warning."""
+        """Parse the JSON document. A few malformed keys or entries (up to :data:`MAX_SKIPPED_SHARE`) are skipped
+        with a warning; more than that raises :class:`StatusListError`."""
         if len(payload) > MAX_STATUS_BYTES:
             raise StatusListError("status list too large")
         try:
@@ -100,6 +104,8 @@ class StatusList:
             entries[key] = StatusEntry(status=status, reason=_opt_str(raw_entry.get("reason")),
                                        expires=_opt_str(raw_entry.get("expires")),
                                        comment=_opt_str(raw_entry.get("comment")))
+        if skipped > MAX_SKIPPED_SHARE * len(raw_entries):
+            raise StatusListError(f"status list: {skipped} of {len(raw_entries)} entries are malformed")
         if skipped:
             logger.warning("status list: skipped %d malformed entries", skipped)
         return cls(MappingProxyType(entries), _aware(fetched_at), source)
@@ -172,13 +178,15 @@ class StatusListClient:
         return self._current
 
     async def fetch(self) -> StatusList:
-        """Fetch and parse the list now. Raises :class:`StatusListError`; the last good copy is unchanged."""
-        now = datetime.now(UTC)
+        """Fetch and parse the list now. Raises :class:`StatusListError`; the last good copy is unchanged.
+        A ``file:`` copy counts as fetched when the file was last modified."""
         if self._source == DISABLED_SOURCE:
-            snapshot = StatusList.disabled_list(now=now)
+            snapshot = StatusList.disabled_list(now=datetime.now(UTC))
+        elif self._source.startswith("file:"):
+            payload, modified = await self._read_file()
+            snapshot = StatusList.parse(payload, fetched_at=modified, source=self._source)
         else:
-            payload = await (self._read_file() if self._source.startswith("file:") else self._download())
-            snapshot = StatusList.parse(payload, fetched_at=now, source=self._source)
+            snapshot = StatusList.parse(await self._download(), fetched_at=datetime.now(UTC), source=self._source)
         self._current = snapshot
         logger.info("attestation status list loaded: %d entries from %s", len(snapshot.entries), self._source)
         return snapshot
@@ -209,13 +217,15 @@ class StatusListClient:
         except httpx.HTTPError as exc:
             raise StatusListError(f"status list fetch failed: {exc}") from exc
 
-    async def _read_file(self) -> bytes:
+    async def _read_file(self) -> tuple[bytes, datetime]:
+        """The file's bytes and its modification time."""
         path = Path(unquote(urlparse(self._source).path))
 
-        def read() -> bytes:
-            if path.stat().st_size > MAX_STATUS_BYTES:
+        def read() -> tuple[bytes, datetime]:
+            stat = path.stat()
+            if stat.st_size > MAX_STATUS_BYTES:
                 raise StatusListError("status list too large")
-            return path.read_bytes()
+            return path.read_bytes(), datetime.fromtimestamp(stat.st_mtime, UTC)
 
         try:
             return await asyncio.to_thread(read)

@@ -1180,6 +1180,12 @@
           "name": "miners",
           "type": "MinerScore[]",
           "required": false
+        },
+        {
+          "name": "factory_batches",
+          "type": "FactoryBatch[]",
+          "required": false,
+          "description": "flagged first, at most 100"
         }
       ]
     },
@@ -1344,6 +1350,43 @@
           "name": "shadow_reasons",
           "type": "RejectReason[]",
           "required": false
+        }
+      ]
+    },
+    "FactoryBatch": {
+      "doc": "A factory (keybox) attestation batch key behind verified bundles in the scoring history. A leaked keybox\n    signs any number of phones, so a batch key behind many phones of one miner, or under several miners, is\n    flagged (shadow reason ``factory_fanout``; nothing is enforced yet).",
+      "fields": [
+        {
+          "name": "batch",
+          "type": "string",
+          "required": true,
+          "description": "SHA-256 of the batch key's SubjectPublicKeyInfo (no device identifier)",
+          "constraints": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "device_ids",
+          "type": "integer",
+          "required": true,
+          "description": "distinct phones behind it",
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "hotkeys",
+          "type": "integer",
+          "required": true,
+          "description": "distinct miner hotkeys behind it",
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "flagged",
+          "type": "boolean",
+          "required": true
         }
       ]
     }

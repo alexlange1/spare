@@ -8,9 +8,13 @@ Every check produces :class:`Violation` objects naming a :class:`Rule`. Each rul
 * ``shadow`` — a violation is reported (``shadow_reasons``) but does not reject;
 * ``off`` — the rule is ignored.
 
-Defaults: every rule enforces, except ``unknown_tag`` which starts in shadow. The cryptographic core rules
-(``root``, ``chain``, ``bundle_sig``) can only be relaxed on dev networks, and a *fatal* violation (input that
-cannot be parsed at all) always rejects whatever the mode.
+Defaults: every rule enforces, except ``unknown_tag`` and ``rkp_required`` which start in shadow. The
+cryptographic core rules (``root``, ``chain``, ``bundle_sig``) can only be relaxed on dev networks, and a *fatal*
+violation (input that cannot be parsed at all) always rejects whatever the mode.
+
+``rkp_required``: a phone whose attested model is in ``PolicyConfig.rkp_required_models`` (models that ship with
+remote key provisioning) must present RKP chains for both keys. A factory (keybox) chain on such a model is what a
+leaked keybox produces: whoever holds one can sign any attestation.
 
 This module also holds the record-level checks (security level, root of trust, key parameters, app id, ID
 fields, patch age, provisioning info). They are pure functions of parsed records and an explicit time.
@@ -78,6 +82,7 @@ class Rule(StrEnum):
     BUNDLE_SIG = "bundle_sig"
     ANCHOR = "anchor"
     FRESHNESS = "freshness"
+    RKP_REQUIRED = "rkp_required"
 
 
 RULE_REASON: Mapping[Rule, RejectReason] = MappingProxyType({
@@ -100,11 +105,13 @@ RULE_REASON: Mapping[Rule, RejectReason] = MappingProxyType({
     Rule.BUNDLE_SIG: RejectReason.BUNDLE_SIG,
     Rule.ANCHOR: RejectReason.ANCHOR,
     Rule.FRESHNESS: RejectReason.STALE_BUNDLE,
+    Rule.RKP_REQUIRED: RejectReason.RKP_REQUIRED,
 })
 
 CORE_RULES = frozenset({Rule.ROOT, Rule.CHAIN, Rule.BUNDLE_SIG})
+SHADOW_BY_DEFAULT = frozenset({Rule.UNKNOWN_TAG, Rule.RKP_REQUIRED})
 DEFAULT_MODES: Mapping[Rule, Mode] = MappingProxyType(
-    {rule: (Mode.SHADOW if rule is Rule.UNKNOWN_TAG else Mode.ENFORCE) for rule in Rule})
+    {rule: (Mode.SHADOW if rule in SHADOW_BY_DEFAULT else Mode.ENFORCE) for rule in Rule})
 
 
 @dataclass(frozen=True)
@@ -130,14 +137,16 @@ class PolicyResult:
 
 @dataclass(frozen=True)
 class PolicyConfig:
-    """Mode per rule plus the numeric policy parameters."""
+    """Mode per rule plus the policy parameters (``rkp_required_models``: attested model slugs)."""
 
     modes: Mapping[Rule, Mode] = field(default_factory=lambda: DEFAULT_MODES)
     max_patch_age_months: int = DEFAULT_MAX_PATCH_AGE_MONTHS
+    rkp_required_models: frozenset[str] = frozenset()
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, str], *, dev_network: bool,
-                     max_patch_age_months: int = DEFAULT_MAX_PATCH_AGE_MONTHS) -> PolicyConfig:
+                     max_patch_age_months: int = DEFAULT_MAX_PATCH_AGE_MONTHS,
+                     rkp_required_models: Iterable[str] = ()) -> PolicyConfig:
         """Parse ``{rule_name: mode}``. Unknown rule names or modes are errors (a typo must not disable a rule)."""
         modes = dict(DEFAULT_MODES)
         for name, value in raw.items():
@@ -154,13 +163,15 @@ class PolicyConfig:
             modes[rule] = mode
         if max_patch_age_months < 1:
             raise PolicyConfigError("max_patch_age_months must be >= 1")
-        return cls(MappingProxyType(modes), max_patch_age_months)
+        return cls(MappingProxyType(modes), max_patch_age_months, frozenset(rkp_required_models))
 
     @classmethod
     def from_settings(cls, settings: Settings) -> PolicyConfig:
-        """Policy from ``Settings.attestation_policy`` and ``Settings.attestation_max_patch_age_months``."""
+        """Policy from ``Settings.attestation_policy``, ``attestation_max_patch_age_months`` and
+        ``attestation_rkp_required_models``."""
         return cls.from_mapping(settings.attestation_policy, dev_network=settings.is_dev_network,
-                                max_patch_age_months=settings.attestation_max_patch_age_months)
+                                max_patch_age_months=settings.attestation_max_patch_age_months,
+                                rkp_required_models=settings.attestation_rkp_required_models)
 
     def mode(self, rule: Rule) -> Mode:
         return self.modes.get(rule, DEFAULT_MODES[rule])

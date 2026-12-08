@@ -10,7 +10,8 @@ Chains are structurally identical to real RKP Pixel chains (research brief 02, Â
 
 Only the root's SPKI SHA-256 (:attr:`SimCA.root_spki_sha256`) distinguishes them from Google's: a validator
 accepts them only when :class:`~spare.attestation.roots.TrustAnchors` pins that root, which in turn requires
-``spare.config.allow_sim_root``.
+``spare.config.allow_sim_root``. ``ChainOptions(factory=True)`` builds a factory-keybox shaped chain instead
+(leaf <- the CA's one batch attestation key, ``SERIALNUMBER`` in its subject <- root), as a leaked keybox would.
 
 The simulated phone owns its software keys and passes the leaf PUBLIC key in; this CA signs the leaf with a
 fresh per-chain attestation key under the sim intermediate. :class:`ChainOptions` has a knob for every
@@ -120,6 +121,7 @@ class ChainOptions:
     origin: KeyOrigin = KeyOrigin.GENERATED
     lost_device: bool = False  # provisioning info is_lost_device
     extra_hw_tags: tuple[tuple[int, bytes], ...] = ()  # (tag, DER inner value), e.g. unknown future tags
+    factory: bool = False  # a factory (keybox) chain under the CA's shared batch key instead of an RKP chain
 
     @classmethod
     def from_phone_spec(cls, spec: SimPhoneSpec) -> ChainOptions:
@@ -229,6 +231,7 @@ class SimCA:
         self._intermediate_key = intermediate_key
         self._intermediate_cert = intermediate_cert
         self._untrusted_twin: SimCA | None = None
+        self._batch: tuple[ec.EllipticCurvePrivateKey, x509.Certificate] | None = None
 
     # ------------------------------------------------------------------------------------ construction
 
@@ -336,6 +339,17 @@ class SimCA:
             self._untrusted_twin = SimCA.from_seed(b"spare/simca/untrusted/" + self.root_spki_sha256.encode())
         return self._untrusted_twin
 
+    def _batch_key(self) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
+        """The keybox batch attestation key every factory chain of this CA shares, and its certificate."""
+        if self._batch is None:
+            key = ec.generate_private_key(ec.SECP256R1())
+            name = x509.Name([x509.NameAttribute(NameOID.TITLE, "TEE"),
+                              x509.NameAttribute(NameOID.SERIAL_NUMBER, hashlib.sha256(_spki(key)).hexdigest()[:16])])
+            cert = _ca_cert(name, SIM_ROOT_NAME, key.public_key(), self._root_key, x509.random_serial_number(),
+                            _CA_START, _INTERMEDIATE_END, hash_algorithm=hashes.SHA256())
+            self._batch = (key, cert)
+        return self._batch
+
     def _chain(self, leaf_public_key: CertificatePublicKeyTypes, *, challenge: bytes, device: SimDevice,
                now: datetime, options: ChainOptions, ids: dict[int, str]) -> list[bytes]:
         if now.tzinfo is None:
@@ -343,6 +357,11 @@ class SimCA:
         if options.untrusted_root:
             return self._twin()._chain(leaf_public_key, challenge=challenge, device=device, now=now,
                                        options=replace(options, untrusted_root=False), ids=ids)
+        key_description = _key_description(challenge=challenge, device=device, options=options, now=now, ids=ids)
+        if options.factory:
+            batch_key, batch = self._batch_key()
+            leaf = _leaf_cert(leaf_public_key, batch.subject, key_description, batch_key)
+            return [cert.public_bytes(serialization.Encoding.DER) for cert in (leaf, batch, self._root_cert)]
         ca3_key = ec.generate_private_key(ec.SECP256R1())
         attestation_key = ec.generate_private_key(ec.SECP256R1())
         ca3 = _ca_cert(_CA3_NAME, _CA2_NAME, ca3_key.public_key(), self._intermediate_key,
@@ -359,14 +378,17 @@ class SimCA:
                                x509.random_serial_number(), now - timedelta(days=1), now + timedelta(days=13),
                                hash_algorithm=hashes.SHA256(),
                                extensions=((OID_PROVISIONING_INFO, cbor.encode(provisioning)),))
-        key_description = _key_description(challenge=challenge, device=device, options=options, now=now, ids=ids)
-        leaf = (x509.CertificateBuilder().subject_name(_LEAF_NAME).issuer_name(attestation_name)
-                .public_key(leaf_public_key).serial_number(1).not_valid_before(_LEAF_START)
-                .not_valid_after(_LEAF_END)
-                .add_extension(x509.UnrecognizedExtension(OID_KEY_DESCRIPTION, key_description), critical=False)
-                .sign(attestation_key, hashes.SHA256()))
+        leaf = _leaf_cert(leaf_public_key, attestation_name, key_description, attestation_key)
         certs = (leaf, attestation, ca3, self._intermediate_cert, self._root_cert)
         return [cert.public_bytes(serialization.Encoding.DER) for cert in certs]
+
+
+def _leaf_cert(public_key: CertificatePublicKeyTypes, issuer: x509.Name, key_description: bytes,
+               signer: ec.EllipticCurvePrivateKey) -> x509.Certificate:
+    return (x509.CertificateBuilder().subject_name(_LEAF_NAME).issuer_name(issuer).public_key(public_key)
+            .serial_number(1).not_valid_before(_LEAF_START).not_valid_after(_LEAF_END)
+            .add_extension(x509.UnrecognizedExtension(OID_KEY_DESCRIPTION, key_description), critical=False)
+            .sign(signer, hashes.SHA256()))
 
 
 def _spki(key: ec.EllipticCurvePrivateKey) -> bytes:

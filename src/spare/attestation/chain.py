@@ -7,11 +7,16 @@ A chain is DER certificates, **leaf first**, root last. Checks:
 * the root is pinned by SPKI SHA-256 (:class:`~spare.attestation.roots.TrustAnchors`);
 * the KeyDescription extension (``...2.1.17``) is on the leaf and only there; the RKP provisioning-info
   extension (``...2.1.30``), if present, is on certificate 1 only;
-* validity windows, evaluated "as of" an explicit time and only when the :class:`ExpiryPolicy` says so:
-  ``RKP_ONLY`` (used for ``K_ser``) enforces both bounds for every non-leaf certificate of RKP chains (and of
-  unrecognised chains) and ignores them for factory chains, as Google advises; ``IGNORE`` (used for ``K_id``)
-  never looks at the clock, so every validator reaches the same verdict. The leaf's dates are set by the
-  device and are never checked.
+* expiry, evaluated "as of" an explicit time and only when the :class:`ExpiryPolicy` says so: ``RKP_ONLY``
+  (used for ``K_ser``) rejects every non-leaf certificate of RKP chains (and of unrecognised chains) that expired
+  before ``as_of`` and ignores expiry for factory chains, as Google advises; ``IGNORE`` (used for ``K_id``)
+  never looks at the clock, so every validator reaches the same verdict. A certificate issued after ``as_of``
+  is fine: ``K_ser`` is created after its anchor block anyway (its challenge commits to the anchor hash), so an
+  RKP key provisioned later in the period is legitimate. The leaf's dates are set by the device and are never
+  checked.
+
+:func:`verify_chain` is total: ``cryptography`` parses names, keys and dates lazily, so :func:`_load` reads every
+field the checks use while loading, and anything that still fails maps to a fatal ``CHAIN`` violation.
 
 ``cryptography.x509.verification.PolicyBuilder`` is deliberately not used: it applies the WebPKI profile,
 which attestation chains violate by design.
@@ -30,9 +35,10 @@ from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.x509.oid import NameOID
 
+from ..protocol.common import MAX_CERT_BYTES
 from .policy import Rule, Violation
 from .record import KeyDescription, ProvisioningInfo, RecordError, parse_key_description, parse_provisioning_info
-from .roots import TrustAnchors, spki_der
+from .roots import TrustAnchors, spki_der, spki_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +46,6 @@ OID_KEY_DESCRIPTION = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.1.17")
 OID_PROVISIONING_INFO = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.1.30")
 MIN_CHAIN_LENGTH = 2
 MAX_CHAIN_LENGTH = 8
-MAX_CERT_BYTES = 16 * 1024
 
 
 class ChainKind(str, Enum):  # noqa: UP042 - keeps str() and format() of the members unchanged
@@ -65,15 +70,18 @@ class ChainReport:
     key_description: KeyDescription | None
     provisioning_info: ProvisioningInfo | None
     rkp_attested_level: str | None  # ``O=`` of the RKP attestation certificate ("TEE" / "StrongBox")
-
-    @property
-    def leaf_spki_der(self) -> bytes | None:
-        return spki_der(self.certs[0]) if self.certs else None
+    leaf_spki_der: bytes | None = None  # SubjectPublicKeyInfo of ``certs[0]``, read while loading
 
     @property
     def cert_serials(self) -> tuple[str, ...]:
         """X.509 serial numbers in status-list form (lower-case hex, no leading zeros), leaf first."""
         return tuple(format(cert.serial_number, "x") for cert in self.certs)
+
+    @property
+    def factory_batch(self) -> str | None:
+        """For a factory (keybox) chain, the SPKI SHA-256 of cert 1: the batch attestation key many phones share,
+        and the key a leaked keybox signs with. None for other chains."""
+        return spki_sha256(self.certs[1]) if self.kind is ChainKind.FACTORY else None
 
 
 def chain_fingerprint(chain_der: Sequence[bytes]) -> str:
@@ -105,18 +113,28 @@ def chain_kind(certs: Sequence[x509.Certificate]) -> ChainKind:
     return ChainKind.OTHER
 
 
-def _load(chain_der: Sequence[bytes]) -> tuple[list[x509.Certificate], list[Violation]]:
+def _load(chain_der: Sequence[bytes]) -> tuple[list[x509.Certificate], bytes | None, list[Violation]]:
+    """Parse every certificate and read every field the checks use (key, names, serial, dates), so a malformed
+    certificate is one fatal violation here rather than an exception in a later check. Returns the certificates
+    and the leaf's SubjectPublicKeyInfo."""
     if not MIN_CHAIN_LENGTH <= len(chain_der) <= MAX_CHAIN_LENGTH:
-        return [], [Violation(Rule.CHAIN, f"chain length {len(chain_der)} outside 2..8", fatal=True)]
+        return [], None, [Violation(Rule.CHAIN, f"chain length {len(chain_der)} outside 2..8", fatal=True)]
     certs: list[x509.Certificate] = []
+    spkis: list[bytes] = []
     for index, der_bytes in enumerate(chain_der):
         if len(der_bytes) > MAX_CERT_BYTES:
-            return [], [Violation(Rule.CHAIN, f"cert {index} larger than {MAX_CERT_BYTES} bytes", fatal=True)]
+            return [], None, [Violation(Rule.CHAIN, f"cert {index} larger than {MAX_CERT_BYTES} bytes", fatal=True)]
         try:
-            certs.append(x509.load_der_x509_certificate(bytes(der_bytes)))
-        except ValueError:
-            return [], [Violation(Rule.CHAIN, f"cert {index} is not a DER X.509 certificate", fatal=True)]
-    return certs, []
+            cert = x509.load_der_x509_certificate(bytes(der_bytes))
+        except Exception:  # ValueError, InvalidVersion, ...: attacker bytes must never raise
+            return [], None, [Violation(Rule.CHAIN, f"cert {index} is not a DER X.509 certificate", fatal=True)]
+        try:
+            spkis.append(spki_der(cert))
+            _ = (cert.serial_number, cert.subject, cert.issuer, cert.not_valid_after_utc)
+        except Exception as exc:  # an unsupported key, a malformed name or date
+            return [], None, [Violation(Rule.CHAIN, f"cert {index} is malformed ({type(exc).__name__})", fatal=True)]
+        certs.append(cert)
+    return certs, spkis[0], []
 
 
 def _check_signatures(certs: Sequence[x509.Certificate]) -> list[Violation]:
@@ -133,25 +151,18 @@ def _check_signatures(certs: Sequence[x509.Certificate]) -> list[Violation]:
 
 def _check_validity(certs: Sequence[x509.Certificate], kind: ChainKind, expiry: ExpiryPolicy,
                     as_of: datetime | None) -> list[Violation]:
-    if expiry is ExpiryPolicy.IGNORE:
+    """Non-leaf certificates expired before ``as_of`` (RKP_ONLY, not for factory chains). A certificate issued after
+    ``as_of`` is accepted (see the module docstring)."""
+    if expiry is ExpiryPolicy.IGNORE or kind is ChainKind.FACTORY or as_of is None:
         return []
-    if as_of is None or as_of.tzinfo is None:
-        raise ValueError("expiry checks need a timezone-aware as_of time")
-    if kind is ChainKind.FACTORY:
-        return []
-    out: list[Violation] = []
-    for index, cert in enumerate(certs[1:], start=1):
-        if cert.not_valid_before_utc > as_of:
-            out.append(Violation(Rule.EXPIRY, f"cert {index} not yet valid"))
-        if cert.not_valid_after_utc < as_of:
-            out.append(Violation(Rule.EXPIRY, f"cert {index} expired"))
-    return out
+    return [Violation(Rule.EXPIRY, f"cert {index} expired")
+            for index, cert in enumerate(certs[1:], start=1) if cert.not_valid_after_utc < as_of]
 
 
 def _extension_oids(cert: x509.Certificate, index: int) -> tuple[set[x509.ObjectIdentifier], list[Violation]]:
     try:
         return {ext.oid for ext in cert.extensions}, []
-    except (ValueError, x509.DuplicateExtension):
+    except Exception:  # ValueError, DuplicateExtension, ...
         return set(), [Violation(Rule.CHAIN, f"cert {index} has malformed or duplicate extensions")]
 
 
@@ -200,20 +211,27 @@ def verify_chain(chain_der: Sequence[bytes], anchors: TrustAnchors, *, expiry: E
 
     Never raises for bad input: every problem is a :class:`~spare.attestation.policy.Violation` in the report
     (fatal when nothing further can be checked). ``as_of`` must be timezone aware when ``expiry`` is
-    ``RKP_ONLY``.
+    ``RKP_ONLY`` (a ValueError otherwise: that is a caller bug, not bad input).
     """
-    certs, violations = _load(chain_der)
+    if expiry is ExpiryPolicy.RKP_ONLY and (as_of is None or as_of.tzinfo is None):
+        raise ValueError("expiry checks need a timezone-aware as_of time")
+    certs, leaf_spki, violations = _load(chain_der)
     if not certs:
         return ChainReport((), ChainKind.OTHER, None, tuple(violations), None, None, None)
-    root_label = anchors.label_for(certs[-1])
-    if root_label is None:
-        violations.append(Violation(Rule.ROOT, "root is not a pinned attestation root"))
-    kind = chain_kind(certs)
-    violations.extend(_check_signatures(certs))
-    violations.extend(_check_validity(certs, kind, expiry, as_of))
-    kd, provisioning, extension_problems = _check_extensions(certs)
-    violations.extend(extension_problems)
-    rkp_level = _attribute(certs[1].subject, NameOID.ORGANIZATION_NAME) if kind is ChainKind.RKP else None
+    try:
+        root_label = anchors.label_for(certs[-1])
+        if root_label is None:
+            violations.append(Violation(Rule.ROOT, "root is not a pinned attestation root"))
+        kind = chain_kind(certs)
+        violations.extend(_check_signatures(certs))
+        violations.extend(_check_validity(certs, kind, expiry, as_of))
+        kd, provisioning, extension_problems = _check_extensions(certs)
+        violations.extend(extension_problems)
+        rkp_level = _attribute(certs[1].subject, NameOID.ORGANIZATION_NAME) if kind is ChainKind.RKP else None
+    except Exception as exc:  # a check tripped over input _load let through: reject the chain, never crash
+        logger.warning("attestation chain check failed: %s", type(exc).__name__, exc_info=True)
+        failed = Violation(Rule.CHAIN, f"chain could not be checked ({type(exc).__name__})", fatal=True)
+        return ChainReport((), ChainKind.OTHER, None, (failed,), None, None, None)
     if violations:
         logger.debug("attestation chain problems: %s", "; ".join(v.detail for v in violations))
-    return ChainReport(tuple(certs), kind, root_label, tuple(violations), kd, provisioning, rkp_level)
+    return ChainReport(tuple(certs), kind, root_label, tuple(violations), kd, provisioning, rkp_level, leaf_spki)
