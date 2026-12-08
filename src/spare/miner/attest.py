@@ -14,7 +14,9 @@ Each attestation period ``P`` (``block // attest_period_blocks``) the host:
    gives the period up.
 
 Phones that join or come back during a period are attested for it on the spot; phones whose attestation failed
-are retried until the period ends. A period that fails for any reason (chain unavailable, a full disk) is retried
+are retried every ``retry_s`` until the period ends, also while a refused commitment waits for its next attempt (the
+commitment keeps the device set of the period's first round). A period that fails for any reason (chain
+unavailable, a full disk) is retried
 with backoff, so attestation never stops for the life of the host; :attr:`Attestor.completed_period` tells
 readiness how far it got.
 """
@@ -158,9 +160,21 @@ class Attestor:
                 await self._chain.wait_for_block(next_anchor, timeout_s=self._retry_s)
                 return
             except TimeoutError:
-                missing = [p for p in self._fleet.ready() if not self._has_bundle(p, period)]
-                if missing:
-                    await asyncio.gather(*(self.attest_phone(p) for p in missing))
+                await self._attest_missing(period)
+
+    async def _retry_missing(self, period: int, delay_s: float) -> None:
+        """Wait ``delay_s`` (a refused commitment's backoff), retrying phones that still lack a bundle for ``period``
+        every ``retry_s`` meanwhile, so a commitment that keeps failing never holds back a phone's bundle."""
+        loop = asyncio.get_running_loop()
+        until = loop.time() + delay_s
+        while (left := until - loop.time()) > 0:
+            await asyncio.sleep(min(left, self._retry_s))
+            await self._attest_missing(period)
+
+    async def _attest_missing(self, period: int) -> None:
+        missing = [p for p in self._fleet.ready() if not self._has_bundle(p, period)]
+        if missing:
+            await asyncio.gather(*(self.attest_phone(p) for p in missing))
 
     def _has_bundle(self, phone: ManagedPhone, period: int) -> bool:
         bundle = self._bundles.get(phone.device_pub or "")
@@ -233,7 +247,7 @@ class Attestor:
                     return
                 delay = unavailable.next_delay()
                 log.warning("device-set commit failed (%s), retry in %.1f s", type(exc).__name__, delay)
-                await asyncio.sleep(delay)
+                await self._retry_missing(period, delay)
                 continue
             if not result.success:
                 if result.message in PERMANENT_COMMIT_ERRORS or await self._period_over(end_block):
@@ -244,7 +258,7 @@ class Attestor:
                 delay = refused.next_delay()
                 log.warning("device-set commitment refused (%s), retry in %.1f s", result.message, delay,
                             extra={"event": "device_set_refused", "period": period, "reason": result.message})
-                await asyncio.sleep(delay)
+                await self._retry_missing(period, delay)
                 continue
             await self._store.record_commit(period, payload, result.block)
             self._metrics.commits.inc(ok="true")
