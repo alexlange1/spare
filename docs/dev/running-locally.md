@@ -180,6 +180,25 @@ Notes from the run:
   longer than period + 20 s commit deadline (more than about 2.5 minutes for two late periods).
 
 
+## Device ownership and admission bounds
+
+What a run shows when phones misbehave (both on the fake chain and on a localnet):
+
+* A host can only claim a phone whose `K_id` chain verifies for its own hotkey. Any other announcement (miner 3's
+  untrusted-root phone, a copied or junk chain) is logged as a `host_fault` with reason `unproven_announcement`
+  and otherwise ignored: the socket stays up, nobody else is locked out, and nonces only go to the socket that
+  proved the phone. The gateway still lists such a phone (not admitted, reason `identity`), and validators keep
+  only its rejection (for miner 3: `untrusted_root`), never its bundles.
+* The gateway's `/readyz` includes `status_list`. Without a list (a failed download at startup) bundles wait,
+  the gateway retries within seconds, and the waiting bundles are verified as soon as a list arrives.
+* Validators drop bundles for periods outside [current-2, current+1], with a wrong anchor block or over 128 KiB
+  (`spare_validator_bundles_refused_total`), and prune stored bundles after four attestation periods. A validator
+  state directory from before 8 Dec 2026 is migrated to store schema 2 on its first start.
+* The `rkp_required` rule (shadow) and the validators' `factory_fanout` shadow reason flag factory-keybox chains
+  on models that ship with RKP (`SPARE_ATTESTATION_RKP_REQUIRED_MODELS`) and one batch key behind more than
+  `SPARE_VALIDATOR__FACTORY_FANOUT_MAX` phones; `GET /v1/status` lists the batch keys under `factory_batches`.
+  Sim phones use RKP-shaped chains, so neither shows in the demo.
+
 ## Reset
 
 * Fake chain: every `local_stack --network mock` run starts a fresh chain and wipes `<run>/data` and `<run>/logs`.
