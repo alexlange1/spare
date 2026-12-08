@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from collections.abc import AsyncIterator
 from typing import Any
+
+import httpx
 
 from spare.config import Economics
 from spare.gateway.api import MAX_WEBHOOK_BYTES
@@ -229,8 +232,31 @@ async def test_large_bodies_are_refused_before_they_are_read(env: Env) -> None:
     webhook = b"x" * (MAX_WEBHOOK_BYTES + 1)
     assert (await anon.post("/v1/stripe/webhook", content=webhook)).status_code == 413
     assert (await anon.post("/v1/stripe/webhook", content=b"x" * (MAX_BODY_BYTES + 1))).status_code != 413
+    for path in ("/mcp", "/v1/relay/nonce", "/v1/rails/gamma/link"):  # the MCP mount and every router: one cap
+        assert (await anon.post(path, content=big, headers={"content-type": "application/json"})).status_code == 413
     _key, client = await env.renter()
     assert (await client.get("/v1/balance")).status_code == 200
+
+
+async def test_signups_are_limited_per_ipv6_64_and_in_total(env: Env) -> None:
+    """SEC-10: the addresses of one IPv6 /64 share one sign-up bucket (20 at once, then one per 2 s), and all
+    sign-ups together get 100 at once, then 5 per second."""
+    assert env.app is not None
+    app = env.app
+
+    async def signup(host: str) -> int:
+        transport = httpx.ASGITransport(app=app, client=(host, 40_000))
+        async with httpx.AsyncClient(transport=transport, base_url=env.url) as client:
+            return (await client.post("/v1/accounts")).status_code
+
+    started = time.monotonic()
+    assert [await signup(f"2001:db8:0:1::{n + 1:x}") for n in range(20)] == [200] * 20
+    assert await signup("2001:db8:0:1:ffff:ffff:ffff:ffff") == 429  # another address of the same /64
+    assert await signup("2001:db8:0:2::1") == 200  # another /64
+    codes = await asyncio.gather(*(signup(f"2001:db8:1:{n:x}::1") for n in range(120)))
+    accepted = 21 + codes.count(200)
+    assert codes.count(429) == 120 - codes.count(200) > 0
+    assert accepted <= 100 + 5 * (time.monotonic() - started) + 1
 
 
 async def _chunks(data: bytes) -> AsyncIterator[bytes]:

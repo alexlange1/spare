@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import time
 from typing import Any
 
 import httpx
@@ -15,7 +16,7 @@ from spare.attestation.bundle import verify_nonce_signature
 from spare.chain.keys import KeyBundle, dev_bundle
 from spare.config import GatewayConfig
 from spare.crypto import sr25519
-from spare.gateway.stream import stream_origins
+from spare.gateway.stream import MAX_TICKETS_PER_LEASE, TICKET_TTL_MS, StreamHub, stream_origins
 from spare.net.btauth import BtAuth
 from spare.protocol.attest import AttestationBundle, NonceResponse
 from spare.protocol.common import RAO_PER_TAO, b64d
@@ -112,6 +113,22 @@ async def test_stats_trust_and_ops(env: Env) -> None:
     assert ready["ready"] and ready["checks"] == {"chain": True, "ledger": True, "hub": True, "status_list": True}
     metrics = (await ops.get("/metrics")).text
     assert "spare_gateway_leases_ended_total" in metrics and "spare_gateway_hosts_connected" in metrics
+    assert env.app is not None
+    remote = httpx.AsyncClient(transport=httpx.ASGITransport(app=env.app, client=("203.0.113.9", 4000)),
+                               base_url=env.url)
+    env.clients.append(remote)
+    assert (await remote.get("/metrics")).status_code == 403  # G.1: loopback only without a metrics token
+    assert (await remote.get("/v1/network/stats")).status_code == 200
+
+
+async def test_metrics_need_the_configured_token(make_env: EnvFactory) -> None:
+    """G.1: with ``GatewayConfig.metrics_token`` (SPARE_GATEWAY__METRICS_TOKEN) every client, loopback too, must
+    send it."""
+    env = await make_env(settings_kwargs={"gateway_extra": {"metrics_token": "gateway-metrics-token"}})
+    ops = env.client()
+    assert (await ops.get("/metrics")).status_code == 401
+    metrics = await ops.get("/metrics", headers={"Authorization": "Bearer gateway-metrics-token"})
+    assert metrics.status_code == 200 and "spare_gateway_hosts_connected" in metrics.text
 
 
 async def test_live_screen_stream(env: Env) -> None:
@@ -180,6 +197,42 @@ def test_stream_origins_and_their_validation() -> None:
         GatewayConfig(allowed_origins=["localhost:3400"])
     with pytest.raises(ValueError, match="allowed_origins"):
         GatewayConfig(allowed_origins=["http://localhost:3400/console"])
+
+
+def test_view_tickets_are_bounded_per_lease_and_expire_from_the_oldest() -> None:
+    """SEC-8: a lease holds at most MAX_TICKETS_PER_LEASE live view tickets (a new one replaces its oldest), expired
+    tickets are dropped from the oldest end, and minting stays cheap with many live tickets (it used to rebuild the
+    whole map on every call)."""
+    now = [1_000_000]
+    hub = StreamHub(lambda: now[0], [])
+    lid, other = "ls_" + "0" * 24, "ls_" + "1" * 24
+    tickets = [hub.issue(lid).ticket for _ in range(MAX_TICKETS_PER_LEASE + 1)]
+    assert not hub.redeem(tickets[0], lid)  # replaced by the newest
+    assert all(hub.redeem(ticket, lid) for ticket in tickets[1:])
+    assert not hub.redeem(tickets[1], lid)  # single use
+    wrong = hub.issue(lid).ticket
+    assert not hub.redeem(wrong, other) and not hub.redeem(wrong, lid)  # bound to its lease, used up by the try
+    for n in range(20_000):  # 5,000 leases with their 4 live tickets each
+        hub.issue(f"ls_{n // MAX_TICKETS_PER_LEASE:024x}")
+    started = time.perf_counter()
+    for n in range(200):
+        hub.issue(f"ls_{n:024x}")
+    assert time.perf_counter() - started < 0.1
+    now[0] += TICKET_TTL_MS
+    last = hub.issue(lid).ticket
+    assert len(hub._tickets) == 1 and hub.redeem(last, lid)  # noqa: SLF001 - every expired ticket is gone
+
+
+async def test_view_tickets_are_rate_limited_per_account(env: Env) -> None:
+    """SEC-8: an account mints 10 view tickets at once, then one per second (RATE_LIMITED)."""
+    await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+    answers = [await client.post(f"/v1/leases/{lid}/view-ticket") for _ in range(11)]
+    assert [answer.status_code for answer in answers] == [200] * 10 + [429]
+    assert answers[-1].json()["error"] == "rate_limited"
+    await client.delete(f"/v1/leases/{lid}")
 
 
 async def test_relayed_nonces_are_budgeted_per_validator_and_phone(env: Env) -> None:

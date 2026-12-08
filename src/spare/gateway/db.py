@@ -115,6 +115,9 @@ CREATE TABLE IF NOT EXISTS leases (
 );
 CREATE INDEX IF NOT EXISTS leases_account ON leases(account_id, status);
 CREATE INDEX IF NOT EXISTS leases_status ON leases(status);
+-- the public stats (gateway.stats) read only these two (covering) indexes, never the lease rows
+CREATE INDEX IF NOT EXISTS leases_started ON leases(started_ms);
+CREATE INDEX IF NOT EXISTS leases_ended ON leases(ended_ms, billed_ms);
 CREATE TABLE IF NOT EXISTS receipts (
     lease_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
