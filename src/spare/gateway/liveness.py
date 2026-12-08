@@ -7,7 +7,8 @@ two per probe interval, within :data:`~spare.protocol.hub.NONCES_PER_PROBE_INTER
 phone's identity key and records the proof (:meth:`~spare.gateway.registry.Registry.mark_alive`). The registry admits
 a phone only with a proof younger than 2 liveness intervals plus the clock tolerance, and a phone announced again
 (after ``DeviceGone`` or a reconnect) needs a new one: it is probed at the next tick, and then once per interval
-after its newest proof. A phone proven within the interval is not asked, so a leased phone, which its lease's
+after its newest proof; an ask that brought no proof is repeated after half an interval. A phone proven within the
+interval is not asked, so a leased phone, which its lease's
 ``LeaseReady`` and receipts prove, is asked only while its lease is starting or ending.
 
 Each tick (at most every second, and four times per interval) also withdraws the phones whose proof aged out and
@@ -44,7 +45,8 @@ class Liveness:
         self._requester = requester
         self._interval_ms = int(interval_s * 1000)
         self._tick_s = min(LIVENESS_TICK_S, interval_s / 4)
-        self._wait_s = wait_s
+        # An answer may take at most half an interval, so a lost one leaves room for a second try inside the window.
+        self._wait_s = min(wait_s, interval_s / 2)
         self._asked: dict[str, tuple[int | None, int]] = {}  # device_pub -> (conn_id, ms) of its newest probe
         self._probing: dict[str, asyncio.Task[None]] = {}
 
@@ -86,7 +88,12 @@ class Liveness:
         if device.alive_ms is not None and now - device.alive_ms < self._interval_ms:
             return False  # proven recently (a nonce, or its lease's receipts)
         asked = self._asked.get(device.device_pub)
-        return asked is None or asked[0] != device.conn_id or now - asked[1] >= self._interval_ms
+        if asked is None or asked[0] != device.conn_id:
+            return True
+        # A probe that brought no proof is tried again after half an interval (four asks per probe interval at most,
+        # the hosts' budget), so one lost answer never withdraws an honest phone.
+        proven = device.alive_ms is not None and device.alive_ms >= asked[1]
+        return now - asked[1] >= (self._interval_ms if proven else self._interval_ms // 2)
 
     async def _probe(self, device: Device) -> None:
         pub, identity = device.device_pub, device.identity_spki_der

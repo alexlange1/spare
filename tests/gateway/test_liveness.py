@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
+from spare.gateway.liveness import Liveness
 from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL, DeviceGone, DeviceUpdate, SignNonce
 
 from .env import Env, phone, until
@@ -96,3 +98,26 @@ async def test_a_leased_phone_stays_admitted_through_its_receipts(env: Env) -> N
     assert (await client.delete(f"/v1/leases/{lease['lease_id']}")).status_code == 200
     await until(lambda: not registry.get(pub).admitted, within=window_s + 1)  # type: ignore[union-attr]
     assert registry.get(pub).reasons == ("no_liveness",)  # type: ignore[union-attr]
+
+
+
+def test_an_ask_without_proof_is_repeated_after_half_an_interval() -> None:
+    """A single unanswered nonce used to leave the next ask a whole interval away, at the very edge of the admission
+    window (2 intervals plus the clock tolerance): one lost answer could withdraw an honest phone for a moment."""
+
+    class _Hub:
+        def welcomed(self, miner_hotkey: str) -> bool:
+            return True
+
+    now = 1_000_000
+    liveness = Liveness(None, _Hub(), lambda: now, requester="gw", interval_s=10, wait_s=60)  # type: ignore[arg-type]
+    assert liveness._wait_s == 5  # an answer may take half an interval at most, so the second try is never blocked
+    device = SimpleNamespace(device_pub="aa", miner_hotkey="m", conn_id=7, alive_ms=now - 10_000)
+    assert liveness._due(device, now)  # type: ignore[arg-type]
+    liveness._asked["aa"] = (7, now)  # asked now; no proof comes back
+    assert not liveness._due(device, now + 4_999)  # type: ignore[arg-type]
+    assert liveness._due(device, now + 5_000)  # type: ignore[arg-type]
+    device.alive_ms = now + 100  # this time the phone signed
+    assert not liveness._due(device, now + 5_000)  # type: ignore[arg-type]
+    assert not liveness._due(device, now + 10_099)  # type: ignore[arg-type]
+    assert liveness._due(device, now + 10_100)  # type: ignore[arg-type]
