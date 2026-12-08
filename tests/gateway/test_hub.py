@@ -10,12 +10,12 @@ import websockets
 
 from spare.gateway.leases import RECEIPTS_REJECTED
 from spare.protocol.devices import DeviceStatus
-from spare.protocol.hub import DeviceUpdate, Hello, ReceiptPush
+from spare.protocol.hub import DeviceUpdate, Hello, ReceiptPush, Welcome
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.renter import LeaseClosed
 
 from .env import Env, phone, until
-from .host import TestHost
+from .host import _GATEWAY_MESSAGE, TestHost
 
 
 async def closed_lease(client: Any, lease_id: str) -> LeaseClosed | None:
@@ -111,9 +111,9 @@ async def test_admission_rules(env: Env) -> None:
     await env.admitted(2)
     registry = env.gw.registry
     pub = host.device_pubs[0]
-    # The announced spec must equal the attested facts.
+    # The announced spec must name the attested device.
     announcement = await host.announcement(host.phones[0])
-    lying = announcement.model_copy(update={"spec": announcement.spec.model_copy(update={"android_release": "17"})})
+    lying = announcement.model_copy(update={"spec": announcement.spec.model_copy(update={"model": "Pixel 9"})})
     await host.send(DeviceUpdate(device=lying))
     await until(lambda: not registry.get(pub).admitted)
     assert any(r.startswith("model_mismatch") for r in registry.get(pub).reasons)
@@ -151,11 +151,14 @@ async def test_hub_violations_close_the_socket(env: Env) -> None:
     ws = await other.open_socket()
     await ws.send(Hello(miner_hotkey=env.miners[2].hotkey_ss58, host_version="x", boot_ms=0).model_dump_json())
     assert await close_code(ws) == 1008
-    # Announcing a phone that is live on another socket.
+    # Announcing a phone that is live on another socket is ignored (a host fault), never a reason to close.
     ws = await other.open_socket()
     await ws.send(Hello(miner_hotkey=other.hotkey, host_version="x", boot_ms=0,
                         devices=[await host.announcement(host.phones[0])]).model_dump_json())
-    assert await close_code(ws) == 1008
+    assert isinstance(_GATEWAY_MESSAGE.validate_json(await asyncio.wait_for(ws.recv(), 5)), Welcome)
+    device = env.gw.registry.get(host.device_pubs[0])
+    assert device is not None and device.miner_hotkey == host.hotkey and device.admitted
+    await ws.close()
     # Garbage and messages about another miner's lease.
     ws = await other.open_socket()
     await ws.send(Hello(miner_hotkey=other.hotkey, host_version="x", boot_ms=0).model_dump_json())

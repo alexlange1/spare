@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from pydantic import TypeAdapter, ValidationError
@@ -77,6 +78,7 @@ from .util import MS_PER_MIN, Clock, TaskSupervisor, TokenBucket
 log = logging.getLogger(__name__)
 
 OPEN = (LeaseStatus.PROVISIONING.value, LeaseStatus.ACTIVE.value)
+ENDED_OWNERS_MAX = 10_000
 ACTION_WAIT_MARGIN_S = 2.0
 EXPIRY_TICK_S = 0.2
 PROVISION_SLACK_MS = 1_000  # create() normally fails the lease first
@@ -144,6 +146,7 @@ class LeaseService:
         self._price = settings.economics.price_uusd_per_min
         self._live: dict[str, LiveLease] = {}
         self._owners: dict[str, str] = {}
+        self._ended_owners: OrderedDict[str, str] = OrderedDict()
         self._alloc_lock = asyncio.Lock()
         self._action_bucket = TokenBucket(rate_per_s=20, burst=40)
         self.ledger_lock = asyncio.Lock()
@@ -403,12 +406,25 @@ class LeaseService:
     # ------------------------------------------------------------------ hub events
 
     async def lease_owner(self, lease_id: str) -> str | None:
-        owner = self._owners.get(lease_id)
-        if owner is None:  # an ended lease (late or replayed message): ask the database
+        owner = self._owners.get(lease_id) or self._ended_owners.get(lease_id)
+        if owner is None:  # a lease ended before this start (late or replayed message): ask the database once
             async with self._db.read() as tx:
                 rec = await tx.lease(lease_id)
-            owner = rec.miner_hotkey if rec is not None else None
+            if rec is None:
+                return None
+            owner = rec.miner_hotkey
+            self._remember_ended(lease_id, owner)
         return owner
+
+    def live_owner(self, lease_id: str) -> str | None:
+        return self._owners.get(lease_id)
+
+    def _remember_ended(self, lease_id: str, owner: str) -> None:
+        """Owners of ended leases, for late messages about them (bounded: the oldest are forgotten)."""
+        self._ended_owners[lease_id] = owner
+        self._ended_owners.move_to_end(lease_id)
+        while len(self._ended_owners) > ENDED_OWNERS_MAX:
+            self._ended_owners.popitem(last=False)
 
     async def on_hello(self, conn: HostConnection, hello: Hello) -> list[str]:
         """Keep the open leases the host still runs; end the others (``DEVICE_LOST``)."""
@@ -583,7 +599,7 @@ class LeaseService:
         live.ready.set()
         self._registry.mark_free(rec.device_pub, rec.lease_id, end_ms)
         self._live.pop(rec.lease_id, None)
-        self._owners.pop(rec.lease_id, None)
+        self._remember_ended(rec.lease_id, self._owners.pop(rec.lease_id, rec.miner_hotkey))
         LEASES_OPEN.set(self._open_count())
         await self._streams.end(rec.lease_id, reason)
         log.info("lease ended", extra={"event": "lease_ended", "lease_id": rec.lease_id, "reason": reason.value,
@@ -631,7 +647,7 @@ class LeaseService:
         live.ready.set()
         self._registry.mark_free(rec.device_pub, rec.lease_id, now)
         self._live.pop(rec.lease_id, None)
-        self._owners.pop(rec.lease_id, None)
+        self._remember_ended(rec.lease_id, self._owners.pop(rec.lease_id, rec.miner_hotkey))
         LEASES_OPEN.set(self._open_count())
         LEASES_ENDED.inc(reason=EndReason.PROVISIONING_FAILED.value)
         log.info("lease failed", extra={"event": "lease_failed", "lease_id": rec.lease_id, "reason": why[:200]})

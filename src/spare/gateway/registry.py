@@ -1,18 +1,38 @@
 """The gateway's view of every phone: announcements from the hub, attestation verdicts and admission.
 
+**Ownership.** A ``device_pub`` belongs to the host socket whose announcement proves it
+(:func:`~spare.attestation.bundle.proves_ownership`): the ``K_id`` chain verifies for the announcing miner hotkey
+(verdicts cached per chain fingerprint + hotkey, verified off the event loop) and its leaf key is that
+``device_pub``. The enrollment challenge binds ``K_id`` to one hotkey, so nobody can prove another miner's phone.
+An announcement that proves nothing never takes, blocks or redirects a ``device_pub``: it is kept for its socket
+only, to show why the phone is not admitted, and dropped when that socket lets go of it. A proven announcement
+replaces such a record. Two hotkeys can both prove one ``device_pub`` only with a leaked keybox; the live holder
+then keeps it.
+
 A phone is **admitted** (rentable when idle) only while all of these hold:
 
-1. its ``K_id`` chain verifies for the announcing miner hotkey (cached per chain fingerprint + hotkey) and
-   names the announced ``device_pub``;
+1. it is owned (above);
 2. a bundle for the current or previous attestation period verifies, with the anchor block hash and timestamp
    read from the chain by the gateway itself;
-3. the announced :class:`~spare.protocol.devices.DeviceSpec` equals the attested facts (manufacturer, brand,
-   model, model slug, Android release, SDK level, patch level, security level);
+3. the announced :class:`~spare.protocol.devices.DeviceSpec` names the attested device (manufacturer, brand, model,
+   model slug). Android release, SDK and patch level change with every OTA update, so they are not compared:
+   offers and the ``android_min`` filter take the release from the attestation;
 4. no other phone with the same private ``device_id`` holds it: the **keeper** (the first phone ever admitted
    for that ``device_id``, persisted by the gateway across restarts) wins whenever it is otherwise admissible;
    another phone with that ``device_id`` is admitted only while no other one is admitted and the keeper is away
    (so a clone can neither block the original nor take its place after a reconnect or a gateway restart);
 5. its host socket is connected and the host reports it ``available`` (or ``leased`` by our own lease).
+
+**Bundles.** Only an owned phone's bundles are taken, only for the previous, current or next attestation period
+and only with that period's anchor block (checked before any chain read). Once a period has an ``ok`` verdict
+it stands; a rejected bundle may be replaced up to :data:`MAX_BUNDLES_PER_PERIOD` times per period. A bundle that
+cannot be checked yet (no status list, anchor not produced, chain unreachable) waits and is checked again by
+:meth:`Registry.reverify`. Verification runs in a worker thread. Only bundles that verified are relayed.
+
+**Bounds.** At most :data:`~spare.protocol.hub.MAX_DEVICES_PER_HOST` announced phones per socket (the hub enforces
+it); records of offline phones without a lease are dropped after ``offline_ttl_ms`` (the keepers are persisted);
+the duplicate rule looks only at phones sharing a ``device_id`` (an index), and the full re-evaluation runs once
+per attestation period.
 
 The published allocation rule (ARCHITECTURE §7): among rentable phones that match the filter, take the one
 idle the longest; ties go to the lowest ``SHA256(lease_id || device_pub)`` (ASCII concatenation). The
@@ -21,6 +41,7 @@ candidates (``device_pub|idle_since_ms``) are recorded in the leaf.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import Callable, Iterable
@@ -28,18 +49,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from ..attestation.bundle import (
-    AnchorBlock,
     BundleVerdict,
     IdentityVerdict,
     VerifierConfig,
+    proves_ownership,
     verify_bundle,
-    verify_identity_chain,
 )
-from ..attestation.chain import chain_fingerprint
+from ..attestation.cache import AnchorCache, IdentityCache
 from ..attestation.status import StatusList
-from ..chain.adapter import ChainAdapter
+from ..chain.adapter import ChainAdapter, ChainError
 from ..ledger.leaves import Candidate
-from ..protocol.attest import AttestationBundle
+from ..protocol.attest import AttestationBundle, anchor_block
 from ..protocol.common import b64d, demand_class
 from ..protocol.devices import DeviceAnnouncement, DeviceStatus, Offer
 from ..protocol.status import RejectReason
@@ -47,11 +67,7 @@ from .util import Clock
 
 log = logging.getLogger(__name__)
 
-IDENTITY_CACHE_MAX = 10_000
-
-
-class DeviceConflict(Exception):
-    """A device_pub is live on another host socket (a hub protocol violation)."""
+MAX_BUNDLES_PER_PERIOD = 4  # different bundles verified per phone and attestation period
 
 
 @dataclass(frozen=True)
@@ -66,20 +82,25 @@ class DeviceFilter:
 
 @dataclass
 class Device:
-    """One phone as the gateway sees it."""
+    """One phone as the gateway sees it. ``owned``: the announcement proved the ``device_pub`` (module docstring)."""
 
     device_pub: str
     miner_hotkey: str
     announcement: DeviceAnnouncement
     conn_id: int | None
     identity: IdentityVerdict | None = None
-    bundles: dict[int, AttestationBundle] = field(default_factory=dict)
+    owned: bool = False
+    bundles: dict[int, AttestationBundle] = field(default_factory=dict)  # the latest bundle per attestation period
+    pending: set[int] = field(default_factory=set)  # periods whose bundle waits for verification
+    attempts: dict[int, int] = field(default_factory=dict)  # different bundles taken per period
     verdicts: dict[int, BundleVerdict] = field(default_factory=dict)
     lease_id: str | None = None
     idle_since_ms: int | None = None
+    offline_since_ms: int | None = None
     admitted: bool = False
     admitted_ms: int | None = None
     reasons: tuple[str, ...] = ()
+    device_ids: frozenset[str] = frozenset()  # device_ids of its ok verdicts (the registry's index)
 
     @property
     def model_slug(self) -> str:
@@ -92,13 +113,6 @@ class Device:
     @property
     def country(self) -> str:
         return self.announcement.host.country
-
-    @property
-    def android_major(self) -> int:
-        try:
-            return int(self.announcement.spec.android_release.split(".")[0])
-        except ValueError:
-            return 0
 
     def best_verdict(self, current_period: int) -> BundleVerdict | None:
         """The ok verdict for the current period, else for the previous one."""
@@ -123,15 +137,22 @@ class Registry:
     """In-memory device registry (rebuilt from host announcements after a restart)."""
 
     def __init__(self, chain: ChainAdapter, clock: Clock, status_list: Callable[[], StatusList | None], *,
-                 attest_period_blocks: int, price_uusd_per_min: int, config: VerifierConfig | None = None) -> None:
+                 attest_period_blocks: int, price_uusd_per_min: int, offline_ttl_ms: int,
+                 config: VerifierConfig | None = None) -> None:
         self._chain = chain
         self._config = config
         self._attest_period_blocks = attest_period_blocks
         self._clock = clock
         self._status_list = status_list
         self._price = price_uusd_per_min
+        self._offline_ttl_ms = offline_ttl_ms
         self._devices: dict[str, Device] = {}
-        self._identity_cache: dict[tuple[str, str], IdentityVerdict] = {}
+        self._by_device_id: dict[str, set[str]] = {}
+        self._identities = IdentityCache()
+        self._anchors = AnchorCache(chain)
+        self._verifying: set[tuple[str, int]] = set()
+        self._head = 0
+        self._finalized = 0
         self._attest_period = 0
         self._keepers: dict[str, tuple[str, int]] = {}  # device_id -> (device_pub, since_ms)
         self._new_keepers: list[tuple[str, str, int]] = []
@@ -181,6 +202,12 @@ class Registry:
         """``device_pub`` s rentable or serving right now: the ledger's per-period available set."""
         return sorted(d.device_pub for d in self.online())
 
+    def android_release(self, device: Device) -> str:
+        """The attested Android release (the announced one only while no bundle verified)."""
+        verdict = device.best_verdict(self._attest_period)
+        attested = verdict.facts.android_release if verdict is not None else None
+        return attested or device.announcement.spec.android_release
+
     def matches(self, device: Device, wanted: DeviceFilter) -> bool:
         if wanted.device_pub is not None:
             return device.device_pub == wanted.device_pub
@@ -188,7 +215,7 @@ class Registry:
             return False
         if wanted.country is not None and device.country != wanted.country:
             return False
-        return wanted.android_min is None or device.android_major >= wanted.android_min
+        return wanted.android_min is None or _major(self.android_release(device)) >= wanted.android_min
 
     def rentable(self, wanted: DeviceFilter) -> list[Device]:
         """Admitted, idle, host-reported available phones matching ``wanted``."""
@@ -216,85 +243,155 @@ class Registry:
             spec = d.announcement.spec
             leased = d.lease_id is not None or d.announcement.status is not DeviceStatus.AVAILABLE
             out.append(Offer(device_pub=d.device_pub, manufacturer=spec.manufacturer, model=spec.model,
-                             model_slug=spec.model_slug, android_release=spec.android_release, country=d.country,
+                             model_slug=spec.model_slug, android_release=self.android_release(d), country=d.country,
                              screen=spec.screen, price_uusd_per_min=self._price,
                              status=DeviceStatus.LEASED if leased else DeviceStatus.AVAILABLE,
                              idle_since_ms=None if leased else d.idle_since_ms))
         return out
 
     def relay_bundles(self) -> list[AttestationBundle]:
-        """Latest bundles of connected phones for the current and previous attestation period."""
-        wanted = (self._attest_period, self._attest_period - 1)
-        out = [b for d in self._devices.values() if d.conn_id is not None
-               for p, b in sorted(d.bundles.items()) if p in wanted]
+        """Bundles that verified, of connected phones, for the current and previous attestation period."""
+        out = []
+        for device in self._devices.values():
+            if not device.owned or device.conn_id is None:
+                continue
+            for period in (self._attest_period - 1, self._attest_period):
+                verdict = device.verdicts.get(period)
+                if verdict is not None and verdict.ok and period in device.bundles:
+                    out.append(device.bundles[period])
         return sorted(out, key=lambda b: (b.device_pub, b.attest_period))
 
     # ------------------------------------------------------------------ host events
 
-    def announce(self, conn_id: int, miner_hotkey: str, announcement: DeviceAnnouncement) -> Device:
-        """Record an announcement on host socket ``conn_id``.
+    async def announce(self, conn_id: int, miner_hotkey: str, announcement: DeviceAnnouncement) -> Device | None:
+        """Record an announcement made on host socket ``conn_id``.
 
-        Raises:
-            DeviceConflict: the device_pub is live on another socket.
+        Returns the phone's record (``owned`` when the announcement proved the ``device_pub``), or None when the
+        announcement was ignored: it proves nothing and the ``device_pub`` is owned or announced on another live
+        socket, or it proves a ``device_pub`` that another hotkey holds live (a leaked keybox). Never raises for
+        bad input and never blocks anyone.
         """
         pub = announcement.device_pub
-        device = self._devices.get(pub)
-        if device is not None and device.conn_id is not None and device.conn_id != conn_id:
-            raise DeviceConflict(f"device {pub} is live on another host socket")
-        if device is None or device.miner_hotkey != miner_hotkey:
-            device = Device(device_pub=pub, miner_hotkey=miner_hotkey, announcement=announcement, conn_id=conn_id)
-            self._devices[pub] = device
-        device.announcement = announcement
-        device.conn_id = conn_id
-        device.identity = self._identity(announcement, miner_hotkey)
+        identity = await self._identities.verdict([b64d(c) for c in announcement.identity_chain],
+                                                  miner_hotkey=miner_hotkey, config=self._verifier())
+        owned = proves_ownership(identity, pub)
+        existing = self._devices.get(pub)
+        if owned:
+            if (existing is not None and existing.owned and existing.miner_hotkey != miner_hotkey
+                    and existing.conn_id is not None):
+                log.warning("two hotkeys prove one device_pub", extra={"event": "device_pub_contested",
+                                                                     "device_pub": pub, "miner_hotkey": miner_hotkey})
+                return None
+            keep = existing is not None and existing.owned and existing.miner_hotkey == miner_hotkey
+        else:
+            if existing is not None and (existing.owned or existing.conn_id not in (None, conn_id)):
+                return None
+            keep = existing is not None and existing.miner_hotkey == miner_hotkey
+        if keep:
+            assert existing is not None
+            device = existing
+        else:
+            device = Device(device_pub=pub, miner_hotkey=miner_hotkey, announcement=announcement, conn_id=conn_id,
+                            owned=owned)
+            self._replace(existing, device)
+        device.announcement, device.conn_id, device.identity = announcement, conn_id, identity
+        device.offline_since_ms = None
         self._evaluate(device)
         return device
 
     def gone(self, conn_id: int, device_pub: str) -> None:
         device = self._devices.get(device_pub)
         if device is not None and device.conn_id == conn_id:
-            device.conn_id = None
-            self._evaluate(device)
+            self._went_offline(device)
 
     def disconnect(self, conn_id: int) -> list[Device]:
         """Mark every phone of a closed host socket offline. Returns them."""
         lost = [d for d in self._devices.values() if d.conn_id == conn_id]
         for device in lost:
-            device.conn_id = None
-            self._evaluate(device)
+            self._went_offline(device)
         return lost
 
-    async def add_bundle(self, conn_id: int, bundle: AttestationBundle) -> BundleVerdict | None:
-        """Verify and store a bundle pushed on ``conn_id`` (the caller checked socket ownership).
+    def _went_offline(self, device: Device) -> None:
+        """An owned phone stays (for a reconnect within the TTL); an unproven record goes at once."""
+        if not device.owned:
+            self._remove(device)
+            return
+        device.conn_id = None
+        device.offline_since_ms = self._clock()
+        self._evaluate(device)
 
-        Returns the verdict, or None when it could not be checked (no status list yet, anchor not produced).
-        Chain failures propagate as :class:`~spare.chain.adapter.ChainError`.
+    async def add_bundle(self, conn_id: int, bundle: AttestationBundle) -> BundleVerdict | None:
+        """Take a bundle pushed on ``conn_id`` and verify it (or keep it waiting, see the module docstring).
+
+        Returns the phone's verdict for the bundle's period, or None when there is none (yet). Never raises.
         """
         device = self._devices.get(bundle.device_pub)
-        if device is None or device.conn_id != conn_id:
+        if device is None or not device.owned or device.conn_id != conn_id:
             return None
-        head = await self._chain.current_block()
-        self._attest_period = max(self._attest_period, head // self._attest_period_blocks)
-        if bundle.attest_period < self._attest_period - 1 or bundle.anchor_block > head:
-            log.info("stale or future bundle ignored", extra={
-                "event": "bundle_ignored", "device_pub": bundle.device_pub, "attest_period": bundle.attest_period})
+        period = bundle.attest_period
+        if (bundle.anchor_block != anchor_block(period, self._attest_period_blocks)
+                or not self._attest_period - 1 <= period <= self._attest_period + 1):
+            log.info("bundle outside the attestation window ignored", extra={
+                "event": "bundle_ignored", "device_pub": bundle.device_pub, "attest_period": period})
             return None
-        device.bundles[bundle.attest_period] = bundle
+        verdict = device.verdicts.get(period)
+        if device.bundles.get(period) == bundle or (verdict is not None and verdict.ok):
+            return verdict  # the same bundle again, or the period already verified: an ok verdict stands
+        if device.attempts.get(period, 0) >= MAX_BUNDLES_PER_PERIOD:
+            log.info("too many bundles for one period", extra={"event": "bundle_ignored",
+                                                               "device_pub": bundle.device_pub,
+                                                               "attest_period": period})
+            return verdict
+        device.attempts[period] = device.attempts.get(period, 0) + 1
+        device.bundles[period] = bundle
+        device.pending.add(period)
+        return await self._verify(device, period)
+
+    async def _verify(self, device: Device, period: int) -> BundleVerdict | None:
+        """Verify ``device``'s waiting bundle of ``period`` if it can be checked now; None if it keeps waiting."""
+        key = (device.device_pub, period)
         status_list = self._status_list()
-        if status_list is None:
-            log.warning("no attestation status list yet; bundle kept unverified",
-                        extra={"event": "bundle_deferred", "device_pub": bundle.device_pub})
+        if key in self._verifying or status_list is None:
+            return device.verdicts.get(period)
+        bundle = device.bundles[period]
+        self._verifying.add(key)
+        try:
+            if bundle.anchor_block > self._head:
+                self.refresh(await self._chain.current_block())
+                if bundle.anchor_block > self._head:
+                    return None
+            anchor = await self._anchors.anchor(bundle.anchor_block, final=bundle.anchor_block <= self._finalized)
+            verdict = await asyncio.to_thread(
+                verify_bundle, bundle, config=self._verifier(), anchor=anchor,
+                current_attest_period=self._attest_period, status_list=status_list,
+                now=datetime.fromtimestamp(self._clock() / 1000, UTC), identity=device.identity,
+                new_admission=not device.admitted)
+        except ChainError as exc:
+            log.warning("cannot verify a bundle now: %s", type(exc).__name__,
+                        extra={"event": "bundle_chain_error", "device_pub": device.device_pub})
             return None
-        anchor = AnchorBlock(number=bundle.anchor_block, block_hash=await self._chain.block_hash(bundle.anchor_block),
-                             timestamp=datetime.fromtimestamp(
-                                 await self._chain.block_timestamp_ms(bundle.anchor_block) / 1000, UTC))
-        verdict = verify_bundle(bundle, config=self._verifier(), anchor=anchor,
-                                current_attest_period=self._attest_period, status_list=status_list,
-                                now=datetime.fromtimestamp(self._clock() / 1000, UTC), identity=device.identity,
-                                new_admission=not device.admitted)
-        device.verdicts[bundle.attest_period] = verdict
+        finally:
+            self._verifying.discard(key)
+        if self._devices.get(device.device_pub) is not device or device.bundles.get(period) is not bundle:
+            return verdict  # the phone was replaced or sent another bundle meanwhile
+        device.pending.discard(period)
+        device.verdicts[period] = verdict
+        self._index(device)
         self._evaluate(device)
         return verdict
+
+    async def reverify(self, *, stale_status_list: bool = False) -> None:
+        """Verify the bundles that wait (each attestation-period tick and after a status-list refresh). With
+        ``stale_status_list`` (a fresh status list arrived), bundles rejected only for a stale list are checked
+        again too."""
+        for device in list(self._devices.values()):
+            if not device.owned or device.conn_id is None:
+                continue
+            if stale_status_list:
+                device.pending |= {p for p, v in device.verdicts.items()
+                                   if v.reasons == (RejectReason.STATUS_LIST_STALE,) and p in device.bundles}
+            for period in sorted(device.pending):
+                await self._verify(device, period)
 
     # ------------------------------------------------------------------ leases
 
@@ -313,30 +410,58 @@ class Registry:
 
     # ------------------------------------------------------------------ admission
 
-    def refresh(self, attest_period: int) -> None:
-        """Advance the attestation period, drop old bundles and re-evaluate every phone (admitted first)."""
-        self._attest_period = max(self._attest_period, attest_period)
-        keep = (self._attest_period, self._attest_period - 1)
-        for device in self._devices.values():
-            device.bundles = {p: b for p, b in device.bundles.items() if p in keep}
-            device.verdicts = {p: v for p, v in device.verdicts.items() if p in keep}
-        ordered = sorted(self._devices.values(), key=lambda d: (not d.admitted, d.admitted_ms or 0, d.device_pub))
-        for device in ordered:
-            self._evaluate(device)
+    def refresh(self, head: int, finalized: int | None = None) -> None:
+        """Advance to chain ``head`` (and ``finalized``). A new attestation period drops older bundles and
+        re-evaluates every phone (admitted first); offline phones past the TTL are dropped on every call."""
+        self._head = max(self._head, head)
+        if finalized is not None:
+            self._finalized = max(self._finalized, finalized)
+        period = self._head // self._attest_period_blocks
+        if period > self._attest_period:
+            self._attest_period = period
+            keep = range(period - 1, period + 2)
+            for device in self._devices.values():
+                device.bundles = {p: b for p, b in device.bundles.items() if p in keep}
+                device.verdicts = {p: v for p, v in device.verdicts.items() if p in keep}
+                device.attempts = {p: n for p, n in device.attempts.items() if p in keep}
+                device.pending &= set(keep)
+                self._index(device)
+            ordered = sorted(self._devices.values(), key=lambda d: (not d.admitted, d.admitted_ms or 0, d.device_pub))
+            for device in ordered:
+                self._evaluate(device)
+        cutoff = self._clock() - self._offline_ttl_ms
+        for device in [d for d in self._devices.values() if d.conn_id is None and d.lease_id is None
+                       and d.offline_since_ms is not None and d.offline_since_ms <= cutoff]:
+            self._remove(device)
 
-    def _identity(self, announcement: DeviceAnnouncement, miner_hotkey: str) -> IdentityVerdict | None:
-        try:
-            chain = [b64d(c) for c in announcement.identity_chain]
-        except ValueError:
-            return None
-        key = (chain_fingerprint(chain), miner_hotkey)
-        verdict = self._identity_cache.get(key)
-        if verdict is None:
-            verdict = verify_identity_chain(chain, miner_hotkey=miner_hotkey, config=self._verifier())
-            if len(self._identity_cache) >= IDENTITY_CACHE_MAX:
-                self._identity_cache.clear()
-            self._identity_cache[key] = verdict
-        return verdict
+    def _replace(self, old: Device | None, new: Device) -> None:
+        if old is not None:
+            self._remove(old)
+        self._devices[new.device_pub] = new
+
+    def _remove(self, device: Device) -> None:
+        if self._devices.get(device.device_pub) is device:
+            del self._devices[device.device_pub]
+        device.verdicts = {}
+        self._index(device)
+
+    def _index(self, device: Device) -> None:
+        """Keep ``device_id -> device_pubs`` in step with the phone's ok verdicts."""
+        ids = frozenset(v.device_id for v in device.verdicts.values() if v.ok and v.device_id is not None)
+        for device_id in device.device_ids - ids:
+            pubs = self._by_device_id.get(device_id, set())
+            pubs.discard(device.device_pub)
+            if not pubs:
+                self._by_device_id.pop(device_id, None)
+        for device_id in ids - device.device_ids:
+            self._by_device_id.setdefault(device_id, set()).add(device.device_pub)
+        device.device_ids = ids
+
+    def _same_device_id(self, device: Device, device_id: str) -> list[Device]:
+        """The other phones whose current verdict carries ``device_id``."""
+        others = (self._devices.get(pub) for pub in self._by_device_id.get(device_id, ()))
+        return [o for o in others if o is not None and o is not device
+                and _device_id(o, self._attest_period) == device_id]
 
     def _reasons(self, device: Device) -> list[str]:
         reasons = self._base_reasons(device)
@@ -349,9 +474,7 @@ class Registry:
         """True if another phone with the same ``device_id`` holds it: the keeper being back (otherwise
         admissible), or any admitted phone while this one is not the keeper."""
         keeper = self.keeper_of(device_id)
-        for other in self._devices.values():
-            if other.device_pub == device.device_pub or _device_id(other, self._attest_period) != device_id:
-                continue
+        for other in self._same_device_id(device, device_id):
             if other.device_pub == keeper and not self._base_reasons(other):
                 return True
             if other.admitted and keeper != device.device_pub:
@@ -383,8 +506,7 @@ class Registry:
     def _evaluate(self, device: Device) -> None:
         reasons = self._reasons(device)
         admitted = not reasons
-        newly_admitted = admitted and not device.admitted
-        if newly_admitted:
+        if admitted and not device.admitted:
             device.admitted_ms = self._clock()
             if device.lease_id is None:
                 device.idle_since_ms = device.admitted_ms
@@ -395,24 +517,25 @@ class Registry:
                                                          "reason": ",".join(reasons)})
         if reasons != list(device.reasons) and not admitted:
             log.debug("device not admitted", extra={"device_pub": device.device_pub, "reason": ",".join(reasons)})
+        changed = admitted != device.admitted
         device.admitted = admitted
         device.reasons = tuple(reasons)
-        if newly_admitted:
-            self._claim(device)
+        if changed:
+            self._settle(device)
 
-    def _claim(self, device: Device) -> None:
-        """Record a first keeper for the device's ``device_id``, and withdraw other admitted phones with it (the
-        keeper came back). Their running leases are not touched."""
+    def _settle(self, device: Device) -> None:
+        """After ``device`` was admitted or withdrawn: record a first keeper for its ``device_id`` and re-evaluate the
+        other phones with that ``device_id`` (a keeper that came back withdraws a clone, a clone may serve while
+        the keeper is away). Their running leases are not touched."""
         device_id = _device_id(device, self._attest_period)
         if device_id is None:
             return
-        if device_id not in self._keepers:
+        if device.admitted and device_id not in self._keepers:
             assert device.admitted_ms is not None
             self._keepers[device_id] = (device.device_pub, device.admitted_ms)
             self._new_keepers.append((device_id, device.device_pub, device.admitted_ms))
-        for other in self._devices.values():
-            if other.admitted and other is not device and _device_id(other, self._attest_period) == device_id:
-                self._evaluate(other)
+        for other in self._same_device_id(device, device_id):
+            self._evaluate(other)
 
 
 def _device_id(device: Device, attest_period: int) -> str | None:
@@ -420,12 +543,17 @@ def _device_id(device: Device, attest_period: int) -> str | None:
     return verdict.device_id if verdict is not None else None
 
 
+def _major(release: str) -> int:
+    try:
+        return int(release.split(".")[0])
+    except ValueError:
+        return 0
+
+
 def _spec_mismatch(device: Device, verdict: BundleVerdict) -> list[str]:
+    """The announced identity fields that differ from the attested device (OTA-variable fields are not compared)."""
     spec, facts = device.announcement.spec, verdict.facts
     pairs = (("manufacturer", spec.manufacturer, facts.manufacturer), ("brand", spec.brand, facts.brand),
-             ("model", spec.model, facts.model), ("model_slug", spec.model_slug, facts.model_slug),
-             ("android_release", spec.android_release, facts.android_release),
-             ("sdk_int", spec.sdk_int, facts.sdk_int), ("os_patch_level", spec.os_patch_level, facts.os_patch_level),
-             ("security_level", spec.security_level, facts.security_level))
+             ("model", spec.model, facts.model), ("model_slug", spec.model_slug, facts.model_slug))
     return [f"{RejectReason.MODEL_MISMATCH.value}:{name}" for name, announced, attested in pairs
             if attested is not None and announced != attested]

@@ -8,13 +8,18 @@ in ``Hello``, reconciles open leases (see :class:`LeaseEvents.on_hello`) and ans
 Rules enforced on every message (a violation closes the socket with 1008 and is logged as a host fault):
 
 * every announcement, bundle and receipt names the socket's miner hotkey;
-* every ``device_pub`` was announced on this socket and is not live on another socket;
+* every ``device_pub`` was announced on this socket, and at most ``MAX_DEVICES_PER_HOST`` are announced at once;
+* ``Hello``, ``DeviceUpdate`` and ``BundlePush`` stay within their size caps (:mod:`spare.protocol.hub`);
 * ``LeaseReady``, ``LeaseFailed``, ``ReceiptPush``, ``LeaseEnded`` and ``ActionDone`` refer to leases the
   gateway gave to this miner hotkey.
 
+An announcement that does not prove its ``device_pub`` (:class:`~spare.gateway.registry.Registry`) is logged as a
+host fault and otherwise ignored: it never closes a socket, so a squatter cannot lock the real owner out. Nonce
+relays go only to the socket that proved the phone.
+
 Requests that expect an answer (actions, nonce relays) carry a ``req_id`` and are correlated with futures
 per connection; a dropped socket fails them with :class:`HostGone`. Binary frames are decoded only to read
-the lease id and handed to the stream fan-out.
+the lease id and handed to the stream fan-out (frames of a lease that is not live are dropped).
 """
 
 from __future__ import annotations
@@ -31,13 +36,16 @@ from typing import Protocol
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter, ValidationError
 
-from ..chain.adapter import ChainError
 from ..config import Settings
 from ..net.btauth import NonceStore, authenticate_websocket
 from ..obs import METRICS
 from ..protocol.common import WireModel
 from ..protocol.devices import DeviceAnnouncement
 from ..protocol.hub import (
+    MAX_BUNDLE_PUSH_BYTES,
+    MAX_DEVICE_UPDATE_BYTES,
+    MAX_DEVICES_PER_HOST,
+    MAX_HELLO_BYTES,
     ActionCommand,
     ActionDone,
     BundlePush,
@@ -57,7 +65,7 @@ from ..protocol.hub import (
     decode_frame,
 )
 from ..protocol.leases import Action, ActionResult
-from .registry import DeviceConflict, Registry
+from .registry import Registry
 from .util import Clock
 
 log = logging.getLogger(__name__)
@@ -68,6 +76,7 @@ WS_REPLACED = 4000
 WS_SHUTDOWN = 1012
 
 _HOST_MESSAGE = TypeAdapter(HostMessage)
+_MAX_BYTES: dict[type[WireModel], int] = {DeviceUpdate: MAX_DEVICE_UPDATE_BYTES, BundlePush: MAX_BUNDLE_PUSH_BYTES}
 HOST_FAULTS = METRICS.counter("spare_gateway_host_faults_total", "Hub protocol violations by hosts.", ("reason",))
 HOSTS_CONNECTED = METRICS.gauge("spare_gateway_hosts_connected", "Connected miner host sockets.")
 
@@ -122,6 +131,10 @@ class LeaseEvents(Protocol):
 
     async def lease_owner(self, lease_id: str) -> str | None:
         """Miner hotkey of the lease, or None if the gateway does not know it."""
+        ...
+
+    def live_owner(self, lease_id: str) -> str | None:
+        """Miner hotkey of a lease that is open right now, or None (no database read)."""
         ...
 
     async def on_hello(self, conn: HostConnection, hello: Hello) -> list[str]:
@@ -221,8 +234,8 @@ class Hub:
             HostGone: the phone is not on a connected socket. TimeoutError: no answer in time.
         """
         device = self._registry.get(device_pub)
-        conn = self.connection(device.miner_hotkey) if device is not None else None
-        if conn is None or device_pub not in conn.devices:
+        conn = self.connection(device.miner_hotkey) if device is not None and device.owned else None
+        if conn is None or device is None or device.conn_id != conn.conn_id:
             raise HostGone("phone not connected")
         req_id = secrets.token_hex(8)
         future = conn.expect(req_id)
@@ -274,6 +287,8 @@ class Hub:
             raise HubViolation("no hello") from None
         except KeyError:  # a binary frame where text was expected
             raise HubViolation("hello must be a text frame") from None
+        if len(text) > MAX_HELLO_BYTES:
+            raise HubViolation("hello too large")
         message = _parse(text)
         if not isinstance(message, Hello):
             raise HubViolation("first message must be hello")
@@ -293,7 +308,7 @@ class Hub:
         self._by_miner[conn.miner_hotkey] = conn
         HOSTS_CONNECTED.set(len(self.connected_miners()))
         for announcement in conn.hello.devices:
-            self._announce(conn, announcement)
+            await self._announce(conn, announcement)
         kept = await events.on_hello(conn, conn.hello)
         t = self._timing
         await conn.send(Welcome(
@@ -342,13 +357,16 @@ class Hub:
                 return
             if message.get("bytes") is not None:
                 await self._on_frame(conn, message["bytes"])
-            elif message.get("text") is not None:
-                await self._dispatch(conn, _parse(message["text"]))
+            elif (text := message.get("text")) is not None:
+                parsed = _parse(text)
+                if len(text) > _MAX_BYTES.get(type(parsed), len(text)):
+                    raise HubViolation(f"{parsed.type} too large")
+                await self._dispatch(conn, parsed)
 
     async def _dispatch(self, conn: HostConnection, message: WireModel) -> None:
         events = self._require_events()
         if isinstance(message, DeviceUpdate):
-            self._announce(conn, message.device)
+            await self._announce(conn, message.device)
         elif isinstance(message, DeviceGone):
             self._own_device(conn, message.device_pub)
             conn.devices.discard(message.device_pub)
@@ -384,12 +402,22 @@ class Hub:
         else:  # a second Hello
             raise HubViolation(f"unexpected {type(message).__name__}")
 
-    def _announce(self, conn: HostConnection, announcement: DeviceAnnouncement) -> None:
+    async def _announce(self, conn: HostConnection, announcement: DeviceAnnouncement) -> None:
+        pub = announcement.device_pub
+        if pub not in conn.devices and len(conn.devices) >= MAX_DEVICES_PER_HOST:
+            raise HubViolation(f"more than {MAX_DEVICES_PER_HOST} devices on one socket")
+        conn.devices.add(pub)
         try:
-            self._registry.announce(conn.conn_id, conn.miner_hotkey, announcement)
-        except DeviceConflict as exc:
-            raise HubViolation(str(exc)) from None
-        conn.devices.add(announcement.device_pub)
+            device = await self._registry.announce(conn.conn_id, conn.miner_hotkey, announcement)
+        except Exception:  # never let a registry defect close the socket
+            log.exception("announcement failed", extra={"event": "announce_error", "device_pub": pub})
+            return
+        if device is None or not device.owned:
+            HOST_FAULTS.inc(reason="unproven_announcement")
+            log.warning("host fault: announcement does not prove its device_pub%s",
+                        "" if device is not None else " (ignored)",
+                        extra={"event": "host_fault", "miner_hotkey": conn.miner_hotkey, "device_pub": pub,
+                               "reason": "unproven_announcement"})
 
     async def _on_bundle(self, conn: HostConnection, message: BundlePush) -> None:
         bundle = message.bundle
@@ -398,16 +426,19 @@ class Hub:
         self._own_device(conn, bundle.device_pub)
         try:
             await self._registry.add_bundle(conn.conn_id, bundle)
-        except ChainError as exc:
-            log.warning("cannot verify bundle now: %s", type(exc).__name__,
-                        extra={"event": "bundle_chain_error", "device_pub": bundle.device_pub})
+        except Exception:  # the bundle is rejected; the socket and every other phone on it stay up
+            log.exception("bundle handling failed", extra={"event": "bundle_error", "device_pub": bundle.device_pub})
 
     async def _on_frame(self, conn: HostConnection, data: bytes) -> None:
         try:
             lease_id, _t_ms, jpeg = decode_frame(data)
         except ValueError:
             raise HubViolation("malformed frame") from None
-        await self._own_lease(conn, lease_id)
+        owner = self._require_events().live_owner(lease_id)
+        if owner is None:
+            return  # the lease is over (or unknown): nobody watches it, and no database read
+        if owner != conn.miner_hotkey:
+            raise HubViolation("lease was not given to this miner")
         if self._frames is not None:
             await self._frames(lease_id, jpeg)
 

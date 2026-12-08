@@ -107,7 +107,7 @@ async def test_stats_trust_and_ops(env: Env) -> None:
     ops = env.client()
     assert (await ops.get("/healthz")).status_code == 200
     ready = (await ops.get("/readyz")).json()
-    assert ready["ready"] and ready["checks"] == {"chain": True, "ledger": True, "hub": True}
+    assert ready["ready"] and ready["checks"] == {"chain": True, "ledger": True, "hub": True, "status_list": True}
     metrics = (await ops.get("/metrics")).text
     assert "spare_gateway_leases_ended_total" in metrics and "spare_gateway_hosts_connected" in metrics
 

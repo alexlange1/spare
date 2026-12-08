@@ -5,6 +5,10 @@ chain's genesis, loads the status list, recovers open leases, starts the backgro
 ledger writer + buybacks, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
 hub pings, heartbeat) and enters the MCP session manager. Shutdown closes host sockets (leases survive for
 the reconnect grace and are recovered on the next start), stops every loop and closes the database.
+
+Without a status list no bundle can be verified, so a failed first fetch is retried within seconds (backing off
+to :data:`STATUS_LIST_RETRY_MAX_S`), ``/readyz`` reports ``status_list`` false meanwhile, and every new list
+verifies the bundles that waited for it.
 """
 
 from __future__ import annotations
@@ -57,6 +61,8 @@ DB_FILE = "gateway.sqlite3"
 META_ALIVE = "alive_ms"
 HEARTBEAT_S = 1.0
 STATUS_LIST_REFRESH_S = 3600.0
+STATUS_LIST_RETRY_MIN_S = 5.0  # while there is no status list at all
+STATUS_LIST_RETRY_MAX_S = 300.0
 SHUTDOWN_GRACE_S = 3.0
 
 
@@ -141,7 +147,7 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
     billing = Billing(db, settings.economics, clock, settings.gateway.rails)
     price = settings.economics.price_uusd_per_min
     registry = Registry(chain, clock, lambda: _status_list(lists), attest_period_blocks=timing.attest_period_blocks,
-                        price_uusd_per_min=price)
+                        price_uusd_per_min=price, offline_ttl_ms=int(timing.lease_reconnect_grace_s * 1000))
     neurons = NeuronCache(chain, settings.netuid, refresh_s=max(2.0, timing.hub_ping_s * 3))
     hub = Hub(settings, registry, clock, owner_hotkey=keys.owner_hotkey, is_registered=neurons.is_registered,
               nonce_store=nonce_store)
@@ -178,6 +184,7 @@ async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | No
     trusted = anchors if anchors is not None else TrustAnchors.from_settings(gw.settings, genesis,
                                                                              sim_root_spki_sha256=sim_root)
     gw.registry.configure(VerifierConfig.from_settings(gw.settings, trusted))
+    gw.registry.refresh(await gw.chain.current_block(), await gw.chain.finalized_block())  # before hosts connect
     if gw.status_lists is not None:
         await gw.status_lists.refresh()
     await gw.ledger.start()
@@ -196,8 +203,9 @@ async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | No
     sup.start("heartbeat", lambda: _heartbeat_loop(gw))
     if gw.gamma.enabled:
         sup.start("gamma", gw.gamma.run)
-    if gw.status_lists is not None:
-        sup.start("status_list", lambda: _status_list_loop(gw))
+    lists = gw.status_lists
+    if lists is not None:
+        sup.start("status_list", lambda: _status_list_loop(gw, lists))
     log.info("gateway started", extra={"event": "gateway_started", "owner_hotkey": gw.keys.owner_hotkey,
                                        "netuid": gw.settings.netuid, "network": gw.settings.network.value})
 
@@ -216,7 +224,8 @@ async def _shutdown(gw: Gateway, manage_chain: bool) -> None:
 
 
 async def _attest_period_loop(gw: Gateway) -> None:
-    """Advance the registry's attestation period (re-evaluating admission) as blocks arrive."""
+    """Advance the registry to the chain head as blocks arrive (a new attestation period re-evaluates admission)
+    and verify the bundles that wait (anchor not produced yet, chain or status list unavailable before)."""
     blocks = gw.settings.timing.attest_period_blocks
     try:
         block_time = await gw.chain.block_time_s()
@@ -225,7 +234,8 @@ async def _attest_period_loop(gw: Gateway) -> None:
     interval = max(0.25, min(5.0, blocks * block_time / 8))
     while True:
         try:
-            gw.registry.refresh(await gw.chain.current_block() // blocks)
+            gw.registry.refresh(await gw.chain.current_block(), await gw.chain.finalized_block())
+            await gw.registry.reverify()
         except ChainError as exc:
             log.warning("attestation period refresh failed: %s", type(exc).__name__,
                         extra={"event": "attest_refresh_failed"})
@@ -255,12 +265,22 @@ async def _persist_keepers(gw: Gateway) -> None:
                 await tx.put_device_keeper(device_id, device_pub, since_ms)
 
 
-async def _status_list_loop(gw: Gateway) -> None:
+async def _status_list_loop(gw: Gateway, lists: StatusListClient) -> None:
+    """Refresh the status list hourly, and every few seconds (backing off) while there is none. Each new list
+    verifies the bundles that waited for one or were refused as stale."""
+    retry_s = STATUS_LIST_RETRY_MIN_S
     while True:
-        await asyncio.sleep(STATUS_LIST_REFRESH_S)
-        if gw.status_lists is not None:
-            await gw.status_lists.refresh()
+        if lists.current is None:
+            await asyncio.sleep(retry_s)
+            retry_s = min(2 * retry_s, STATUS_LIST_RETRY_MAX_S)
+        else:
+            await asyncio.sleep(STATUS_LIST_REFRESH_S)
+        before = lists.current
+        if await lists.refresh() is not before:
+            retry_s = STATUS_LIST_RETRY_MIN_S
+            await gw.registry.reverify(stale_status_list=True)
 
 
 def _readiness(gw: Gateway) -> dict[str, bool]:
-    return {"chain": gw.chain_ok, "ledger": gw.ledger.caught_up, "hub": gw.hub.any_connected}
+    return {"chain": gw.chain_ok, "ledger": gw.ledger.caught_up, "hub": gw.hub.any_connected,
+            "status_list": _status_list(gw.status_lists) is not None}
