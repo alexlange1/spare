@@ -101,6 +101,17 @@ def png_to_jpeg(data: bytes, *, max_size: int, quality: int) -> JpegImage:
         raise ImageError(f"cannot decode PNG: {exc}") from exc
 
 
+def jpeg_to_jpeg(data: bytes, *, max_size: int, quality: int) -> JpegImage:
+    """Decode a JPEG and encode it again (to make it smaller: a lower quality, or a smaller ``max_size``)."""
+    try:
+        with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
+            _check_dimensions(*image.size)
+            image.load()
+            return encode_jpeg(image, max_size=max_size, quality=quality)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ImageError(f"cannot decode JPEG: {exc}") from exc
+
+
 def decode_screencap_raw(data: bytes) -> Image.Image:
     """Decode ``adb exec-out screencap`` raw output.
 

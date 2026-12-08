@@ -42,10 +42,12 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ..phones.agent_client import AgentClientError, AgentError
+from ..phones.imaging import ImageError, jpeg_to_jpeg
 from ..phones.transport import PhoneError
 from ..protocol.agent import ERR_NO_SESSION
-from ..protocol.common import WireModel
+from ..protocol.common import WireModel, b64d, b64e
 from ..protocol.hub import (
+    MAX_HOST_MESSAGE_BYTES,
     ActionCommand,
     ActionDone,
     LeaseEnded,
@@ -71,6 +73,11 @@ log = logging.getLogger(__name__)
 
 #: Extra time a transport gets beyond the gateway's deadline before the host gives up on it.
 ACTION_GRACE_S = 1.0
+#: The largest ActionDone a host sends: the hub closes a socket on any message over MAX_HOST_MESSAGE_BYTES, which
+#: would cut off every phone and lease on it, and a screenshot of up to 4096 px at quality 95 can be larger.
+ACTION_DONE_MAX_BYTES = MAX_HOST_MESSAGE_BYTES - 64 * 1024
+#: How an oversized screenshot is encoded again until it fits: (divisor of its longest side, JPEG quality).
+SHRINK_STEPS = ((1, 60), (1, 40), (2, 40), (4, 40), (8, 40))
 #: A failed tick is retried until this many receipt intervals after the last receipt (the gateway accepts 1.5).
 TICK_RETRY_WINDOW = 1.25
 TICK_RETRY_MAX_S = 2.0  # retry delay: interval / TICK_RETRY_DIVISOR, at most this
@@ -385,8 +392,11 @@ class SessionManager:
                 result = _failed(cmd, started, ActionError.NOT_IN_SESSION, "the lease ended")
             else:
                 result = task.result()
-        self._metrics.actions.inc(action=cmd.action.action.value, ok=str(result.ok).lower())
-        return ActionDone(req_id=cmd.req_id, lease_id=cmd.lease_id, result=result)
+        done = ActionDone(req_id=cmd.req_id, lease_id=cmd.lease_id, result=result)
+        if _wire_bytes(done) > ACTION_DONE_MAX_BYTES:
+            done = await asyncio.to_thread(_fit_for_hub, done, cmd, started)
+        self._metrics.actions.inc(action=cmd.action.action.value, ok=str(done.result.ok).lower())
+        return done
 
     async def _perform(self, lease: _Lease, cmd: ActionCommand, started: float) -> ActionResult:
         timeout_s = cmd.timeout_ms / 1000
@@ -629,6 +639,36 @@ def _receipt_problem(receipt: Receipt, lease_id: str, device_pub: str, hotkey: s
     if seq is not None and body.seq != seq:
         return "seq"
     return None
+
+
+def _wire_bytes(message: WireModel) -> int:
+    return len(message.model_dump_json().encode())
+
+
+def _fit_for_hub(done: ActionDone, cmd: ActionCommand, started: float) -> ActionDone:
+    """``done`` within :data:`ACTION_DONE_MAX_BYTES`: its screenshot encoded again at a lower quality, then at a
+    smaller size (the ScreenshotMeta follows the new JPEG; the screen size stays), and a result that still does not
+    fit (or has no screenshot to shrink) answered as a ``device_error``."""
+    result, shot = done.result, done.result.screenshot
+    if result.image_jpeg_b64 is not None and shot is not None:
+        try:
+            jpeg = b64d(result.image_jpeg_b64)
+            longest = max(shot.width, shot.height)
+            for share, quality in SHRINK_STEPS:
+                image = jpeg_to_jpeg(jpeg, max_size=max(1, longest // share), quality=quality)
+                smaller = done.model_copy(update={"result": result.model_copy(update={
+                    "image_jpeg_b64": b64e(image.data),
+                    "screenshot": shot.model_copy(update={"width": image.width, "height": image.height})})})
+                if _wire_bytes(smaller) <= ACTION_DONE_MAX_BYTES:
+                    log.info("screenshot encoded again to fit the hub", extra={
+                        "event": "screenshot_shrunk", "lease_id": cmd.lease_id, "reason": f"{share}:{quality}"})
+                    return smaller
+        except (ImageError, ValueError):
+            pass
+    log.warning("action result too large for the hub", extra={"event": "action_result_too_large",
+                                                               "lease_id": cmd.lease_id})
+    return done.model_copy(update={"result": _failed(cmd, started, ActionError.DEVICE_ERROR,
+                                                     "the result is too large to send")})
 
 
 def _failed(cmd: ActionCommand, started: float, code: ActionError, message: str) -> ActionResult:

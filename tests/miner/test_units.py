@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import sqlite3
+import time
 from pathlib import Path
 
 import aiosqlite
@@ -16,11 +17,18 @@ from spare.miner.clock import GatewayClock
 from spare.miner.fleet import Fleet
 from spare.miner.hub_client import fetch_gateway_hotkey, hub_url
 from spare.miner.link import Backoff, LinkError, TaskSet, first_completed
-from spare.miner.sessions import SessionManager
+from spare.miner.sessions import ACTION_DONE_MAX_BYTES, SessionManager, _fit_for_hub
 from spare.miner.store import LeaseRow, LeaseState, MinerStore, OutboxKind, StoreError
 from spare.protocol.common import new_lease_id, new_nonce_hex
-from spare.protocol.hub import LeaseFailed, LeaseStart
-from spare.protocol.leases import EndReason
+from spare.protocol.hub import ActionCommand, ActionDone, LeaseFailed, LeaseStart
+from spare.protocol.leases import (
+    ActionError,
+    ActionResult,
+    ActionType,
+    EndReason,
+    ListElementsAction,
+    UiElement,
+)
 from spare.protocol.trust import TrustInfo, trust_message
 
 from .helpers import GATEWAY, HOST_INFO, MINER, VALIDATOR_A, sim_phones
@@ -271,3 +279,18 @@ async def test_session_manager_start_failures_and_end(tmp_path: Path) -> None:
         assert sessions.views() == []
         await sessions.close()
     await fleet.close()
+
+
+def test_an_action_result_too_large_for_the_hub_is_answered_as_an_error() -> None:
+    """A result with no screenshot to shrink (here a UI dump of huge texts, which a renter's page can produce) that
+    would not fit the hub's message bound is answered as a device_error, never sent to close the host's socket."""
+    cmd = ActionCommand(req_id="r1", lease_id=new_lease_id(), timeout_ms=1_000, action=ListElementsAction())
+    elements = tuple(UiElement(ref=f"@e{i}", text="x" * 10_000, bounds=(0, 0, 1, 1)) for i in range(500))
+    done = ActionDone(req_id="r1", lease_id=cmd.lease_id,
+                      result=ActionResult(ok=True, action=ActionType.LIST_ELEMENTS, latency_ms=1, elements=elements))
+    assert len(done.model_dump_json()) > ACTION_DONE_MAX_BYTES
+    fitted = _fit_for_hub(done, cmd, time.monotonic())
+    assert (fitted.req_id, fitted.lease_id) == ("r1", cmd.lease_id)
+    assert not fitted.result.ok and fitted.result.error_code is ActionError.DEVICE_ERROR
+    assert fitted.result.elements is None and len(fitted.model_dump_json()) < ACTION_DONE_MAX_BYTES
+

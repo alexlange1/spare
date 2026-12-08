@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import os
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,15 +18,18 @@ from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 
 from spare.config import Network
 from spare.miner.host import HostOptions, MinerHost
 from spare.miner.metrics import MinerMetrics
+from spare.phones.imaging import encode_jpeg
 from spare.phones.sim import SimPhone, build_sim_phones
 from spare.phones.transport import PhoneError
+from spare.protocol.common import b64d, b64e
 from spare.protocol.devices import HostInfo
-from spare.protocol.hub import ReceiptPush
-from spare.protocol.leases import EndReason
+from spare.protocol.hub import MAX_HOST_MESSAGE_BYTES, ReceiptPush
+from spare.protocol.leases import Action, ActionResult, EndReason, ScreenshotAction
 from spare.protocol.ledger import AvailableEntry
 from spare.protocol.receipts import Receipt, ReceiptKind
 from spare.protocol.renter import LeaseClosed
@@ -41,6 +46,7 @@ class FaultyPhone:
         self.fail_tick: int | None = None
         self.lose_tick: int | None = None
         self.start_delay_s = 0.0
+        self.noise_screen: tuple[int, int] | None = None  # screenshots show random noise on a screen this size
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -57,6 +63,15 @@ class FaultyPhone:
     async def start_session(self, lease_id: str, gateway_nonce: str, miner_hotkey: str) -> Receipt:
         await asyncio.sleep(self.start_delay_s)
         return await self.inner.start_session(lease_id, gateway_nonce, miner_hotkey)
+
+    async def perform(self, action: Action, timeout_s: float | None = None) -> ActionResult:
+        if self.noise_screen is None or not isinstance(action, ScreenshotAction):
+            return await self.inner.perform(action, timeout_s)
+        width, height = self.noise_screen  # a page of noise: about one byte per pixel at quality 95
+        noise = Image.frombytes("RGB", (width, height), os.urandom(width * height * 3))
+        jpeg = encode_jpeg(noise, max_size=action.max_size, quality=action.quality)
+        return ActionResult(ok=True, action=action.action, latency_ms=1, screenshot=jpeg.meta(),
+                            image_jpeg_b64=b64e(jpeg.data))
 
 
 @pytest.fixture
@@ -99,6 +114,31 @@ async def rent(env: Env, *, minutes: int = 1) -> tuple[Any, str]:
     lease = (await client.post("/v1/leases", json={"max_minutes": minutes})).json()
     assert lease["status"] == "active", lease
     return client, lease["lease_id"]
+
+
+async def test_a_screenshot_too_large_for_the_hub_is_shrunk_and_the_socket_stays_up(
+        env: Env, host: tuple[MinerHost, FaultyPhone]) -> None:
+    """The gateway takes hub messages of at most MAX_HOST_MESSAGE_BYTES (4 MiB; its WebSocket limit is 64 KiB more),
+    while a renter may ask for a screenshot of up to 4096 px at quality 95: a phone showing noise answers with about
+    5 MiB of base64. The host encodes it again to fit, so the renter gets its screenshot and the host's socket, with
+    every phone and lease on it, stays up. Before, the gateway closed the socket (1009)."""
+    miner, faulty = host
+    faulty.noise_screen = (1200, 2800)
+    client, lid = await rent(env)
+    hotkey = env.miners[0].hotkey_ss58
+    socket_before = env.gw.hub.connection(hotkey)
+    response = await client.post(f"/v1/leases/{lid}/actions",
+                                 json={"action": "screenshot", "max_size": 4096, "quality": 95})
+    assert response.status_code == 200, response.text
+    result = ActionResult.model_validate(response.json())
+    assert result.ok and result.screenshot is not None and result.image_jpeg_b64 is not None, result
+    with Image.open(io.BytesIO(b64d(result.image_jpeg_b64))) as image:
+        assert image.size == (result.screenshot.width, result.screenshot.height)
+    assert (result.screenshot.screen_width, result.screenshot.screen_height) == (1200, 2800)
+    assert 4 * (len(b64d(result.image_jpeg_b64)) + 2) // 3 < MAX_HOST_MESSAGE_BYTES
+    assert env.gw.hub.connection(hotkey) is socket_before  # never dropped
+    closed = LeaseClosed.model_validate((await client.delete(f"/v1/leases/{lid}")).json())
+    assert closed.lease.end_reason is EndReason.RELEASED
 
 
 async def test_a_receipt_the_gateway_did_not_store_is_delivered_again(env: Env, host: tuple[MinerHost, FaultyPhone]
