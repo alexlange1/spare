@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from spare.config import Economics, GatewayConfig, KeySpec, Network, Settings
 from spare.gateway import refunds
 from spare.gateway.auth import Account
 from spare.gateway.billing import Billing
-from spare.gateway.db import Database
+from spare.gateway.db import Database, Tx
 from spare.gateway.errors import ApiError
 from spare.gateway.keys import GatewayConfigError, load_keys, load_pepper
 from spare.gateway.rails import FakeRail, GammaRail, WebhookSignatureError, stripe_signature, verify_stripe_signature
@@ -172,10 +173,10 @@ def dispute_event(event_id: str, payment_intent: str, *, cents: int) -> dict:
 
 
 async def test_card_refunds_and_disputes_take_the_money_back(make_env: EnvFactory, tmp_path: Path) -> None:
-    """A refund comes out of the renter's unspent card balance first; a dispute for the rest refunds its card leases,
-    most recent first, as adjustment leaves, and freezes the account. Replays change nothing, a refund reported
-    before its payment's credit is applied when the credit arrives, and only a renter's first card top-up asks for
-    3-D Secure."""
+    """A refund comes out of the payment's unspent card money first; a dispute for the rest refunds the card leases
+    the payment paid for, most recent first, as adjustment leaves, and freezes the account. Replays change nothing, a
+    refund reported before its payment's credit is applied when the credit arrives, and every card top-up asks for
+    3-D Secure (N.3: also a renter's later ones)."""
     (tmp_path / "sk").write_text(SECRET_KEY)
     (tmp_path / "wh").write_text(WEBHOOK_SECRET)
     seen: list[httpx.Request] = []
@@ -196,7 +197,7 @@ async def test_card_refunds_and_disputes_take_the_money_back(make_env: EnvFactor
     assert await deliver(checkout_event("evt_1", "checkout.session.completed", topup["topup_id"],
                                         f"cs_test_{topup['topup_id'][3:]}", 2000)) == "credited"
     await client.post("/v1/topups", json={"rail": "card", "amount_uusd": 5_000_000})
-    assert "payment_method_options[card][request_three_d_secure]" not in parse_qs(seen[-1].content.decode())
+    assert parse_qs(seen[-1].content.decode())["payment_method_options[card][request_three_d_secure]"] == ["any"]
     await env.add_host(0, [phone(0)])
     await env.admitted(1)
     leaves = []
@@ -319,6 +320,81 @@ async def test_only_the_charge_the_frozen_balance_does_not_cover_is_taken_back(t
         await db.close()
 
 
+def test_card_payments_pay_for_charges_oldest_first() -> None:
+    """N.4: which payment paid for which lease follows from the card balance entries in order: a charge takes the
+    oldest payments' unspent money first, waits for the next payment when nothing covers it, and a refund takes its
+    own payment's unspent money."""
+    funding = refunds.fifo_funding([
+        ("credit", 1_000, "topup-1", "pi_1"),
+        ("charge", -400, "ls_a", "ls_a"),
+        ("credit", 500, "topup-2", "pi_2"),
+        ("charge", -900, "ls_b", "ls_b"),  # 600 from pi_1, 300 from pi_2
+        ("refund", -100, "refund:pi_2:100", "pi_2"),  # pi_2 has 100 left
+        ("charge", -300, "ls_c", "ls_c"),  # 100 from pi_2, 200 wait
+        ("credit", 700, "topup-3", "pi_3"),  # pays ls_c's 200 first
+    ])
+    assert funding.unspent == {"pi_1": 0, "pi_2": 0, "pi_3": 500}
+    assert funding.leases == {"pi_1": {"ls_a": 400, "ls_b": 600}, "pi_2": {"ls_b": 300, "ls_c": 100},
+                              "pi_3": {"ls_c": 200}}
+
+
+async def test_a_dispute_takes_back_only_what_its_payment_paid_for(tmp_path: Path) -> None:
+    """INC-ECO-6 part 1 (N.4): refunds follow the money. P1 paid for miner F's lease and P2 for miner H's (newer); a
+    dispute of P1 takes back F's lease, never H's (it used to take P2's unspent money and the newest lease). A
+    payment's unspent money goes first, and of a lease two payments paid for, each takes back only its part."""
+    db = Database(tmp_path / "gateway.sqlite3")
+    await db.open()
+    try:
+        billing = Billing(db, Economics(), lambda: 0, [Rail.CARD])
+        f_miner, h_miner = (dev_bundle(f"//Spare/MinerCold/{i}", f"//Spare/Miner/{i}", DEV).hotkey_ss58
+                            for i in range(2))
+        leaf_f, leaf_h, shared = (card_leaf(1, 7, 60_000, f_miner, 1_000), card_leaf(2, 7, 60_000, h_miner, 1_000),
+                                  card_leaf(3, 7, 60_000, f_miner, 1_000))
+
+        async def account(n: int, entries: list[tuple[str, int, str]], leaves: list[LedgerLeaf]) -> str:
+            account_id = f"acct_{n:016x}"
+            async with db.transaction() as tx:
+                await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms) VALUES(?, ?, 0)",
+                                 (account_id, account_id))
+                for i, (kind, amount, ref) in enumerate(entries):
+                    rail_ref = ref if kind == "charge" else f"pi_{ref}"
+                    await tx.execute("INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, "
+                                     "created_ms) VALUES(?, 'card', ?, ?, ?, ?, 0)",
+                                     (account_id, kind, amount, ref if kind == "charge" else f"{account_id}:{i}",
+                                      rail_ref))
+                for leaf in leaves:
+                    await tx.insert_leaf(leaf.lease_id, 0, leaf.period, leaf.model_dump_json(), 0)
+            return account_id
+
+        async def dispute(payment: str, amount: int) -> list[int]:
+            """Dispute ``amount`` of ``payment``; returns the refund entries it took from the balance."""
+            async with db.transaction() as tx:
+                await refunds.record_dispute(tx, f"dp_{payment}", payment, amount, 0)
+                await refunds.claw_back(tx, billing, payment, period=8, now_ms=0)
+                return [int(r[0]) for r in await tx.all(
+                    "SELECT amount_uusd FROM balance_entries WHERE kind='refund' AND rail_ref=?", (payment,))]
+
+        await account(1, [("credit", 1_000, "p1"), ("charge", -1_000, leaf_f.lease_id), ("credit", 1_500, "p2"),
+                          ("charge", -1_000, leaf_h.lease_id)], [leaf_f, leaf_h])
+        assert await dispute("pi_p1", 1_000) == []  # P1 has nothing unspent left: F's lease pays it back
+        assert await _adjustments(db) == [(leaf_f.lease_id, -1_000)]
+        assert await dispute("pi_p2", 1_500) == [-500]  # P2's unspent 500, then H's lease
+        assert await _adjustments(db) == [(leaf_f.lease_id, -1_000), (leaf_h.lease_id, -1_000)]
+
+        await account(2, [("credit", 400, "p3"), ("credit", 600, "p4"), ("charge", -1_000, shared.lease_id)],
+                      [shared])
+        await dispute("pi_p4", 600)
+        assert (shared.lease_id, -600) in await _adjustments(db)  # P4's part only (P3 paid the other 400)
+    finally:
+        await db.close()
+
+
+async def _adjustments(db: Database) -> list[tuple[str, int]]:
+    async with db.read() as tx:
+        rows = await tx.all("SELECT leaf_json FROM leaves WHERE adj_seq > 0 ORDER BY lease_id, adj_seq")
+    return [(leaf.lease_id, leaf.amount_uusd) for leaf in (LedgerLeaf.model_validate_json(r[0]) for r in rows)]
+
+
 async def test_card_top_ups_are_rate_limited_per_account(make_env: EnvFactory, tmp_path: Path) -> None:
     """SEC-8: every card top-up opens a Stripe Checkout session, so an account gets 5 at once and then one per 10 s
     (RATE_LIMITED before Stripe is called); other accounts are not affected."""
@@ -407,6 +483,95 @@ async def test_gamma_links_are_capped_and_polled_in_one_read(tmp_path: Path) -> 
         async with db.read() as tx:
             assert await tx.get_meta(META_SPENT_CUM) == str((3 * 10**9 + 3_999) // 1_000)
         assert await rail.poll_once() == 0 and counting.calls == ["gamma_spends"] * 2
+    finally:
+        await db.close()
+
+
+class ScriptedSpends:
+    """A chain whose gamma spends at the service hotkey the test sets (zeros are left out, as on chain)."""
+
+    def __init__(self) -> None:
+        self.spends: dict[str, int] = {}
+        self.block = 0
+
+    async def finalized_block(self) -> int:
+        self.block += 1
+        return self.block
+
+    async def gamma_spends(self, netuid: int, service_hotkey: str, block: int) -> dict[str, int]:
+        return {hotkey: units for hotkey, units in sorted(self.spends.items()) if units}
+
+
+async def _gamma_rail(tmp_path: Path, chain: ScriptedSpends,
+                      links: dict[str, tuple[str, int]]) -> tuple[GammaRail, Database]:
+    """A gamma rail on a new database whose ``links`` are hotkey -> (account, spent units so far)."""
+    settings = Settings(network=Network.MOCK, gateway=GatewayConfig(rails=[Rail.GAMMA]))
+    db = Database(tmp_path / "gamma.sqlite3")
+    await db.open()
+    async with db.transaction() as tx:
+        for account in sorted({account for account, _units in links.values()}):
+            await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms) VALUES(?, ?, 0)",
+                             (account, account))
+        for hotkey, (account, units) in links.items():
+            await tx.execute("INSERT INTO gamma_links(hotkey, account_id, linked_ms, spent_units) VALUES(?, ?, 0, ?)",
+                             (hotkey, account, units))
+    billing = Billing(db, settings.economics, lambda: 0, [Rail.GAMMA])
+    return GammaRail(settings, db, billing, chain, lambda: 0, service_hotkey="5Service"), db  # type: ignore[arg-type]
+
+
+async def test_a_gamma_poll_reads_only_the_links_of_hotkeys_that_spent(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """INC-SEC-7: links cost nothing to make, so a poll must not walk them all inside its write transaction: it reads
+    the link rows of the hotkeys that spent, by key, and keeps the cumulative spend as a running sum."""
+    chain = ScriptedSpends()
+    links = {f"5Link{i:05d}": (f"acct_{i % 3:016x}", 0) for i in range(2_000)}
+    rail, db = await _gamma_rail(tmp_path, chain, links)
+    read: list[int] = []
+    original = Tx.all
+
+    async def counting(self: Tx, sql: str, params: Any = ()) -> list[Any]:
+        rows = await original(self, sql, params)
+        read.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(Tx, "all", counting)
+    try:
+        chain.spends = {"5Link00007": 2_500, "5Link01234": 999, "5NotLinked": 10**6}
+        assert await rail.poll_once() == 1  # 999 units are not a whole uusd yet
+        assert sum(read) == 2
+        async with db.read() as tx:
+            assert await tx.get_meta(META_SPENT_CUM) == str((2_500 + 999) // 1_000)
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("seed", range(4))
+async def test_gamma_credits_match_the_full_scan(tmp_path: Path, seed: int) -> None:
+    """INC-SEC-7: random spends (some going down, some by hotkeys nobody linked) give the credits and the cumulative
+    spend of the full scan of every link, also when the running sum starts from links with earlier spends."""
+    rng = random.Random(seed)  # noqa: S311 - reproducible spends, not crypto
+    linked = {f"5Link{i:02d}": (f"acct_{i % 3:016x}", rng.choice([0, 0, rng.randrange(5_000)])) for i in range(12)}
+    chain = ScriptedSpends()
+    rail, db = await _gamma_rail(tmp_path, chain, linked)
+    units = {hotkey: spent for hotkey, (_account, spent) in linked.items()}
+    expected = {account: 0 for account, _units in linked.values()}
+    on_chain = dict(units) | {f"5Stranger{i}": 0 for i in range(3)}
+    try:
+        for _ in range(15):
+            for hotkey in on_chain:
+                step = rng.randrange(-500, 3_000) if rng.random() < 0.6 else 0
+                on_chain[hotkey] = max(0, on_chain[hotkey] + step)
+            chain.spends = dict(on_chain)
+            await rail.poll_once()
+            for hotkey, (account, _start) in linked.items():  # the full scan, link by link
+                before, spent = units[hotkey], on_chain[hotkey]
+                if spent > before:
+                    expected[account] += spent // 1_000 - before // 1_000
+                    units[hotkey] = spent
+        for account, amount in expected.items():
+            assert (await rail._billing.balance(account)).balance_uusd == amount  # noqa: SLF001
+        async with db.read() as tx:
+            assert await tx.get_meta(META_SPENT_CUM) == str(sum(units.values()) // 1_000)
     finally:
         await db.close()
 

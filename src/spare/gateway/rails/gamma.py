@@ -8,7 +8,8 @@
 3. The gateway reads every spender's cumulative spend at the service hotkey with one ``chain.gamma_spends`` at the
    finalized head (one chain read per poll, however many hotkeys are linked) and credits every increase of a linked
    hotkey: 1 gamma unit = 0.001 uusd (10^9 units per USD). Fractions of a uusd carry over. Each credited delta is
-   one balance entry with payment reference ``<hotkey>:<block>``.
+   one balance entry with payment reference ``<hotkey>:<block>``. A poll reads the link rows of the spenders only,
+   so linking many hotkeys that never spend costs nothing.
 
 The cumulative spend of the linked hotkeys in uusd (rounded down) and the block it was read at go into every period
 header (``gamma_spent_cum_uusd`` / ``gamma_block``), so validators can bound the gateway's gamma revenue by the chain.
@@ -40,7 +41,9 @@ CHALLENGE_TTL_MS = 10 * 60_000
 MAX_CHALLENGES_PER_ACCOUNT = 5
 MAX_CHALLENGES = 100_000  # open challenges of all accounts together
 META_SPENT_CUM = "gamma_spent_cum_uusd"
+META_SPENT_UNITS = "gamma_spent_units_cum"  # the linked hotkeys' spends in units (the running sum behind the uusd)
 META_SPENT_BLOCK = "gamma_block"
+LINK_LOOKUP_CHUNK = 500  # link rows read per query
 
 
 @dataclass(frozen=True)
@@ -159,7 +162,10 @@ class GammaRail:
 
     async def poll_once(self) -> int:
         """Read every hotkey's spend at the service hotkey at the finalized head (one chain read) and credit the
-        increases of the linked hotkeys, in one transaction with the cumulative spend for the period headers.
+        increases of the linked hotkeys, in one transaction with the cumulative spend for the period headers. Only
+        the link rows of hotkeys that spent are read (by key, :data:`LINK_LOOKUP_CHUNK` at a time), so a poll costs
+        as much as there are spenders, however many hotkeys are linked; the cumulative spend is kept as a running
+        sum (:data:`META_SPENT_UNITS`).
 
         Returns the number of credits written. Raises :class:`ChainError` on chain failures (nothing is written).
         """
@@ -168,24 +174,33 @@ class GammaRail:
             return 0
         block = await self._chain.finalized_block()
         spends = await self._chain.gamma_spends(self._settings.netuid, service, block)
+        hotkeys = sorted(spends)
         credits = 0
-        total = 0
         async with self._db.transaction() as tx:
-            for link in await tx.all("SELECT hotkey, account_id, spent_units FROM gamma_links ORDER BY hotkey"):
-                before, spent = int(link["spent_units"]), spends.get(link["hotkey"], 0)
-                total += max(spent, before)
-                if await self._apply(tx, link["hotkey"], link["account_id"], before, spent, block):
-                    credits += 1
+            raw = await tx.get_meta(META_SPENT_UNITS)
+            total = int(raw) if raw is not None else int(await tx.scalar(
+                "SELECT COALESCE(SUM(spent_units), 0) FROM gamma_links", (), 0))
+            for at in range(0, len(hotkeys), LINK_LOOKUP_CHUNK):
+                chunk = hotkeys[at:at + LINK_LOOKUP_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                query = f"SELECT hotkey, account_id, spent_units FROM gamma_links WHERE hotkey IN ({marks})"  # noqa: S608
+                for link in await tx.all(query + " ORDER BY hotkey", chunk):
+                    hotkey, before = str(link["hotkey"]), int(link["spent_units"])
+                    spent = spends[hotkey]
+                    if spent < before:
+                        log.warning("gamma_spent went down; ignoring", extra={"event": "gamma_regressed",
+                                                                             "hotkey": hotkey})
+                    elif spent > before:
+                        total += spent - before
+                        if await self._credit(tx, hotkey, str(link["account_id"]), before, spent, block):
+                            credits += 1
+            await tx.set_meta(META_SPENT_UNITS, str(total))
             await tx.set_meta(META_SPENT_CUM, str(total // UNITS_PER_UUSD))
             await tx.set_meta(META_SPENT_BLOCK, str(block))
         return credits
 
-    async def _apply(self, tx: Tx, hotkey: str, account_id: str, before: int, spent: int, block: int) -> bool:
-        if spent < before:
-            log.warning("gamma_spent went down; ignoring", extra={"event": "gamma_regressed", "hotkey": hotkey})
-            return False
-        if spent == before:
-            return False
+    async def _credit(self, tx: Tx, hotkey: str, account_id: str, before: int, spent: int, block: int) -> bool:
+        """Record a linked hotkey's grown spend and credit the whole uusd it added. Returns whether it credited."""
         uusd = spent // UNITS_PER_UUSD - before // UNITS_PER_UUSD
         await tx.execute("UPDATE gamma_links SET spent_units=?, spent_block=? WHERE hotkey=?", (spent, block, hotkey))
         if uusd > 0:

@@ -2,8 +2,8 @@
 
 * ``create_topup`` creates a Checkout Session (``mode=payment``, one line item in USD, our ``topup_id`` as
   ``client_reference_id`` and metadata, ``Idempotency-Key`` = ``topup_id``) and returns its URL. The renter's
-  human pays on Stripe's page. A renter's first card top-up requests 3-D Secure (``request_three_d_secure=any``),
-  which usually moves fraud-chargeback liability to the card issuer.
+  human pays on Stripe's page. Every card top-up requests 3-D Secure (``request_three_d_secure=any``), which usually
+  moves fraud-chargeback liability to the card issuer (a later top-up with a stolen card would otherwise skip it).
 * ``POST /v1/stripe/webhook`` delivers events. The signature is checked as Stripe documents it: the
   ``Stripe-Signature`` header carries ``t=<unix seconds>`` and one or more ``v1=<hex>``; the expected value
   is ``HMAC-SHA256(webhook_secret, "<t>.<raw body>")``; the timestamp must be within 300 s. Each event id is
@@ -140,12 +140,10 @@ class CardRail:
             raise ApiError(ErrorCode.INVALID_REQUEST, "card top-ups are whole cents, at least 0.50 USD")
         topup_id = new_topup_id()
         async with self._db.transaction() as tx:
-            first = not await tx.scalar("SELECT COUNT(*) FROM topups WHERE account_id=? AND rail=? AND "
-                                        "status='credited'", (account.account_id, Rail.CARD.value), 0)
             await insert_topup(tx, topup_id, account.account_id, Rail.CARD, TopupStatus.PENDING, amount_uusd,
                                self._clock())
         try:
-            session = await self._create_session(topup_id, amount_uusd, three_d_secure=first)
+            session = await self._create_session(topup_id, amount_uusd)
         except (httpx.HTTPError, ValueError) as exc:
             log.warning("stripe checkout failed: %s", type(exc).__name__, extra={"event": "stripe_error"})
             await self._set_status(topup_id, TopupStatus.FAILED)
@@ -156,7 +154,7 @@ class CardRail:
         return Topup(topup_id=topup_id, rail=Rail.CARD, status=TopupStatus.PENDING, amount_uusd=amount_uusd,
                      credited_uusd=0, checkout_url=session["url"])
 
-    async def _create_session(self, topup_id: str, amount_uusd: int, *, three_d_secure: bool) -> dict[str, Any]:
+    async def _create_session(self, topup_id: str, amount_uusd: int) -> dict[str, Any]:
         base = self._settings.gateway.public_url.rstrip("/")
         form = {
             "mode": "payment",
@@ -171,9 +169,8 @@ class CardRail:
             "expires_at": str(self._clock() // 1000 + CHECKOUT_TTL_S),
             "success_url": f"{base}/billing/done?topup={topup_id}",
             "cancel_url": f"{base}/billing",
+            "payment_method_options[card][request_three_d_secure]": "any",  # stolen cards rarely pass 3-D Secure
         }
-        if three_d_secure:  # a renter's first card payment: stolen cards rarely pass 3-D Secure
-            form["payment_method_options[card][request_three_d_secure]"] = "any"
         headers = {"Authorization": f"Bearer {self._secret_key}", "Idempotency-Key": topup_id}
         async with httpx.AsyncClient(transport=self._transport, timeout=20.0) as client:
             response = await client.post(f"{self._api_base}/v1/checkout/sessions", data=form, headers=headers)
