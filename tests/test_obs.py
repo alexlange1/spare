@@ -15,6 +15,8 @@ import pytest
 from fastapi import FastAPI
 
 from spare.obs import (
+    MAX_SERIES,
+    OVERFLOW_LABEL,
     PROMETHEUS_CONTENT_TYPE,
     REDACTED,
     MetricsRegistry,
@@ -169,6 +171,20 @@ def test_registration_rules() -> None:
         counter.inc()
     with pytest.raises(ValueError, match="only increase"):
         counter.inc(-1, a="1")
+
+
+def test_a_metric_keeps_a_bounded_number_of_series() -> None:
+    """NEW-2: label values a peer can influence never grow a metric without bound; extra ones share one series."""
+    registry = MetricsRegistry()
+    faults = registry.counter("spare_test_faults_total", "Faults.", ("reason",))
+    gauge = registry.gauge("spare_test_links", "Links.", ("link",))
+    for i in range(MAX_SERIES + 100):
+        faults.inc(reason=f"r{i}")
+        gauge.set(1, link=f"l{i}")
+    assert len(faults.samples()) == len(gauge.samples()) == MAX_SERIES + 1
+    assert faults.value(reason=OVERFLOW_LABEL) == 100 and faults.value(reason="r0") == 1
+    faults.inc(reason="r0")  # a known series still counts on its own
+    assert faults.value(reason="r0") == 2
 
 
 def test_counter_is_thread_safe() -> None:

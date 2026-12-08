@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import bittensor
 import pytest
+from bittensor.keyfiles import Keypair
 
 from spare.chain.keys import KeyBundle, KeyPolicyError, bundle_from_spec, dev_bundle
 from spare.config import KeySpec, Network, Settings
@@ -30,9 +33,53 @@ def test_dev_uri_refused_off_dev_networks(network: Network) -> None:
 
 def test_forbidden_coldkey_refused() -> None:
     cold = dev_bundle("//Spare/Miner/2", None, MOCK).coldkey_ss58
-    settings = Settings(network=Network.MOCK, forbidden_coldkeys=f"{cold}, 5Dummy")
+    other = dev_bundle("//Spare/Miner/3", None, MOCK).coldkey_ss58
+    settings = Settings(network=Network.MOCK, forbidden_coldkeys=f"{cold}, {other}")
     with pytest.raises(KeyPolicyError, match="forbidden"):
         bundle_from_spec(KeySpec(dev_uri="//Spare/Miner/2"), settings)
+
+
+def test_forbidden_coldkeys_match_by_public_key_and_a_typo_is_an_error() -> None:
+    """SEC-13: an entry written in another SS58 format still matches, and an entry that is not an address raises
+    instead of silently leaving the guard off."""
+    key = Keypair.create_from_uri("//Spare/Miner/2")
+    polkadot = Keypair(public_key=key.public_key, ss58_format=0).ss58_address
+    assert polkadot != key.ss58_address
+    with pytest.raises(KeyPolicyError, match="forbidden list"):
+        bundle_from_spec(KeySpec(dev_uri="//Spare/Miner/2"), Settings(network=Network.MOCK,
+                                                                       forbidden_coldkeys=polkadot))
+    with pytest.raises(KeyPolicyError, match="not an SS58 address"):
+        bundle_from_spec(KeySpec(dev_uri="//Spare/Miner/1"), Settings(network=Network.MOCK,
+                                                                       forbidden_coldkeys="5Dummy"))
+
+
+def _scratch_wallet(path: Path, cold_uri: str, *, coldkeypub_uri: str | None = None) -> KeySpec:
+    """An unencrypted wallet under ``path`` (never ~/.bittensor) from dev URIs; ``coldkeypub_uri`` rewrites
+    coldkeypub.txt to another key, as a corrupted or tampered wallet directory would hold."""
+    wallet = bittensor.Wallet(name="w", hotkey="h", path=str(path))
+    wallet._set_coldkey(Keypair.create_from_uri(cold_uri), encrypt=False, overwrite=True, save_coldkey_to_env=False,
+                        coldkey_password=None)
+    wallet._set_hotkey(Keypair.create_from_uri(cold_uri + "/hot"), encrypt=False, overwrite=True,
+                       save_hotkey_to_env=False, hotkey_password=None)
+    if coldkeypub_uri is not None:
+        wallet.regenerate_coldkeypub(ss58_address=Keypair.create_from_uri(coldkeypub_uri).ss58_address,
+                                     overwrite=True)
+    return KeySpec(wallet="w", hotkey="h", path=str(path))
+
+
+def test_a_coldkey_that_is_not_its_coldkeypub_is_refused(tmp_path: Path) -> None:
+    """SEC-13: the coldkey that signs (the coldkey file) is checked, not only coldkeypub.txt: a forbidden coldkey
+    behind an innocent coldkeypub.txt never signs."""
+    spec = _scratch_wallet(tmp_path, "//Spare/Forbidden", coldkeypub_uri="//Spare/Innocent")
+    forbidden = Keypair.create_from_uri("//Spare/Forbidden").ss58_address
+    settings = Settings(network=Network.MOCK, forbidden_coldkeys=forbidden)
+    locked = bundle_from_spec(spec, settings)  # the coldkey stays locked: only the public key is in play
+    assert locked.coldkey is None
+    for checked in (settings, MOCK):
+        with pytest.raises(KeyPolicyError, match="different keys"):
+            bundle_from_spec(spec, checked, need_coldkey=True)
+    honest = _scratch_wallet(tmp_path / "honest", "//Spare/Innocent")
+    assert bundle_from_spec(honest, settings, need_coldkey=True).coldkey is not None
 
 
 class _Key:

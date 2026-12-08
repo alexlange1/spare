@@ -5,7 +5,8 @@
   ``device_pub``, ``miner_hotkey``, ``reason``, ...). Fields whose names suggest a secret or a serial number
   are redacted, as a last line of defence: callers must still never log them.
 * :class:`MetricsRegistry`: a small thread-safe registry of counters and gauges with labels, rendered in the
-  Prometheus text format (0.0.4).
+  Prometheus text format (0.0.4). A metric holds at most :data:`MAX_SERIES` label combinations; samples for
+  further ones are added to one series whose label values are all :data:`OVERFLOW_LABEL`.
 * :func:`ops_router`: ``GET /healthz`` (alive), ``GET /readyz`` (a pluggable readiness callback) and
   ``GET /metrics``.
 
@@ -146,6 +147,8 @@ def setup_logging(component: str, instance: str, json: bool = True, *, level: in
 _METRIC_NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
 _LABEL_NAME = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 LabelKey = tuple[str, ...]
+MAX_SERIES = 1000  # label combinations per metric (label values must come from small fixed sets)
+OVERFLOW_LABEL = "_overflow"
 
 
 def _escape_label(value: str) -> str:
@@ -191,6 +194,12 @@ class _Metric:
             raise ValueError(f"{self.name} takes labels {list(self.labelnames)}, got {sorted(labels)}")
         return tuple(str(labels[name]) for name in self.labelnames)
 
+    def _slot(self, key: LabelKey) -> LabelKey:
+        """``key``, or the overflow series once :data:`MAX_SERIES` other combinations exist (call under the lock)."""
+        if key in self._values or len(self._values) < MAX_SERIES:
+            return key
+        return (OVERFLOW_LABEL,) * len(key)
+
     def value(self, **labels: object) -> float:
         """Current value for these labels (0 if never set)."""
         key = self._key(labels)
@@ -233,6 +242,7 @@ class Counter(_Metric):
             raise ValueError("a counter can only increase")
         key = self._key(labels)
         with self._lock:
+            key = self._slot(key)
             self._values[key] = self._values.get(key, 0.0) + amount
 
 
@@ -244,11 +254,12 @@ class Gauge(_Metric):
     def set(self, value: float, **labels: object) -> None:
         key = self._key(labels)
         with self._lock:
-            self._values[key] = float(value)
+            self._values[self._slot(key)] = float(value)
 
     def inc(self, amount: float = 1.0, **labels: object) -> None:
         key = self._key(labels)
         with self._lock:
+            key = self._slot(key)
             self._values[key] = self._values.get(key, 0.0) + amount
 
     def dec(self, amount: float = 1.0, **labels: object) -> None:
@@ -357,7 +368,9 @@ def ops_router(*, ready: Readiness | None = None, registry: MetricsRegistry | No
 
 __all__ = [
     "DEFAULT_EVENT",
+    "MAX_SERIES",
     "METRICS",
+    "OVERFLOW_LABEL",
     "PROMETHEUS_CONTENT_TYPE",
     "REDACTED",
     "Counter",
