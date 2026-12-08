@@ -3,8 +3,9 @@
 Each phone sits behind a :class:`~spare.phones.transport.PhoneTransport`. :class:`Fleet` opens every phone,
 enrolls ``K_id`` for the miner hotkey (the key persists in the phone; a re-run returns the same chain, hence the
 same ``device_pub``), reads the spec, and announces enrolled phones. A health loop polls every phone, notices
-reboots (a new ``boot_id``), lost and returning phones, retries enrollment of phones that were offline at
-start, and ends stray sessions a phone reports but the host does not own.
+reboots (a new ``boot_id``; the spec is read again, since OTA updates install with a reboot), lost and returning
+phones, retries enrollment of phones that were offline at start, and ends stray sessions a phone reports but the
+host does not own.
 
 Phones the agent reports as unsuitable are refused, never enrolled: not device owner, headless system user,
 or no multi-user support (a lease runs in a throwaway secondary user).
@@ -277,12 +278,27 @@ class Fleet:
         phone.boot_id = health.boot_id
         if rebooted:
             log.warning("%s rebooted", phone.label, extra={"event": "phone_rebooted", "device_pub": phone.device_pub})
+            await self._refresh_spec(phone)
             await self.emit(PhoneEventKind.REBOOTED, phone)
         if phone.state is PhoneState.LOST:
             phone.state = PhoneState.READY
             log.info("%s is back", phone.label, extra={"event": "phone_back", "device_pub": phone.device_pub})
             await self.emit(PhoneEventKind.BACK, phone)
         await self._end_stray_session(phone, health)
+
+    async def _refresh_spec(self, phone: ManagedPhone) -> None:
+        """Read the spec again after a reboot (a new patch level or Android release after an OTA update), so the
+        next announcement carries it. The old spec stays if the phone cannot tell right now."""
+        try:
+            async with asyncio.timeout(self._health_timeout_s):
+                spec = await phone.transport.spec()
+        except (PhoneError, AgentClientError, OSError, TimeoutError) as exc:
+            log.warning("%s spec not re-read: %s", phone.label, type(exc).__name__)
+            return
+        if spec != phone.spec:
+            log.info("%s reports a new spec", phone.label, extra={"event": "phone_spec_changed",
+                                                                  "device_pub": phone.device_pub})
+            phone.spec = spec
 
     async def _end_stray_session(self, phone: ManagedPhone, health: PhoneHealth) -> None:
         """End a session the phone reports but the host does not run (e.g. left over from a crash)."""

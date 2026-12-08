@@ -127,6 +127,23 @@ async def test_reboot_is_detected() -> None:
         await fleet.close()
 
 
+async def test_an_ota_update_reaches_the_announcement() -> None:
+    (inner,) = sim_phones(None, 1)
+    fleet, events = make_fleet([inner])
+    await fleet.start()
+    try:
+        assert fleet.announcements()[0].spec.os_patch_level == 202611
+        agent = inner.agent
+        agent._spec = agent.spec.model_copy(update={"patch_level": 202612})  # noqa: SLF001 - the OTA installs
+        agent.reboot()
+        await fleet.check_all()
+        assert kinds(events)[-1] is PhoneEventKind.REBOOTED  # the host re-announces on this event
+        assert fleet.phones[0].spec is not None and fleet.phones[0].spec.os_patch_level == 202612
+        assert fleet.announcements()[0].spec.os_patch_level == 202612
+    finally:
+        await fleet.close()
+
+
 async def test_stray_session_is_ended() -> None:
     (inner,) = sim_phones(None, 1)
     fleet, _ = make_fleet([inner])
