@@ -1,4 +1,5 @@
-"""The validator's HTTP surface (docs/ARCHITECTURE.md §15): ``WS /v1/probe``, ``GET /v1/status`` and ops routes.
+"""The validator's HTTP surface (docs/ARCHITECTURE.md §15): ``WS /v1/probe``, ``GET /v1/status``, the hidden-job
+check page ``GET /c/{token}`` and ops routes.
 
 All of it is served together on ``ValidatorConfig.listen``. ``/v1/status`` is read-only and public: it carries
 device verdicts by ``device_pub`` (never serials or ``device_id``), period verdicts and per-miner scores.
@@ -16,6 +17,7 @@ from fastapi.responses import JSONResponse
 from ..net.btauth import AsyncAllowed, NonceStore
 from ..obs import MetricsRegistry, Readiness, ops_router
 from ..protocol.status import ValidatorStatus
+from .check_page import CheckPages, check_page_router
 from .probe_server import ProbeHub, probe_router
 
 StatusProvider = Callable[[], Awaitable[ValidatorStatus]]
@@ -34,12 +36,13 @@ def status_router(status: StatusProvider) -> APIRouter:
 
 
 def create_app(hub: ProbeHub, *, self_hotkey: str, allowed: AsyncAllowed, status: StatusProvider,
-               ready: Readiness, nonce_store: NonceStore | None = None,
+               ready: Readiness, check_pages: CheckPages, nonce_store: NonceStore | None = None,
                registry: MetricsRegistry | None = None) -> FastAPI:
-    """The validator's FastAPI app: probe link, status and ops routes."""
+    """The validator's FastAPI app: probe link, status, check pages and ops routes."""
     app = FastAPI(title="Spare validator", docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(probe_router(hub, self_hotkey=self_hotkey, allowed=allowed, nonce_store=nonce_store))
     app.include_router(status_router(status))
+    app.include_router(check_page_router(check_pages))
     app.include_router(ops_router(ready=ready, registry=registry))
     return app
 

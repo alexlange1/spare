@@ -2,19 +2,33 @@
 
 The validator is just another account on the gateway's REST API (its API key comes from
 ``ValidatorConfig.renter_api_key_file``; on dev networks an account is created and topped up with fake credit
-automatically). At ``hidden_job_interval_s`` per device, with jitter, it picks a device uniformly from the
-gateway's current available offers that it has verified itself, and runs a seeded script:
+automatically). At ``hidden_job_interval_s`` per device, with jitter, it picks a device uniformly from the gateway's
+current available offers that it has verified itself and runs a job on it; up to :data:`MAX_CONCURRENT_JOBS` jobs
+run at once, never two on one phone. A phone this validator only reaches through the gateway relay is tested too:
+its screen comes from the gateway's offer when no announcement of it is stored.
 
-1. rent that exact ``device_pub`` for at most 3 minutes and wait until the lease is active;
-2. take a screenshot: the JPEG must decode and its aspect must match the phone's screen;
-3. open the check page ``check_url(challenge_base_url, token)`` and poll ``list_elements`` until every text of
-   :func:`spare.protocol.jobs.check_page_texts` appears (attested model and Android release, announced screen);
-4. press HOME, tap a seeded point, release the lease and keep the ``LeaseClosed`` document.
+A job is drawn from its seed (:func:`plan_job`), so jobs do not share one fingerprint: the lease asks for
+``max_minutes`` from :data:`JOB_MINUTES` (renters default to 10), the job keeps the phone for a hold of 1 to 4
+receipt intervals (60 to 240 s in prod, at most half the lease) spread over the pauses between its steps, and the
+steps come in a random order:
 
-Failures the miner answers for: ``LeaseFailed``/provisioning failures, failed or timed-out actions, a wrong
-screen, and leases ending ``DEVICE_LOST`` or ``HOST_ERROR``. Failures on the validator's or gateway's side
-(unreachable gateway, no funds) abort the job without counting it. The ``LeaseClosed`` JSON, the seed and the
-outcome are stored; :mod:`.ledger_check` later compares the job's own leaf with the published one byte for byte.
+* a screenshot: the JPEG must decode and its aspect must match the phone's screen;
+* the check page (:mod:`.check_page`): open ``<challenge_base_url>/<token>`` and poll ``list_elements`` until every
+  text of :func:`spare.protocol.jobs.check_page_texts` shows, including the code only this validator's page has;
+* one to three taps and swipes at random places.
+
+Then the lease is released and the ``LeaseClosed`` document kept; :mod:`.ledger_check` later compares the job's own
+leaf with the published one byte for byte.
+
+A failure counts only when the miner is at fault (lead decision E.3): a lease that fails to start or ends
+``DEVICE_LOST``, ``HOST_ERROR`` or ``PROVISIONING_FAILED``, an action the phone failed or the gateway answered
+``ACTION_TIMEOUT`` for (the host is connected but silent), a wrong screenshot, or a check page that does not show.
+Every request that waits for the phone waits longer than the gateway does (:class:`HiddenJobSettings`), so the
+gateway's typed answer always comes first. A gateway that errs, does not answer or restarts aborts the job, which
+is never counted, whatever end its lease gets later: the lease is checked during the pauses often enough
+(:attr:`HiddenJobSettings.watch_s`) that an outage long enough to lose the phone's host is noticed. While the host
+reconnects (the gateway answers ``LEASE_NOT_ACTIVE`` but the lease is still open) a step is retried. What a passed
+job proves, and what it does not, is in :mod:`spare.protocol.jobs`.
 """
 
 from __future__ import annotations
@@ -28,28 +42,35 @@ import random
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
+from ..config import Settings
 from ..obs import METRICS
-from ..protocol.devices import DeviceSpec, DeviceStatus, ScreenInfo
-from ..protocol.jobs import check_page_texts, check_url
+from ..protocol.common import b64d
+from ..protocol.devices import DeviceSpec, DeviceStatus, Offer, ScreenInfo
+from ..protocol.jobs import check_url
 from ..protocol.leases import (
+    ACTION_TIMEOUT_MS,
     Action,
     ActionResult,
-    Button,
+    ActionType,
     EndReason,
     Lease,
     LeaseCreate,
     LeaseStatus,
     ListElementsAction,
     OpenUrlAction,
-    PressButtonAction,
+    ScreenshotAction,
+    SwipeAction,
+    SwipeDirection,
     TapAction,
 )
 from ..protocol.ledger import Rail
 from ..protocol.renter import ErrorCode, LeaseClosed, TopupCreate
+from .check_page import CheckPages
 from .gateway_client import GatewayClient, GatewayError, GatewayProtocolError, GatewayRequestError, GatewayUnavailable
 from .loops import sleep_or_stop
 from .probes import active_devices, wall_clock_ms
@@ -57,9 +78,17 @@ from .store import HiddenJobRow, JobOutcome, LeafStatus, ValidatorStore, Verdict
 
 logger = logging.getLogger(__name__)
 
-JOB_MAX_MINUTES = 3
+JOB_MINUTES = (5, 10, 10, 15, 30)  # the lease's max_minutes, drawn like a renter's
+HOLD_RECEIPT_INTERVALS = (1, 4)  # a job keeps the phone for this many receipt intervals (uniform)
+HOLD_SHARE = 0.5  # ... but at most this share of the lease's minutes
+EXTRA_ACTIONS = (1, 3)  # taps and swipes besides the two checks
+MAX_CONCURRENT_JOBS = 8
+IDLE_RETRY_S = 60.0  # with no phone to test, look again this soon (not a whole per-device interval later)
+ANSWER_MARGIN_S = 5.0  # waited beyond the gateway's own wait (it answers an action at most 2 s after its deadline)
+CHECK_PAGE_ACTIONS = 4  # the check page must show within this many action timeouts (plus a reconnect grace)
 ASPECT_TOLERANCE = 0.02
-POLL_S = 0.2
+POLL_S = 0.5
+RETRY_S = 0.5
 FAILING_END_REASONS = frozenset({EndReason.DEVICE_LOST, EndReason.HOST_ERROR, EndReason.PROVISIONING_FAILED})
 JOBS = METRICS.counter("spare_validator_hidden_jobs_total", "Hidden jobs by outcome.", ("outcome",))
 
@@ -74,14 +103,114 @@ class JobAborted(Exception):
 
 @dataclass(frozen=True)
 class HiddenJobSettings:
-    """Timing and economics of hidden jobs."""
+    """Timing and economics of hidden jobs; :meth:`from_settings` derives them from the profile."""
 
     challenge_base_url: str
-    interval_s: float
-    action_timeout_s: float
+    interval_s: float  # per device
+    action_timeout_s: float  # the gateway's default action deadline
+    provision_timeout_s: float  # the gateway's wait for a lease to start
+    end_receipt_timeout_s: float  # the gateway's wait for the END receipt when a lease is released
+    reconnect_grace_s: float  # how long a lease waits for its host to reconnect
+    hold_s: tuple[float, float]  # range of a job's hold
     dev_network: bool
     topup_uusd: int = 20_000_000
     min_balance_uusd: int = 1_000_000
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> HiddenJobSettings:
+        timing = settings.timing
+        low, high = HOLD_RECEIPT_INTERVALS
+        return cls(challenge_base_url=settings.validator.effective_challenge_base_url,
+                   interval_s=timing.hidden_job_interval_s, action_timeout_s=timing.action_timeout_s,
+                   provision_timeout_s=timing.provision_timeout_s, end_receipt_timeout_s=timing.end_receipt_timeout_s,
+                   reconnect_grace_s=timing.lease_reconnect_grace_s,
+                   hold_s=(low * timing.receipt_interval_s, high * timing.receipt_interval_s),
+                   dev_network=settings.is_dev_network)
+
+    @property
+    def provision_wait_s(self) -> float:
+        """Client timeout of a lease start (the gateway answers within its provisioning timeout)."""
+        return self.provision_timeout_s + ANSWER_MARGIN_S
+
+    def action_wait_s(self, action: ActionType) -> float:
+        """Client timeout of an action (the gateway answers within the action's deadline plus 2 s)."""
+        return ACTION_TIMEOUT_MS.get(action, int(self.action_timeout_s * 1000)) / 1000 + ANSWER_MARGIN_S
+
+    @property
+    def release_wait_s(self) -> float:
+        """Client timeout of a release (the gateway waits up to the end-receipt timeout for the phone)."""
+        return self.end_receipt_timeout_s + ANSWER_MARGIN_S
+
+    @property
+    def page_deadline_s(self) -> float:
+        """How long the check page may take to show."""
+        return CHECK_PAGE_ACTIONS * self.action_timeout_s + self.reconnect_grace_s
+
+    @property
+    def unavailable_s(self) -> float:
+        """How long a step is retried while the gateway answers ``LEASE_NOT_ACTIVE`` for a lease that is still open:
+        the host's reconnect grace, the ending of a lease whose host did not come back, and one action."""
+        return self.reconnect_grace_s + self.end_receipt_timeout_s + self.action_timeout_s
+
+    @property
+    def watch_s(self) -> float:
+        """How often the lease is checked during a pause: a gateway outage that could cost the phone's host its
+        reconnect grace is noticed (and aborts the job) before the lease can end ``DEVICE_LOST``."""
+        return max(POLL_S, self.reconnect_grace_s / 4)
+
+
+@dataclass(frozen=True)
+class JobTarget:
+    """A phone to test: the gateway's offer of it and this validator's newest ``ok`` verdict on it."""
+
+    offer: Offer
+    verdict: VerdictRow
+
+    @property
+    def device_pub(self) -> str:
+        return self.offer.device_pub
+
+
+class Check(Enum):
+    """The checks every job runs once."""
+
+    SCREENSHOT = "screenshot"
+    PAGE = "check_page"
+
+
+Step = Check | TapAction | SwipeAction
+
+
+@dataclass(frozen=True)
+class JobPlan:
+    """One job, drawn from its seed: the lease length, the check page's token, the steps in order, and the pauses
+    before each step and before the release (together the hold)."""
+
+    max_minutes: int
+    token: str
+    steps: tuple[Step, ...]
+    pauses_s: tuple[float, ...]
+
+
+def plan_job(seed: str, *, screen: ScreenInfo, hold_s: tuple[float, float]) -> JobPlan:
+    """The job ``seed`` stands for (the same seed always gives the same job)."""
+    rng = random.Random(seed)  # noqa: S311 (a reproducible script, not a secret)
+    max_minutes = rng.choice(JOB_MINUTES)
+    token = base64.urlsafe_b64encode(rng.randbytes(12)).decode("ascii")
+    steps: list[Step] = [Check.SCREENSHOT, Check.PAGE]
+    steps += [_extra_action(rng, screen) for _ in range(rng.randint(*EXTRA_ACTIONS))]
+    rng.shuffle(steps)
+    hold = min(rng.uniform(*hold_s), max_minutes * 60 * HOLD_SHARE)
+    cuts = sorted(rng.uniform(0, hold) for _ in steps)
+    pauses = tuple(end - start for start, end in zip([0.0, *cuts], [*cuts, hold], strict=True))
+    return JobPlan(max_minutes=max_minutes, token=token, steps=tuple(steps), pauses_s=pauses)
+
+
+def _extra_action(rng: random.Random, screen: ScreenInfo) -> TapAction | SwipeAction:
+    if rng.random() < 0.5:
+        return TapAction(x=rng.randrange(screen.width // 4, 3 * screen.width // 4),
+                         y=rng.randrange(screen.height // 4, 3 * screen.height // 4))
+    return SwipeAction(direction=rng.choice(list(SwipeDirection)))
 
 
 @dataclass(frozen=True)
@@ -112,18 +241,20 @@ class HiddenJobRunner:
     """Schedules and runs hidden jobs as a renter of the gateway."""
 
     def __init__(self, store: ValidatorStore, gateway: GatewayClient, *, settings: HiddenJobSettings,
-                 api_key_file: Path | None, current_attest_period: Callable[[], Awaitable[int]],
+                 pages: CheckPages, api_key_file: Path | None, current_attest_period: Callable[[], Awaitable[int]],
                  excluded_hotkeys: Callable[[], frozenset[str]] = frozenset, rng: random.Random | None = None,
                  clock_ms: Callable[[], int] | None = None) -> None:
         self._store = store
         self._gateway = gateway
         self._settings = settings
+        self._pages = pages
         self._key_file = api_key_file
         self._current_attest_period = current_attest_period
         self._excluded = excluded_hotkeys
         self._rng = rng or random.SystemRandom()
         self._available_count = 0
         self._clock_ms = clock_ms or wall_clock_ms
+        self._testing: set[str] = set()  # device_pubs with a job running
 
     # ------------------------------------------------------------------ account
 
@@ -148,68 +279,84 @@ class HiddenJobRunner:
 
     # ------------------------------------------------------------------ targets
 
-    async def candidates(self) -> list[tuple[str, VerdictRow]]:
-        """Devices offered as available by the gateway that this validator verified itself."""
+    async def candidates(self) -> list[JobTarget]:
+        """Phones the gateway offers as available that this validator verified itself, by ``device_pub``."""
         offers = await self._gateway.devices()
         verified = await active_devices(self._store, await self._current_attest_period())
         excluded = self._excluded()
-        out = [(o.device_pub, verified[o.device_pub]) for o in offers
-               if o.status is DeviceStatus.AVAILABLE and o.device_pub in verified
-               and verified[o.device_pub].miner_hotkey not in excluded]
+        out = [JobTarget(offer, verified[offer.device_pub]) for offer in offers
+               if offer.status is DeviceStatus.AVAILABLE and offer.device_pub in verified
+               and verified[offer.device_pub].miner_hotkey not in excluded]
         self._available_count = len(out)
-        return sorted(out)
+        return sorted(out, key=lambda target: target.device_pub)
+
+    async def pick(self) -> JobTarget | None:
+        """A candidate without a running job, drawn uniformly (None: nothing to test)."""
+        targets = [t for t in await self.candidates() if t.device_pub not in self._testing]
+        return targets[self._rng.randrange(len(targets))] if targets else None
 
     def next_delay_s(self) -> float:
-        """Time to the next job: one job per device per interval, jittered ×[0.5, 1.5)."""
-        base = self._settings.interval_s / max(1, self._available_count)
+        """Time to the next job: one job per device per interval, jittered ×[0.5, 1.5); with no device to test, at
+        most :data:`IDLE_RETRY_S`."""
+        if self._available_count:
+            base = self._settings.interval_s / self._available_count
+        else:
+            base = min(self._settings.interval_s, IDLE_RETRY_S)
         return base * (0.5 + self._rng.random())
-
-    async def run_random(self) -> HiddenJobRow | None:
-        """Run one job on a device drawn uniformly from the current candidates (None: nothing to test)."""
-        candidates = await self.candidates()
-        if not candidates:
-            return None
-        device_pub, verdict = candidates[self._rng.randrange(len(candidates))]
-        return await self.run_job(device_pub, verdict)
 
     # ------------------------------------------------------------------ one job
 
-    async def run_job(self, device_pub: str, verdict: VerdictRow, *, seed: str | None = None) -> HiddenJobRow | None:
-        """Run one hidden job on ``device_pub`` and store it. None if the lease could not even be created for
-        reasons that are not the miner's (device busy, no funds, gateway down)."""
+    async def run_job(self, target: JobTarget, *, seed: str | None = None) -> HiddenJobRow | None:
+        """Run one hidden job on ``target`` and store it. None if the lease could not even be created for reasons
+        that are not the miner's (device busy, no funds, gateway down)."""
         seed = seed or secrets.token_hex(16)
         try:
-            expected = await self._expected(device_pub, verdict)
+            expected = await self._expected(target)
         except JobAborted as exc:
-            logger.info("hidden job not started: %s", exc, extra={"device_pub": device_pub})
+            logger.info("hidden job not started: %s", exc, extra={"device_pub": target.device_pub})
             return None
+        plan = plan_job(seed, screen=expected.screen, hold_s=self._settings.hold_s)
+        self._testing.add(target.device_pub)
+        try:
+            return await self._run(target, plan, seed, expected)
+        finally:
+            self._testing.discard(target.device_pub)
+
+    async def _run(self, target: JobTarget, plan: JobPlan, seed: str, expected: _Expected) -> HiddenJobRow | None:
         started_ms = self._clock_ms()
         try:
-            lease = await self._gateway.create_lease(LeaseCreate(device_pub=device_pub, max_minutes=JOB_MAX_MINUTES))
+            lease = await self._gateway.create_lease(
+                LeaseCreate(device_pub=target.device_pub, max_minutes=plan.max_minutes),
+                timeout_s=self._settings.provision_wait_s)
         except GatewayError as exc:
             logger.info("hidden job not started: %s", exc, extra={"event": "hidden_job_skipped",
-                                                                   "device_pub": device_pub})
+                                                                   "device_pub": target.device_pub})
             return None
         outcome, reason, closed = JobOutcome.PASSED, "ok", None
         try:
-            closed = await self._script(lease, random.Random(seed), expected)  # noqa: S311 (reproducible script)
+            closed = await self._script(lease, plan, expected)
         except JobFailed as exc:
             outcome, reason = JobOutcome.FAILED, str(exc)[:300]
         except JobAborted as exc:
             outcome, reason = JobOutcome.ABORTED, str(exc)[:300]
         finally:
+            self._pages.close(plan.token)
             if closed is None:
                 closed = await self._close_quietly(lease.lease_id)
-        if closed is not None and closed.lease.end_reason in FAILING_END_REASONS:
-            outcome, reason = JobOutcome.FAILED, f"lease ended {closed.lease.end_reason.value}"
-        return await self._record(lease, verdict, seed, outcome, reason, closed, started_ms)
+        end = closed.lease.end_reason if closed is not None else None
+        if outcome is JobOutcome.PASSED and end is not None and end in FAILING_END_REASONS:
+            outcome, reason = JobOutcome.FAILED, f"lease ended {end.value}"
+        return await self._record(lease, target.verdict, seed, outcome, reason, closed, started_ms)
 
-    async def _expected(self, device_pub: str, verdict: VerdictRow) -> _Expected:
-        spec_json = await self._store.device_spec_json(device_pub, verdict.miner_hotkey)
-        spec = DeviceSpec.model_validate_json(spec_json) if spec_json else None
-        if spec is None or verdict.model is None or verdict.android_release is None:
+    async def _expected(self, target: JobTarget) -> _Expected:
+        """Attested model and release, and the screen of the phone's proven announcement on this validator's probe
+        link, else of the gateway's offer (a phone reached only through the relay)."""
+        verdict = target.verdict
+        if verdict.model is None or verdict.android_release is None:
             raise JobAborted("device facts unknown")
-        return _Expected(model=verdict.model, android_release=verdict.android_release, screen=spec.screen)
+        spec_json = await self._store.device_spec_json(target.device_pub, verdict.miner_hotkey)
+        screen = DeviceSpec.model_validate_json(spec_json).screen if spec_json else target.offer.screen
+        return _Expected(model=verdict.model, android_release=verdict.android_release, screen=screen)
 
     async def _record(self, lease: Lease, verdict: VerdictRow, seed: str, outcome: JobOutcome, reason: str,
                       closed: LeaseClosed | None, started_ms: int) -> HiddenJobRow:
@@ -230,7 +377,7 @@ class HiddenJobRunner:
 
     async def _close_quietly(self, lease_id: str) -> LeaseClosed | None:
         try:
-            return await self._gateway.release(lease_id)
+            return await self._gateway.release(lease_id, timeout_s=self._settings.release_wait_s)
         except GatewayError:
             pass
         try:
@@ -242,116 +389,154 @@ class HiddenJobRunner:
 
     # ------------------------------------------------------------------ the script
 
-    async def _script(self, lease: Lease, rng: random.Random, expected: _Expected) -> LeaseClosed:
-        token = base64.urlsafe_b64encode(rng.randbytes(12)).decode("ascii")
-        deadline_s = 4 * self._settings.action_timeout_s
-        await self._wait_active(lease.lease_id, deadline_s)
-        await self._check_screenshot(lease.lease_id, expected.screen)
-        url = check_url(self._settings.challenge_base_url, token)
-        await self._act(lease.lease_id, OpenUrlAction(url=url))
-        texts = check_page_texts(token, model=expected.model, android_release=expected.android_release,
-                                 width=expected.screen.width, height=expected.screen.height)
-        await self._await_texts(lease.lease_id, texts, deadline_s)
-        await self._act(lease.lease_id, PressButtonAction(button=Button.HOME))
-        x = rng.randrange(expected.screen.width // 4, 3 * expected.screen.width // 4)
-        y = rng.randrange(expected.screen.height // 4, 3 * expected.screen.height // 4)
-        await self._act(lease.lease_id, TapAction(x=x, y=y))
+    async def _script(self, lease: Lease, plan: JobPlan, expected: _Expected) -> LeaseClosed:
+        lease_id = lease.lease_id
+        if lease.status in (LeaseStatus.FAILED, LeaseStatus.ENDED):  # a lease start is answered active, or failed
+            raise _ended(lease.end_reason)
+        if lease.status is not LeaseStatus.ACTIVE:
+            raise JobAborted(f"the gateway answered the lease start with a {lease.status.value} lease")
+        for pause_s, step in zip(plan.pauses_s, plan.steps, strict=False):
+            await self._hold(lease_id, pause_s)
+            match step:
+                case Check.SCREENSHOT:
+                    await self._check_screenshot(lease_id, expected.screen)
+                case Check.PAGE:
+                    await self._check_page(lease_id, plan.token, expected)
+                case _:
+                    await self._act(lease_id, step)
+        await self._hold(lease_id, plan.pauses_s[-1])
         try:
-            return await self._gateway.release(lease.lease_id)
-        except GatewayRequestError as exc:
-            raise await self._explain(lease.lease_id, exc) from None
-        except (GatewayUnavailable, GatewayProtocolError) as exc:
+            return await self._gateway.release(lease_id, timeout_s=self._settings.release_wait_s)
+        except GatewayError as exc:
             raise JobAborted(f"release: {exc}") from None
 
-    async def _wait_active(self, lease_id: str, deadline_s: float) -> None:
+    async def _hold(self, lease_id: str, seconds: float) -> None:
+        """Keep the phone for ``seconds`` without acting; the lease is checked every
+        :attr:`~HiddenJobSettings.watch_s`."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + seconds
+        while (left := end - loop.time()) > 0:
+            await asyncio.sleep(min(left, self._settings.watch_s))
+            await self._lease_state(lease_id)
+
+    async def _lease_state(self, lease_id: str) -> Lease:
+        """The lease while it is open. Raises once it has ended (a failure if it ended for the phone's reasons) or
+        when the gateway cannot tell (an abort)."""
         try:
-            async with asyncio.timeout(deadline_s):
-                while True:
-                    state = await self._gateway.get_lease(lease_id)
-                    if isinstance(state, LeaseClosed):
-                        raise JobFailed(f"lease failed: {state.lease.end_reason}")
-                    if state.status is LeaseStatus.ACTIVE:
-                        return
-                    if state.status in (LeaseStatus.FAILED, LeaseStatus.ENDED):
-                        raise JobFailed(f"lease failed: {state.end_reason}")
-                    await asyncio.sleep(POLL_S)
-        except TimeoutError:
-            raise JobFailed("lease never became active") from None
-        except (GatewayUnavailable, GatewayProtocolError, GatewayRequestError) as exc:
+            state = await self._gateway.get_lease(lease_id)
+        except GatewayError as exc:
             raise JobAborted(f"lease status: {exc}") from None
+        if isinstance(state, LeaseClosed):
+            raise _ended(state.lease.end_reason)
+        if state.status in (LeaseStatus.FAILED, LeaseStatus.ENDED):
+            raise _ended(state.end_reason)
+        return state
 
     async def _check_screenshot(self, lease_id: str, screen: ScreenInfo) -> None:
+        result = await self._act(lease_id, ScreenshotAction())
+        if result.image_jpeg_b64 is None:
+            raise JobFailed("screenshot without an image")
         try:
-            data = await self._gateway.screenshot(lease_id)
-        except GatewayRequestError as exc:
-            raise await self._explain(lease_id, exc) from None
-        except GatewayProtocolError as exc:
-            raise JobFailed(f"screenshot: {exc}") from None
-        except GatewayUnavailable as exc:
-            raise _unavailable("screenshot", exc) from None
+            data = b64d(result.image_jpeg_b64)
+        except ValueError:
+            raise JobFailed("screenshot is not base64") from None
         width, height = await asyncio.to_thread(_jpeg_size, data)
         expected = screen.width / screen.height
         if abs(width / height - expected) > ASPECT_TOLERANCE * expected:
             raise JobFailed(f"screenshot aspect {width}x{height} does not match {screen.width}x{screen.height}")
 
-    async def _act(self, lease_id: str, action: Action) -> ActionResult:
-        try:
-            result = await self._gateway.action(lease_id, action)
-        except GatewayRequestError as exc:
-            raise await self._explain(lease_id, exc) from None
-        except GatewayUnavailable as exc:
-            raise _unavailable(action.action.value, exc) from None
-        except GatewayProtocolError as exc:
-            raise JobAborted(f"{action.action.value}: {exc}") from None
-        if not result.ok:
-            code = result.error_code.value if result.error_code else "error"
-            raise JobFailed(f"{action.action.value} failed: {code}")
-        return result
-
-    async def _await_texts(self, lease_id: str, texts: tuple[str, ...], deadline_s: float) -> None:
+    async def _check_page(self, lease_id: str, token: str, expected: _Expected) -> None:
+        """Open the check page and wait until all of its texts show (the job's own page, served by this validator
+        until the job ends)."""
+        texts = self._pages.open(token, model=expected.model, android_release=expected.android_release,
+                                 screen=expected.screen)
+        await self._act(lease_id, OpenUrlAction(url=check_url(self._settings.challenge_base_url, token)))
         loop = asyncio.get_running_loop()
-        end = loop.time() + deadline_s
-        missing: set[str] = set(texts)
-        while loop.time() < end:
+        end = loop.time() + self._settings.page_deadline_s
+        while True:
             result = await self._act(lease_id, ListElementsAction())
-            seen = {element.text for element in result.elements or ()}
-            missing = set(texts) - seen
+            missing = set(texts) - {element.text for element in result.elements or ()}
             if not missing:
                 return
+            if loop.time() >= end:
+                never = "" if self._pages.loads(token) else "; the page was never loaded"
+                raise JobFailed(f"check page incomplete: {len(missing)} of {len(texts)} texts missing{never}")
             await asyncio.sleep(POLL_S)
-        raise JobFailed(f"check page incomplete: {len(missing)} of {len(texts)} texts missing")
 
-    async def _explain(self, lease_id: str, exc: GatewayRequestError) -> Exception:
-        """Map a renter-API error during a job to a miner failure or an abort."""
-        if exc.code in (ErrorCode.DEVICE_LOST, ErrorCode.LEASE_NOT_ACTIVE, ErrorCode.LEASE_NOT_FOUND):
-            return JobFailed(f"lease lost: {exc.code.value}")
-        if exc.code in (ErrorCode.INVALID_REQUEST,):
-            return JobAborted(f"gateway refused the request: {exc}")
-        return JobAborted(str(exc))
+    async def _act(self, lease_id: str, action: Action) -> ActionResult:
+        """Run one action. While the gateway answers ``LEASE_NOT_ACTIVE`` for a lease that is still open (its host is
+        reconnecting), the action is retried, for up to :attr:`~HiddenJobSettings.unavailable_s`."""
+        name = action.action.value
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + self._settings.unavailable_s
+        while True:
+            try:
+                result = await self._gateway.action(lease_id, action,
+                                                    timeout_s=self._settings.action_wait_s(action.action))
+            except GatewayRequestError as exc:
+                if exc.code is not ErrorCode.LEASE_NOT_ACTIVE:
+                    raise JobAborted(f"{name}: {exc}") from None
+                await self._lease_state(lease_id)  # raises once the lease has ended
+                if loop.time() >= give_up:
+                    raise JobAborted(f"{name}: the lease stayed unavailable") from None
+                await asyncio.sleep(RETRY_S)
+                continue
+            except GatewayUnavailable as exc:
+                raise _unavailable(name, exc) from None
+            except GatewayProtocolError as exc:
+                raise JobAborted(f"{name}: {exc}") from None
+            if not result.ok:
+                raise JobFailed(f"{name} failed: {result.error_code.value if result.error_code else 'error'}")
+            return result
 
     # ------------------------------------------------------------------ loop
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Run jobs until ``stop``: one device at a time, spaced by :meth:`next_delay_s`."""
-        while not stop.is_set():
-            try:
-                if await self.ensure_account():
-                    await self.run_random()
-            except asyncio.CancelledError:
-                raise
-            except GatewayError as exc:
-                logger.info("hidden jobs paused: %s", exc, extra={"event": "hidden_jobs_paused"})
-            except Exception:
-                logger.exception("hidden job crashed", extra={"event": "hidden_job_crashed"})
-            if await sleep_or_stop(stop, self.next_delay_s()):
-                return
+        """Start jobs until ``stop``, spaced by :meth:`next_delay_s`, at most :data:`MAX_CONCURRENT_JOBS` at once.
+        Jobs still running then are cancelled (each releases its lease first)."""
+        jobs: set[asyncio.Task[HiddenJobRow | None]] = set()
+        try:
+            while not stop.is_set():
+                try:
+                    if len(jobs) < MAX_CONCURRENT_JOBS and await self.ensure_account():
+                        target = await self.pick()
+                        if target is not None:
+                            job = asyncio.create_task(self._run_logged(target), name="hidden-job")
+                            jobs.add(job)
+                            job.add_done_callback(jobs.discard)
+                except asyncio.CancelledError:
+                    raise
+                except GatewayError as exc:
+                    logger.info("hidden jobs paused: %s", exc, extra={"event": "hidden_jobs_paused"})
+                except Exception:
+                    logger.exception("hidden job scheduling failed", extra={"event": "hidden_job_crashed"})
+                if await sleep_or_stop(stop, self.next_delay_s()):
+                    return
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+
+    async def _run_logged(self, target: JobTarget) -> HiddenJobRow | None:
+        try:
+            return await self.run_job(target)
+        except Exception:
+            logger.exception("hidden job crashed", extra={"event": "hidden_job_crashed",
+                                                          "device_pub": target.device_pub})
+            return None
+
+
+def _ended(reason: EndReason | None) -> Exception:
+    """A lease that ended: the miner's failure for the phone's own end reasons, an abort for any other."""
+    if reason is not None and reason in FAILING_END_REASONS:
+        return JobFailed(f"lease ended {reason.value}")
+    return JobAborted(f"lease ended {reason.value if reason is not None else 'without a reason'}")
 
 
 def _unavailable(step: str, exc: GatewayUnavailable) -> Exception:
+    """A 5xx or no answer: the phone's failure only when the gateway says the phone did not answer in time."""
     if exc.code is ErrorCode.ACTION_TIMEOUT:
         return JobFailed(f"{step} timed out on the phone")
-    if exc.code is ErrorCode.DEVICE_LOST:
-        return JobFailed(f"{step}: device lost")
     return JobAborted(f"{step}: {exc}")
 
 

@@ -151,10 +151,10 @@ async def test_full_session(phones: Phones) -> None:
     start = await phone.start_session(LEASE, GATEWAY_NONCE, HOTKEY)
     assert start.body.kind is ReceiptKind.START
     assert (await phone.health()).open_lease_id == LEASE
-    assert (await phone.perform(OpenUrlAction(url="https://spare.test/c/session1"))).ok
+    assert (await phone.perform(OpenUrlAction(url="https://example.org/session1"))).ok
     listed = await phone.perform(ListElementsAction())
     assert listed.elements is not None
-    assert "Spare check session1" in [e.text for e in listed.elements]
+    assert "https://example.org/session1" in [e.text for e in listed.elements]
     bar = next(e for e in listed.elements if e.resource_id.endswith(":id/url_bar"))
     tapped = await phone.perform(TapAction(ref=bar.ref))
     assert tapped.ok and tapped.tapped is not None

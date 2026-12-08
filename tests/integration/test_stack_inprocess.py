@@ -114,7 +114,7 @@ async def run_hidden_jobs(stack: Stack, devices: dict[str, list[str]]) -> None:
         jobs = validator.service.hidden_jobs
         assert await jobs.ensure_account()
         candidates = await until(lambda v=validator: _six(v), within=20, what="hidden-job candidates")
-        rows = await asyncio.gather(*(jobs.run_job(pub, verdict) for pub, verdict in candidates))
+        rows = await asyncio.gather(*(jobs.run_job(target) for target in candidates))
         outcomes = {row.device_pub: row.outcome for row in rows if row is not None}
         assert len(outcomes) == 6, outcomes
         assert outcomes.pop(unreliable) is JobOutcome.FAILED
@@ -127,7 +127,7 @@ async def _six(validator: RunningValidator) -> list | None:
     candidates = await service.hidden_jobs.candidates()
     if len(candidates) != 6:
         return None
-    specs = [await service.store.device_spec_json(pub, verdict.miner_hotkey) for pub, verdict in candidates]
+    specs = [await service.store.device_spec_json(t.device_pub, t.verdict.miner_hotkey) for t in candidates]
     return candidates if all(specs) else None
 
 

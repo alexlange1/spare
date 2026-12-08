@@ -1,8 +1,8 @@
 """A minimal in-test gateway: just the endpoints the validator calls, backed by SimPhones and PeriodBuilder.
 
 It is deliberately small and independent of ``spare.gateway`` (built in parallel). Knobs let tests make it
-dishonest: tamper with a published leaf, skip or fork commitments, serve wrong receipts or candidates, drop
-the relay, or sign the trust message with the wrong key.
+dishonest: tamper with a published leaf, skip or fork commitments, serve wrong receipts or candidates, drop or hang
+the relay, sign the trust message with the wrong key, or restart in the middle of a lease.
 """
 
 from __future__ import annotations
@@ -120,6 +120,8 @@ class StubGateway:
         self.extra_candidates: dict[str, list[str]] = {}
         self.relay_up = True
         self.relay_answer: ErrorCode | None = None  # answer every relayed nonce with this error (as the gateway would)
+        self.relay_delay_s = 0.0  # hold every relayed nonce this long before answering (a hung gateway)
+        self.restart_loses_host = False  # the next lease request meets a restart (503) after which the lease ended
         self.trust_signer: KeyBundle | None = None
         self.head_hash_override: dict[int, str] = {}
         self.app = self._build_app()
@@ -210,11 +212,13 @@ class StubGateway:
 
         @app.get("/v1/leases/{lease_id}")
         async def get_lease(lease_id: str, key: str = Depends(account)) -> dict[str, Any]:
+            await gw._restart(lease_id)
             state = gw._lease(lease_id)
             return (state.closed or state.lease).model_dump(mode="json")
 
         @app.post("/v1/leases/{lease_id}/actions")
         async def action(lease_id: str, request: Request, key: str = Depends(account)) -> dict[str, Any]:
+            await gw._restart(lease_id)
             state = gw._active(lease_id)
             result = await state.phone.phone.perform(_ACTION.validate_python(await request.json()), 3.0)
             return result.model_dump(mode="json")
@@ -278,6 +282,7 @@ class StubGateway:
                 raise ApiFailure(ErrorCode.INTERNAL, 503)
             if gw.relay_answer is not None:
                 raise ApiFailure(gw.relay_answer, ERROR_STATUS[gw.relay_answer], "scripted relay answer")
+            await asyncio.sleep(gw.relay_delay_s)
             body = NonceRequest.model_validate_json(await request.body())
             phone = gw.phones.get(body.device_pub)
             if phone is None:
@@ -301,6 +306,14 @@ class StubGateway:
                            self_hotkey_ss58=self.owner.hotkey_ss58, nonce_store=self.nonce_store)
         except BtAuthError as exc:
             raise ApiFailure(ErrorCode.UNAUTHORIZED, exc.status_code, exc.detail) from None
+
+    async def _restart(self, lease_id: str) -> None:
+        """``restart_loses_host``: this request fails while the gateway restarts, and the lease ends ``DEVICE_LOST``
+        (its phone's host was not back within the grace)."""
+        if self.restart_loses_host and lease_id in self.leases and self.leases[lease_id].closed is None:
+            self.restart_loses_host = False
+            await self._end(lease_id, EndReason.DEVICE_LOST)
+            raise ApiFailure(ErrorCode.INTERNAL, 503, "restarting")
 
     def _lease(self, lease_id: str) -> StubLease:
         state = self.leases.get(lease_id)

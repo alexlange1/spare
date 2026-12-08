@@ -35,6 +35,7 @@ from ..net.btauth import InMemoryNonceStore
 from ..protocol.status import ValidatorStatus
 from .bundles import BundleService
 from .chainwatch import ChainWatcher, MetagraphCache
+from .check_page import CheckPages
 from .devicesets import DeviceSetResolver
 from .gateway_client import GatewayClient
 from .hidden_jobs import HiddenJobRunner, HiddenJobSettings
@@ -139,12 +140,11 @@ class ValidatorService:
                              current_attest_period=self.current_attest_period,
                              public_transport=self.options.public_transport, clock_ms=self.options.clock_ms)
         key_file = settings.validator.renter_api_key_file or self.state_dir / API_KEY_FILE
+        self.check_pages = CheckPages()
         self.hidden_jobs = HiddenJobRunner(
-            self.store, self.gateway, api_key_file=key_file, current_attest_period=self.current_attest_period,
-            excluded_hotkeys=lambda: frozenset(h for h in (self._owner_hotkey(),) if h), clock_ms=self.options.clock_ms,
-            settings=HiddenJobSettings(challenge_base_url=settings.validator.effective_challenge_base_url,
-                                       interval_s=timing.hidden_job_interval_s,
-                                       action_timeout_s=timing.action_timeout_s, dev_network=settings.is_dev_network))
+            self.store, self.gateway, settings=HiddenJobSettings.from_settings(settings), pages=self.check_pages,
+            api_key_file=key_file, current_attest_period=self.current_attest_period,
+            excluded_hotkeys=lambda: frozenset(h for h in (self._owner_hotkey(),) if h), clock_ms=self.options.clock_ms)
         ledger_settings = LedgerCheckSettings(
             netuid=settings.netuid, period_ms=timing.ledger_period_ms,
             commit_deadline_ms=int(timing.commit_deadline_s * 1000),
@@ -162,7 +162,8 @@ class ValidatorService:
                                    buyback_coldkey=self._buyback_coldkey,
                                    gateway_reachable=lambda: self.ledger.gateway_reachable)
         self.app: FastAPI = create_app(self.hub, self_hotkey=self.hotkey, allowed=self.metagraph.is_registered,
-                                       status=self.status, ready=self.ready, nonce_store=InMemoryNonceStore())
+                                       status=self.status, ready=self.ready, check_pages=self.check_pages,
+                                       nonce_store=InMemoryNonceStore())
 
     def _backfill_blocks(self, block_s: float) -> int:
         """Blocks to scan back on a first start: the scoring window plus two attestation periods."""

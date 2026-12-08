@@ -5,10 +5,11 @@ phone's real resolution. Every renter action of :mod:`spare.protocol.leases` is 
 :class:`~spare.protocol.leases.ActionResult`, exactly like :class:`~spare.phones.adb.AdbPhone` does on hardware:
 
 * a launcher with Settings, Browser, Notes and Files (plus fake-installed apps), a search pill and a clock;
-* a Browser that renders pages offline. ``https://<any host>/c/<token>`` is the hidden-job check page: it shows
-  the texts of :func:`spare.protocol.jobs.check_page_texts` (``Spare check <token>``, the model, the Android
-  release and the screen size), one element each, so validators can read them back with ``list_elements``.
-  Every other URL renders a generic page;
+* a Browser. ``http(s)://<host>/c/<token>`` is a validator's hidden-job check page: the browser fetches it over HTTP
+  (:func:`fetch_page`, a short timeout, or the ``fetch`` given to the screen) when the action that opened it is done,
+  and shows the text of each block of the HTML it got as one element (a load error page when the fetch failed, as
+  on a phone without network). Every other URL renders a generic page offline, so renters cannot make a simulated
+  phone fetch anything else;
 * Notes with a multi-line text field, and an on-screen keyboard whose keys can be tapped by coordinates;
 * HOME, BACK, RECENTS and ENTER semantics as on Android, vertical swipes scroll, a three-button navigation bar;
 * ``list_elements`` with refs ``@e1``, ``@e2``, ... assigned in hierarchy order, so the same screen always yields
@@ -27,14 +28,16 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from typing import Any
 
+import httpx
 from PIL import Image
 
 from ...config import SimPhoneSpec
 from ...protocol.agent import AGENT_PACKAGE
 from ...protocol.common import b64e
-from ...protocol.jobs import CHECK_PATH_RE, check_page_texts
+from ...protocol.jobs import CHECK_PATH_RE
 from ...protocol.leases import (
     Action,
     ActionError,
@@ -103,7 +106,10 @@ MAX_HISTORY = 50
 VOLUME_MAX = 15
 SEARCH_URL = "https://search.spare.test/?q="
 MAX_ERROR_CHARS = 500
-_CHECK_IDS = ("token", "model", "android", "screen")
+PAGE_TIMEOUT_S = 3.0
+MAX_PAGE_BYTES = 64 * 1024
+MAX_PAGE_BLOCKS = 50
+MAX_BLOCK_CHARS = 500
 
 FIELD_ADDRESS = "address"
 FIELD_NOTES = "notes"
@@ -125,14 +131,86 @@ _KEY_ROW_DP = 52
 _KEY_SPECIAL_FILL = (220, 220, 214)
 
 
-def _check_blocks(texts: tuple[str, ...]) -> tuple[tuple[str, TextStyle, str], ...]:
-    """Check-page blocks: the first text as the title, the rest as body lines, each its own element."""
-    rid = f"{BROWSER_PACKAGE}:id/check"
-    blocks = []
-    for index, text in enumerate(texts):
-        suffix = _CHECK_IDS[index] if index < len(_CHECK_IDS) else str(index)
-        blocks.append((text, TITLE if index == 0 else BODY, f"{rid}_{suffix}"))
-    return tuple(blocks)
+PageFetch = Callable[[str], str]  # url -> the page's HTML; raises when the page cannot be loaded
+
+
+class PageLoadError(Exception):
+    """The browser could not load a page."""
+
+
+def fetch_page(url: str) -> str:
+    """GET ``url`` as the simulated browser does: no redirects, a :data:`PAGE_TIMEOUT_S` timeout, at most
+    :data:`MAX_PAGE_BYTES`; the body as text.
+
+    Raises:
+        PageLoadError: no answer, an HTTP status other than 200, or a body that is too large.
+    """
+    try:
+        with httpx.Client(timeout=PAGE_TIMEOUT_S, follow_redirects=False, trust_env=False) as client, \
+                client.stream("GET", url) as response:
+            if response.status_code != 200:
+                raise PageLoadError(f"HTTP {response.status_code}")
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body += chunk
+                if len(body) > MAX_PAGE_BYTES:
+                    raise PageLoadError("the page is too large")
+            return body.decode(response.encoding or "utf-8", errors="replace")
+    except httpx.HTTPError as exc:
+        raise PageLoadError(type(exc).__name__) from exc
+
+
+class _WebText(HTMLParser):
+    """The title and the text blocks of an HTML page (each block-level element's text; scripts and styles left
+    out)."""
+
+    _BLOCKS = frozenset({"address", "article", "aside", "blockquote", "body", "br", "dd", "div", "dl", "dt", "footer",
+                         "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p",
+                         "pre", "section", "table", "td", "th", "tr", "ul"})
+    _HEADINGS = frozenset({"h1", "h2"})
+    _HIDDEN = frozenset({"noscript", "script", "style", "template"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.blocks: list[tuple[str, bool]] = []  # (text, is a heading)
+        self._text: list[str] = []
+        self._heading = False
+        self._hidden = 0
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._HIDDEN:
+            self._hidden += 1
+        elif tag == "title":
+            self._in_title = True
+        elif tag in self._BLOCKS:
+            self._flush()
+            self._heading = tag in self._HEADINGS
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._HIDDEN:
+            self._hidden = max(0, self._hidden - 1)
+        elif tag == "title":
+            self._in_title = False
+        elif tag in self._BLOCKS:
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title += data
+        elif not self._hidden:
+            self._text.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush()
+
+    def _flush(self) -> None:
+        text = " ".join("".join(self._text).split())
+        if text and len(self.blocks) < MAX_PAGE_BLOCKS:
+            self.blocks.append((text[:MAX_BLOCK_CHARS], self._heading))
+        self._text, self._heading = [], False
 
 
 def normalize_address(text: str) -> str | None:
@@ -170,6 +248,7 @@ class _Browser:
     url: str | None = None
     history: list[str] = field(default_factory=list)
     draft: str = ""
+    page: _Page | None = None  # a fetched page of ``url`` (None: not fetched, or still loading)
 
 
 @dataclass
@@ -195,13 +274,31 @@ class _Page:
     blocks: tuple[tuple[str, TextStyle, str], ...]  # (text, style, resource id)
 
 
+def _web_page(url: str, body: str) -> _Page:
+    """A fetched page: its title, the host, then one element per text block."""
+    parser = _WebText()
+    parser.feed(body)
+    parser.close()
+    host = urllib.parse.urlsplit(url).hostname or url
+    title = " ".join(parser.title.split())[:MAX_BLOCK_CHARS] or host
+    blocks = tuple((text, TITLE if heading else BODY, "") for text, heading in parser.blocks)
+    return _Page(title, ((host, SMALL, ""), *blocks))
+
+
+def _error_page(url: str, reason: str) -> _Page:
+    host = urllib.parse.urlsplit(url).hostname or url
+    return _Page("Page not available", ((host, SMALL, ""), ("The page could not be loaded.", BODY, ""),
+                                        (reason[:MAX_ERROR_CHARS], BODY_2, "")))
+
+
 class SimScreen:
     """A rendered phone screen at the spec's resolution. Starts idle (user 0); :meth:`reset` opens the
     launcher of a fresh user."""
 
-    def __init__(self, spec: SimPhoneSpec, *, wall_ms: Callable[[], int] | None = None, battery_pct: int = 100
-                 ) -> None:
+    def __init__(self, spec: SimPhoneSpec, *, wall_ms: Callable[[], int] | None = None, battery_pct: int = 100,
+                 fetch: PageFetch | None = None) -> None:
         self._spec = spec
+        self._fetch = fetch or fetch_page
         self._size = (spec.screen.width, spec.screen.height)
         self._m = Metrics(spec.screen.density_dpi)
         self._wall_ms = wall_ms or (lambda: time.time_ns() // 1_000_000)
@@ -211,6 +308,7 @@ class SimScreen:
         self._version = 0
         self._refs: dict[str, tuple[int, int]] = {}
         self._cache: tuple[tuple[int, str], Layout, Image.Image | None] | None = None
+        self._pending: tuple[_Browser, str] | None = None  # a page to fetch once the current action is done
 
     # ------------------------------------------------------------------ public
 
@@ -234,10 +332,12 @@ class SimScreen:
             self._touch()
 
     def perform(self, action: Action) -> ActionResult:
-        """Run one renter action. Never raises: failures are ``ActionResult(ok=False, error_code=...)``."""
+        """Run one renter action. Never raises: failures are ``ActionResult(ok=False, error_code=...)``. An action
+        that opens a check page returns once the page is loaded (or failed to load)."""
         started = time.monotonic()
         try:
             fields = self._run(action)
+            self._load_pending()
         except _Failed as exc:
             return ActionResult(ok=False, action=action.action, latency_ms=_elapsed_ms(started), error_code=exc.code,
                                 error=exc.message[:MAX_ERROR_CHARS])
@@ -305,6 +405,23 @@ class SimScreen:
 
     def _touch(self) -> None:
         self._version += 1
+
+    def _load_pending(self) -> None:
+        """Fetch the page the last action opened, without holding the lock (frames show it loading meanwhile), and
+        show it if the browser is still on it."""
+        with self._lock:
+            pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        browser, url = pending
+        try:
+            page = _web_page(url, self._fetch(url))
+        except Exception as exc:  # any failure is a load error, as in a browser
+            page = _error_page(url, str(exc) or type(exc).__name__)
+        with self._lock:
+            if self._state.browser is browser and browser.url == url:
+                browser.page = page
+                self._touch()
 
     # ------------------------------------------------------------------ actions
 
@@ -393,8 +510,7 @@ class SimScreen:
         elif state.focus is not None:
             state.focus = None
         elif state.foreground == BROWSER_PACKAGE and state.browser.history:
-            state.browser.url = state.browser.history.pop()
-            state.scroll[BROWSER_PACKAGE] = 0
+            self._show(state.browser.history.pop())
         else:
             state.foreground = None
 
@@ -448,8 +564,15 @@ class SimScreen:
         browser = self._state.browser
         if browser.url is not None and browser.url != url:
             browser.history = (browser.history + [browser.url])[-MAX_HISTORY:]
-        browser.url = url
+        self._show(url)
+
+    def _show(self, url: str) -> None:
+        """Put ``url`` in the browser; a check page is fetched once the action is done (:meth:`_load_pending`)."""
+        browser = self._state.browser
+        browser.url, browser.page = url, None
         self._state.scroll[BROWSER_PACKAGE] = 0
+        if CHECK_PATH_RE.match(urllib.parse.urlsplit(url).path):
+            self._pending = (browser, url)
 
     def _apps(self) -> tuple[AppInfo, ...]:
         installed = [AppInfo(package=p, label=label, system=False) for p, label in self._state.installed.items()]
@@ -739,12 +862,8 @@ class _Builder:
             return _Page("New tab", (("Type a web address in the bar above.", BODY_2, ""),))
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or url
-        check = CHECK_PATH_RE.match(parts.path)
-        if check is not None:
-            spec = self.spec
-            texts = check_page_texts(check.group(1), model=spec.model, android_release=spec.android_release,
-                                     width=spec.screen.width, height=spec.screen.height)
-            return _Page("Verification", ((host, SMALL, ""), *_check_blocks(texts)))
+        if CHECK_PATH_RE.match(parts.path):
+            return self.state.browser.page or _Page("Loading…", ((host, SMALL, ""), ("Loading the page", BODY_2, "")))
         if url.startswith(SEARCH_URL):
             query = urllib.parse.parse_qs(parts.query).get("q", [""])[0]
             return _Page("Search", ((f"Results for {query}", BODY, ""),

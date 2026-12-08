@@ -62,7 +62,7 @@ from ...protocol.devices import SecurityLevel
 from ...protocol.receipts import Receipt, ReceiptBody, ReceiptKind, receipt_preimage
 from ..agent_client import memory_pipe
 from .keystore import DeviceFingerprint, SimKeyStore, StoredIdentity
-from .screen import SimScreen
+from .screen import PageFetch, SimScreen
 
 log = logging.getLogger(__name__)
 
@@ -219,7 +219,7 @@ class SimAgent:
     """A simulated phone's agent. Create it, then :meth:`connect` (or :meth:`serve` / :meth:`serve_tcp`)."""
 
     def __init__(self, spec: SimPhoneSpec, ca: SimCA, *, state_dir: Path | None = None,
-                 clock: Clock | None = None) -> None:
+                 clock: Clock | None = None, fetch: PageFetch | None = None) -> None:
         self._spec = spec
         self._ca = ca
         self._clock = clock or SystemClock()
@@ -232,7 +232,7 @@ class SimAgent:
         self._session_rng = _rng(spec, "sessions")
         self._nonce_rng = _rng(spec, "nonces")
         self._battery = 60 + _rng(spec, "battery").randrange(40)
-        self._screen = SimScreen(spec, wall_ms=self.wall_ms, battery_pct=self._battery)
+        self._screen = SimScreen(spec, wall_ms=self.wall_ms, battery_pct=self._battery, fetch=fetch)
         self._boot_id = str(uuid.uuid4())
         self._boots = 1
         self._session: _Session | None = None

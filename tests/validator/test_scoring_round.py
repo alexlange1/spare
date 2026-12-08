@@ -6,10 +6,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import httpx
+import pytest
 
 from spare.config import SimPhoneSpec
 from spare.protocol.hub import PROBE_PATH
 from spare.protocol.status import PeriodVerdict, RejectReason, ValidatorStatus
+from spare.validator import hidden_jobs
 from spare.validator.probes import active_devices
 from spare.validator.service import ValidatorService
 
@@ -40,7 +42,9 @@ async def _counts(service: ValidatorService) -> tuple[int, int, int, int]:
             len(await store.weight_sets()))
 
 
-async def test_full_round_sets_weights_and_survives_restart(world: World, tmp_path: Path) -> None:
+async def test_full_round_sets_weights_and_survives_restart(world: World, tmp_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hidden_jobs, "HOLD_RECEIPT_INTERVALS", (0, 0))  # jobs in a fraction of the 8 s window
     state = tmp_path / "validator"
     svc = validator_service(world, state)
     await svc.start()
@@ -73,8 +77,10 @@ async def test_full_round_sets_weights_and_survives_restart(world: World, tmp_pa
             assert await svc.hidden_jobs.ensure_account()
             active = await active_devices(svc.store, period + 1)
             assert len(active) == 4  # the untrusted phone never verifies
-            for device_pub, row in sorted(active.items()):
-                assert await svc.hidden_jobs.run_job(device_pub, row) is not None
+            targets = await svc.hidden_jobs.candidates()
+            assert sorted(t.device_pub for t in targets) == sorted(active)
+            for target in targets:
+                assert await svc.hidden_jobs.run_job(target) is not None
             for _ in range(2):
                 await svc.prober.probe_all()
 

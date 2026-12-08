@@ -1,5 +1,6 @@
 """Builders for the validator tests: a synthetic clock, a bootstrapped fake chain, simulated miners with probe-link
-clients, the stub gateway and a validator service wired to all of them."""
+clients, the stub gateway and a validator service wired to all of them. The simulated phones' browsers load check
+pages from the validator service under test, in process."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import websockets
@@ -21,7 +23,7 @@ from spare.chain.fake import FakeChain
 from spare.chain.keys import KeyBundle, dev_bundle, keypair_from_dev_uri
 from spare.config import Network, Profile, Settings, SimPhoneSpec, ValidatorConfig
 from spare.net.btauth import websocket_headers
-from spare.phones.sim import SimPhone, SimPhoneTimeouts, build_sim_phones
+from spare.phones.sim import PageLoadError, SimPhone, SimPhoneTimeouts, build_sim_phones
 from spare.protocol.attest import AttestationBundle, anchor_block, device_pub_from_spki
 from spare.protocol.common import RAO_PER_TAO, b64e
 from spare.protocol.devices import DeviceAnnouncement, DeviceStatus, HostInfo
@@ -85,7 +87,9 @@ class World:
     gateway_signer: object
     settings: Settings
     gateway: StubGateway
+    loop: asyncio.AbstractEventLoop
     miners: list[Miner] = field(default_factory=list)
+    service: ValidatorService | None = None  # the validator whose check pages the phones' browsers load
 
     @property
     def apb(self) -> int:
@@ -101,7 +105,7 @@ class World:
         await self.chain.register(self.netuid, keys)
         phones = build_sim_phones(specs, None, ca=SIM_CA, clock=self.clock,
                                   timeouts=SimPhoneTimeouts(action_s=3, agent_s=0.3, session_s=5, attest_s=10,
-                                                            status_s=1))
+                                                            status_s=1), fetch=self.fetch_page)
         miner = Miner(keys, phones)
         for phone in phones:
             await phone.open()
@@ -111,6 +115,22 @@ class World:
             self.gateway.add_phone(phone, keys.hotkey_ss58, device_pub_from_spki(spki), spki, spec.model)
         self.miners.append(miner)
         return miner
+
+    def fetch_page(self, url: str) -> str:
+        """The phones' page loader (it runs on a worker thread): ``url``'s path from the validator's app."""
+        service = self.service
+        if service is None:
+            raise PageLoadError("no validator serves check pages")
+
+        async def get() -> httpx.Response:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service.app),
+                                         base_url="http://validator.test") as client:
+                return await client.get(urlsplit(url).path)
+
+        response = asyncio.run_coroutine_threadsafe(get(), self.loop).result(timeout=5)
+        if response.status_code != 200:
+            raise PageLoadError(f"HTTP {response.status_code}")
+        return response.text
 
     async def advance(self, seconds: float, *, step_s: float = 0.5) -> None:
         """Move the synthetic clock forward in small steps; the gateway closes and commits periods on time."""
@@ -180,7 +200,8 @@ async def build_world(tmp: Path, *, timing: dict[str, float] | None = None) -> W
                           buyback_coldkey=buyback.coldkey_ss58, clock=clock, period_ms=t.ledger_period_ms,
                           grace_ms=int(t.ledger_grace_s * 1000), receipt_interval_ms=int(t.receipt_interval_s * 1000),
                           tolerance_ms=t.clock_skew_tolerance_ms)
-    return World(chain, clock, netuid, owner, validator, buyback, gateway_signer, settings, gateway)
+    return World(chain, clock, netuid, owner, validator, buyback, gateway_signer, settings, gateway,
+                 asyncio.get_running_loop())
 
 
 def validator_service(world: World, state_dir: Path, **options: object) -> ValidatorService:
@@ -188,7 +209,8 @@ def validator_service(world: World, state_dir: Path, **options: object) -> Valid
         chain=world.chain, signer=world.validator, gateway_transport=httpx.ASGITransport(app=world.gateway.app),
         state_dir=state_dir, serve_http=False, clock_ms=world.clock)
     defaults.update(options)
-    return ValidatorService(world.settings, ServiceOptions(**defaults))  # type: ignore[arg-type]
+    world.service = ValidatorService(world.settings, ServiceOptions(**defaults))  # type: ignore[arg-type]
+    return world.service
 
 
 # ---------------------------------------------------------------------------------------------- bundles

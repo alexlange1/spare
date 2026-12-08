@@ -1,10 +1,17 @@
-"""SimScreen: rendering, UI tree, taps by coordinates and by ref, typing, browser pages and button semantics."""
+"""SimScreen: rendering, UI tree, taps by coordinates and by ref, typing, browser pages (check pages fetched over
+HTTP) and button semantics."""
 
 from __future__ import annotations
 
 import base64
+import contextlib
+import http.server
 import io
 import re
+import socket
+import threading
+from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 import pytest
 from hypothesis import given, settings
@@ -13,7 +20,7 @@ from PIL import Image
 from pydantic import TypeAdapter
 
 from spare.config import SimPhoneSpec
-from spare.phones.sim import SimScreen, check_page_texts
+from spare.phones.sim import PageFetch, PageLoadError, SimScreen, fetch_page
 from spare.phones.sim.screen import (
     BROWSER_PACKAGE,
     MAX_INSTALLED_APPS,
@@ -27,14 +34,29 @@ from spare.protocol import jobs
 from spare.protocol.agent import AGENT_PACKAGE
 from spare.protocol.devices import ScreenInfo
 from spare.protocol.leases import Action, ActionError, ActionResult, UiElement
+from spare.validator.check_page import page_html
 
 ACTION = TypeAdapter(Action)
 NOW_MS = 1_796_731_200_000  # 2026-12-08 12:00 UTC
 PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+SECRET = b"validator test secret"
 
 
-def make_screen(spec: SimPhoneSpec | None = None, *, idle: bool = False) -> SimScreen:
-    screen = SimScreen(spec or SimPhoneSpec(index=0), wall_ms=lambda: NOW_MS, battery_pct=87)
+def check_texts(token: str) -> tuple[str, ...]:
+    return jobs.check_page_texts(token, model="Galaxy S24", android_release="15", width=1080, height=2340,
+                                 code=jobs.check_code(SECRET, token))
+
+
+def validator_page(url: str) -> str:
+    """A validator serving the check page of any token, as the browser's page loader."""
+    match = jobs.CHECK_PATH_RE.match(urlsplit(url).path)
+    assert match is not None, url
+    return page_html(check_texts(match.group(1)))
+
+
+def make_screen(spec: SimPhoneSpec | None = None, *, idle: bool = False,
+                fetch: PageFetch = validator_page) -> SimScreen:
+    screen = SimScreen(spec or SimPhoneSpec(index=0), wall_ms=lambda: NOW_MS, battery_pct=87, fetch=fetch)
     if not idle:
         screen.reset()
     return screen
@@ -133,44 +155,120 @@ def test_tapping_empty_space_does_nothing(screen: SimScreen) -> None:
 # ---------------------------------------------------------------------------------------------- browser
 
 
-def test_check_page_shows_token_and_device_facts() -> None:
-    spec = SimPhoneSpec(index=0, model="Galaxy S24", android_release="15", screen=ScreenInfo(
-        width=1080, height=2340, density_dpi=450))
-    screen = make_screen(spec)
+def test_check_page_is_loaded_from_its_validator_and_shown() -> None:
+    fetched: list[str] = []
+
+    def validator(url: str) -> str:
+        fetched.append(url)
+        return validator_page(url)
+
+    screen = make_screen(fetch=validator)
     ok(screen, action="open_url", url="https://spare.test/c/Tok_en-123")
+    assert fetched == ["https://spare.test/c/Tok_en-123"]
     assert screen.foreground_package == BROWSER_PACKAGE
-    expected = check_page_texts("Tok_en-123", model="Galaxy S24", android_release="15", width=1080, height=2340)
-    assert expected == ("Spare check Tok_en-123", "Model: Galaxy S24", "Android: 15", "Screen: 1080x2340")
+    expected = check_texts("Tok_en-123")
+    assert expected[:4] == ("Spare check Tok_en-123", "Model: Galaxy S24", "Android: 15", "Screen: 1080x2340")
+    assert re.fullmatch(r"Code: [0-9a-f]{8}", expected[4])
     page = texts(screen)
-    for text in expected:
-        assert text in page
+    positions = [page.index(text) for text in expected]
+    assert positions == sorted(positions)  # one element each, in the page's order
+    assert "Spare check" in page  # the page's title
     assert find(screen, rid=f"{BROWSER_PACKAGE}:id/url_bar").text == "spare.test/c/Tok_en-123"
 
 
-def test_check_page_is_the_shared_protocol_definition() -> None:
-    assert check_page_texts is jobs.check_page_texts
-    spec = SimPhoneSpec(index=0, model="Pixel 8a", android_release="16")
-    screen = make_screen(spec)
-    job_ref = "hidden-job_0042"
-    ok(screen, action="open_url", url=jobs.check_url("https://validator.example/c/", job_ref))
-    expected = jobs.check_page_texts(job_ref, model="Pixel 8a", android_release="16", width=spec.screen.width,
-                                     height=spec.screen.height)
+def test_the_page_shows_what_the_validator_served_not_the_phone_facts() -> None:
+    screen = make_screen(SimPhoneSpec(index=0, model="Pixel 8a", android_release="16"))
+    ok(screen, action="open_url", url=jobs.check_url("https://validator.example/c/", "hidden-job_0042"))
     page = texts(screen)
-    positions = [page.index(text) for text in expected]
-    assert positions == sorted(positions)  # one element each, in the defined order
-    assert find(screen, rid=f"{BROWSER_PACKAGE}:id/check_token").text == expected[0]
+    assert "Model: Galaxy S24" in page and "Model: Pixel 8a" not in page
 
 
-def test_check_page_needs_the_check_path() -> None:
-    screen = make_screen()
+def test_a_check_page_that_cannot_load_shows_an_error() -> None:
+    def offline(url: str) -> str:
+        raise PageLoadError("ConnectError")
+
+    screen = make_screen(fetch=offline)
+    ok(screen, action="open_url", url="https://spare.test/c/abcdefgh")  # the browser opened; the page did not load
+    page = texts(screen)
+    assert "Page not available" in page and "ConnectError" in page
+    assert not any(text.startswith("Spare check") for text in page)
+
+
+def test_a_page_loads_outside_the_screen_lock_and_is_dropped_after_a_reset() -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def slow(url: str) -> str:
+        started.set()
+        release.wait(5)
+        return validator_page(url)
+
+    screen = make_screen(fetch=slow)
+    opener = threading.Thread(target=lambda: do(screen, action="open_url", url="https://spare.test/c/abcdefgh"))
+    opener.start()
+    assert started.wait(5)
+    assert any(e.text == "Loading…" for e in screen.elements())  # frames and trees still work while it loads
+    screen.reset()  # a new session starts before the page arrives
+    release.set()
+    opener.join(5)
+    assert screen.foreground_package is None and not any("Spare check" in e.text for e in screen.elements())
+
+
+def test_only_check_pages_are_fetched() -> None:
+    fetched: list[str] = []
+
+    def validator(url: str) -> str:
+        fetched.append(url)
+        return validator_page(url)
+
+    screen = make_screen(fetch=validator)
     ok(screen, action="open_url", url="https://spare.test/x/c/abcdefgh")
+    ok(screen, action="open_url", url="https://example.org/c")
+    assert fetched == []
     assert not any(text.startswith("Spare check") for text in texts(screen))
-
-
-def test_check_page_works_on_any_host() -> None:
-    screen = make_screen()
     ok(screen, action="open_url", url="http://validator.example:8720/c/abc/")
-    assert "Spare check abc" in texts(screen)
+    assert fetched == ["http://validator.example:8720/c/abc/"] and "Spare check abc" in texts(screen)
+
+
+@contextlib.contextmanager
+def http_validator() -> Iterator[int]:
+    """A real HTTP server with the check page of token ``abcdefgh`` (anything else is 404)."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+            found = self.path == "/c/abcdefgh"
+            body = (validator_page("http://x" + self.path) if found else "<p>no such check</p>").encode()
+            self.send_response(200 if found else 404)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_default_loader_fetches_over_http() -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    with http_validator() as port:
+        screen = make_screen(fetch=fetch_page)
+        ok(screen, action="open_url", url=f"http://127.0.0.1:{port}/c/abcdefgh")
+        page = texts(screen)
+        assert all(text in page for text in check_texts("abcdefgh"))
+        ok(screen, action="open_url", url=f"http://127.0.0.1:{port}/c/unknown1")
+        assert "HTTP 404" in texts(screen)
+        with pytest.raises(PageLoadError):
+            fetch_page(f"http://127.0.0.1:{closed_port}/c/abcdefgh")
 
 
 def test_generic_page_and_history(screen: SimScreen) -> None:

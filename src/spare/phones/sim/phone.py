@@ -42,7 +42,7 @@ from ..agent_client import (
 )
 from ..transport import PhoneCapabilities, PhoneError, PhoneHealth, SerialAttestation
 from .agent import Clock, SimAgent
-from .screen import SimScreen
+from .screen import PageFetch, SimScreen
 
 log = logging.getLogger(__name__)
 
@@ -324,13 +324,15 @@ class SimPhone:
 
 
 def build_sim_phones(specs: Iterable[SimPhoneSpec], state_dir: Path | None, *, ca: SimCA | None = None,
-                     clock: Clock | None = None, timeouts: SimPhoneTimeouts | None = None) -> list[SimPhone]:
+                     clock: Clock | None = None, timeouts: SimPhoneTimeouts | None = None,
+                     fetch: PageFetch | None = None) -> list[SimPhone]:
     """Simulated phones for a miner host.
 
     Each phone keeps its ``K_id`` under ``state_dir/sim-<index>`` (in memory when ``state_dir`` is None). The
     attestation chains come from ``ca``; by default the sim CA in ``state_dir/simca`` is loaded or created (a
     fresh in-memory CA without a state dir). Validators must pin that CA's root (``SimCA.root_spki_sha256``).
-    Phone indexes must be unique.
+    Phone indexes must be unique. ``fetch`` loads the check pages the browsers open (default: over HTTP,
+    :func:`~spare.phones.sim.screen.fetch_page`).
     """
     spec_list = list(specs)
     indexes = [spec.index for spec in spec_list]
@@ -341,7 +343,7 @@ def build_sim_phones(specs: Iterable[SimPhoneSpec], state_dir: Path | None, *, c
     phones = []
     for spec in spec_list:
         phone_dir = state_dir / f"sim-{spec.index}" if state_dir is not None else None
-        agent = SimAgent(spec, ca, state_dir=phone_dir, clock=clock)
+        agent = SimAgent(spec, ca, state_dir=phone_dir, clock=clock, fetch=fetch)
         phones.append(SimPhone(agent, timeouts=timeouts))
     log.info("built %d simulated phones", len(phones))
     return phones

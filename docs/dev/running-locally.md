@@ -69,7 +69,7 @@ is the keeper of the cloned phone at the gateway and at every validator.
 |---|---|---|
 | `spare-fakechain` (mock only) | 8790 | `GET /healthz`, `POST /rpc/<method>` |
 | gateway | 8710 | `/v1/...` REST, `/mcp`, `GET /v1/network/stats`, `/v1/ledger/head`, `/v1/trust`, `/healthz`, `/readyz`, `/metrics` |
-| validator 1, 2 | 8721, 8722 | `GET /v1/status` (scores, period verdicts), `WS /v1/probe`, `/healthz`, `/readyz`, `/metrics` |
+| validator 1, 2 | 8721, 8722 | `GET /v1/status` (scores, period verdicts), `WS /v1/probe`, `GET /c/<token>` (hidden-job check pages), `/healthz`, `/readyz`, `/metrics` |
 | miner 1, 2, 3 status | 8731, 8732, 8733 | `GET /v1/status` (phones, links, leases), `/healthz`, `/readyz`, `/metrics` |
 | subtensor localnet | 9944, 9945 | `ws://127.0.0.1:9944` |
 
@@ -148,7 +148,7 @@ revenue already reach the chain's 0.002 TAO minimum stake):
   refuses loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
 * Periods before the gateway's first period are reported `unchained` by the validators (there is no file for them).
 * Hidden jobs open the check page under `<validator public_url>/c` (`ValidatorConfig.challenge_base_url` unset);
-  simulated phones render it offline.
+  the validator serves it and the simulated phones fetch it over HTTP, like a phone's browser.
 
 ### Observed on subtensor-localnet:v498 (8 Dec 2026, contract v1.2, demo profile, 18 minutes)
 
@@ -231,6 +231,30 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * State from before this change: the gateway database moves to schema 2 only if it holds no closed period (its
   headers have no `up_ms`); otherwise the gateway refuses to start, so use `--reset` (localnet) or a new run directory.
   A validator store moves to schema 3 and starts its ledger checks over from the gateway's head.
+
+## Hidden jobs
+
+* Each validator rents phones like a renter and draws every job from a seed: the lease asks for 5, 10, 15 or 30
+  minutes (10 twice as often), the job keeps the phone for 1 to 4 receipt intervals (60 to 240 s in prod, 5 to 20 s
+  in the demo, 0.5 to 2 s in the test profile) and runs a screenshot, the check page and one to three taps and swipes
+  in a random order with pauses between them. Up to eight jobs run at once, never two on one phone; a validator with
+  nothing to test looks again within a minute.
+* The check page is served by the validator itself at `GET /c/<token>` on its listen address while the job runs. It
+  shows the token, the attested model and Android release, the screen and `Code: <8 hex>`, an HMAC of the token under
+  a secret that never leaves the validator process, so a host that makes the page up from the URL fails. The
+  validator's `public_url` (or `SPARE_VALIDATOR__CHALLENGE_BASE_URL`, which must lead to the validator's `/c/<token>`;
+  simulated phones fetch only `/c/<token>` paths) must therefore be reachable from the phones: a job whose page was
+  never loaded fails with "the page was never loaded" in its reason. Simulated phones load the page over HTTP with a
+  3 s timeout and show a load error when it fails; renters' other URLs stay offline on simulated phones.
+* A job fails only for what the miner answers for: a lease that does not start, ends `device_lost`, `host_error` or
+  `provisioning_failed`, an action the phone failed or did not answer in time (the validator waits 5 s longer than the
+  gateway, so a connected but silent host gets the gateway's `action_timeout`), a wrong screenshot, or a check page
+  that does not show. A gateway that errs, is unreachable or restarts during the job aborts it (`aborted`, never
+  counted), also when the lease ends `device_lost` afterwards; a host that reconnects within the grace only delays the
+  job. Relayed nonces work alike: the validator waits 2 s longer than the relay (two probe timeouts, at least 1 s),
+  so a connected host that ignores one is a `timeout` probe, and only a relay without any answer leaves it `unknown`.
+* Phones a validator only reaches through the gateway relay are tested too (their screen comes from the gateway's
+  offer).
 
 ## Burns, refunds and gamma
 

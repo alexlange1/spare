@@ -7,9 +7,12 @@ Three faces, one ``httpx.AsyncClient``:
 * **relay** (btauth, validator permit): the fallback path for liveness nonces and bundles (D8).
 
 Errors: :class:`GatewayUnavailable` for transport failures and 5xx answers (the gateway is down or withholding:
-never the miner's fault, except the relay's ``ACTION_TIMEOUT`` and ``DEVICE_REFUSED`` codes, which report the
-phone), :class:`GatewayRequestError` for other non-2xx answers, with the parsed ``ErrorBody`` code when the gateway
-sent one. Nothing here logs the API key.
+never the miner's fault, except ``ACTION_TIMEOUT`` and the relay's ``DEVICE_REFUSED``, which report the phone),
+:class:`GatewayRequestError` for other non-2xx answers, with the parsed ``ErrorBody`` code when the gateway sent one.
+Calls the gateway answers only after waiting for a phone (a lease start, an action, a release, a relayed nonce) take
+a per-request ``timeout_s``: callers pass more than the gateway's own wait, so a silent phone is answered by the
+gateway (a failed lease, ``ACTION_TIMEOUT``) and only a gateway that does not answer at all times out here. Nothing
+here logs the API key.
 """
 
 from __future__ import annotations
@@ -142,7 +145,7 @@ class GatewayClient:
     # ------------------------------------------------------------------ plumbing
 
     async def _request(self, method: str, path: str, *, json_body: Any = None, auth: str = "none",
-                       params: dict[str, Any] | None = None) -> httpx.Response:
+                       params: dict[str, Any] | None = None, timeout_s: float | None = None) -> httpx.Response:
         headers: dict[str, str] = {}
         request_auth: httpx.Auth | None = None
         if auth == "bearer":
@@ -157,7 +160,8 @@ class GatewayClient:
         try:
             response = await self._client.request(
                 method, path, json=json_body, headers=headers, params=params,
-                auth=request_auth if request_auth is not None else httpx.USE_CLIENT_DEFAULT)
+                auth=request_auth if request_auth is not None else httpx.USE_CLIENT_DEFAULT,
+                timeout=timeout_s if timeout_s is not None else httpx.USE_CLIENT_DEFAULT)
         except httpx.HTTPError as exc:
             raise GatewayUnavailable(f"{method} {path}: {type(exc).__name__}") from exc
         if response.status_code >= 400:
@@ -197,9 +201,9 @@ class GatewayClient:
     async def devices(self) -> list[Offer]:
         return self._model(await self._request("GET", "/v1/devices", auth="bearer"), _OFFERS)
 
-    async def create_lease(self, body: LeaseCreate) -> Lease:
+    async def create_lease(self, body: LeaseCreate, *, timeout_s: float | None = None) -> Lease:
         response = await self._request("POST", "/v1/leases", json_body=body.model_dump(mode="json", exclude_none=True),
-                                       auth="bearer")
+                                       auth="bearer", timeout_s=timeout_s)
         return self._model(response, Lease)
 
     async def get_lease(self, lease_id: str) -> Lease | LeaseClosed:
@@ -211,19 +215,15 @@ class GatewayClient:
         except ValidationError as exc:
             raise GatewayProtocolError(f"lease {lease_id}: {exc.errors()[0]['msg']}") from exc
 
-    async def action(self, lease_id: str, action: Action) -> ActionResult:
+    async def action(self, lease_id: str, action: Action, *, timeout_s: float | None = None) -> ActionResult:
         body = _ACTION.dump_python(action, mode="json")
-        response = await self._request("POST", f"/v1/leases/{lease_id}/actions", json_body=body, auth="bearer")
+        response = await self._request("POST", f"/v1/leases/{lease_id}/actions", json_body=body, auth="bearer",
+                                       timeout_s=timeout_s)
         return self._model(response, ActionResult)
 
-    async def screenshot(self, lease_id: str) -> bytes:
-        response = await self._request("GET", f"/v1/leases/{lease_id}/screenshot", auth="bearer")
-        if not response.headers.get("content-type", "").startswith("image/jpeg"):
-            raise GatewayProtocolError("screenshot is not image/jpeg")
-        return response.content
-
-    async def release(self, lease_id: str) -> LeaseClosed:
-        return self._model(await self._request("DELETE", f"/v1/leases/{lease_id}", auth="bearer"), LeaseClosed)
+    async def release(self, lease_id: str, *, timeout_s: float | None = None) -> LeaseClosed:
+        response = await self._request("DELETE", f"/v1/leases/{lease_id}", auth="bearer", timeout_s=timeout_s)
+        return self._model(response, LeaseClosed)
 
     # ------------------------------------------------------------------ ledger
 
@@ -266,9 +266,9 @@ class GatewayClient:
 
     # ------------------------------------------------------------------ relay
 
-    async def relay_nonce(self, request: NonceRequest) -> NonceResponse:
+    async def relay_nonce(self, request: NonceRequest, *, timeout_s: float | None = None) -> NonceResponse:
         response = await self._request("POST", "/v1/relay/nonce", json_body=request.model_dump(mode="json"),
-                                       auth="btauth")
+                                       auth="btauth", timeout_s=timeout_s)
         return self._model(response, NonceResponse)
 
     async def relay_bundles(self, attest_period: int | None = None) -> list[AttestationBundle]:

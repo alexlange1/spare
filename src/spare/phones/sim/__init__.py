@@ -8,16 +8,17 @@ anchor (the Spare simulation CA) and a rendered screen.
 * ``phone``     :class:`SimPhone` (a :class:`~spare.phones.transport.PhoneTransport`) and :func:`build_sim_phones`
 """
 
-from ...protocol.jobs import check_page_texts  # re-export: the check page the simulated browser renders
 from .agent import AGENT_VERSION, Clock, SimAgent, SimAgentError, SystemClock, derive_serial
 from .keystore import KeyStoreError
 from .phone import SimPhone, SimPhoneError, SimPhoneTimeouts, build_sim_phones
-from .screen import SimScreen
+from .screen import PageFetch, PageLoadError, SimScreen, fetch_page
 
 __all__ = [
     "AGENT_VERSION",
     "Clock",
     "KeyStoreError",
+    "PageFetch",
+    "PageLoadError",
     "SimAgent",
     "SimAgentError",
     "SimPhone",
@@ -26,6 +27,6 @@ __all__ = [
     "SimScreen",
     "SystemClock",
     "build_sim_phones",
-    "check_page_texts",
     "derive_serial",
+    "fetch_page",
 ]

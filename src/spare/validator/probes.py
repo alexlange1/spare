@@ -13,9 +13,11 @@ order, until one answers:
 Outcome: ``OK`` (a valid signature), ``BAD_SIG`` (an answer that does not verify), ``TIMEOUT`` (a path reached the
 host or phone but no signature came back in time, or the phone answered without signing: ``NonceSigned`` without a
 signature on the link, ``DEVICE_REFUSED`` or ``ACTION_TIMEOUT`` from the relay), ``UNKNOWN`` (no path was reachable
-at all, e.g. the relay's ``DEVICE_LOST``: never counted, so a gateway outage costs miners nothing). Each probe is
-stored with its ledger period; at scoring time it counts only if the gateway's verified available set of that
-period shows the device admitted for some of it.
+at all, e.g. the relay's ``DEVICE_LOST``: never counted, so a gateway outage costs miners nothing). The relay waits
+:func:`relay_wait_s` for the phone before it answers ``ACTION_TIMEOUT``; the validator waits :data:`RELAY_MARGIN_S`
+longer, so a host that is connected to the gateway but stays silent is a ``TIMEOUT`` and only a relay that does not
+answer at all leaves the probe unreachable. Each probe is stored with its ledger period; at scoring time it counts
+only if the gateway's verified available set of that period shows the device admitted for some of it.
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ from .store import ProbeRow, ValidatorStore, VerdictRow
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONCURRENCY = 32
+RELAY_MIN_WAIT_S = 1.0  # the relay waits two probe timeouts for the phone, at least this long (gateway/relay.py)
+RELAY_MARGIN_S = 2.0  # the validator waits this much longer for the relay's answer
 # Relay answers that mean the phone was reached but gave no signature: a failed probe, like an unsigned answer on the
 # probe link. DEVICE_LOST (the host is not on the gateway hub) stays unreachable.
 RELAY_FAILED_PROBE = frozenset({ErrorCode.ACTION_TIMEOUT, ErrorCode.DEVICE_REFUSED})
@@ -87,6 +91,11 @@ async def active_devices(store: ValidatorStore, current_attest_period: int) -> d
 
 def wall_clock_ms() -> int:
     return int(time.time() * 1000)
+
+
+def relay_wait_s(probe_timeout_s: float) -> float:
+    """How long the gateway relay waits for a phone's nonce answer before it answers ``ACTION_TIMEOUT``."""
+    return max(RELAY_MIN_WAIT_S, 2 * probe_timeout_s)
 
 
 def ledger_period(period_ms: int, at_ms: int | None = None) -> int:
@@ -183,9 +192,10 @@ class Prober:
         if self._gateway is None:
             return _Reach.UNREACHABLE
         request = NonceRequest(device_pub=target.device_pub, nonce=nonce, validator_hotkey=self._validator_hotkey)
+        deadline_s = relay_wait_s(self._timeout_s) + RELAY_MARGIN_S  # the relay's own answer always comes first
         try:
-            async with asyncio.timeout(self._timeout_s * 2):
-                response = await self._gateway.relay_nonce(request)
+            async with asyncio.timeout(deadline_s):
+                response = await self._gateway.relay_nonce(request, timeout_s=deadline_s)
         except TimeoutError:
             return _Reach.UNREACHABLE
         except GatewayUnavailable as exc:  # DEVICE_REFUSED and ACTION_TIMEOUT: the phone failed the probe

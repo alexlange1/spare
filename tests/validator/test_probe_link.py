@@ -29,6 +29,7 @@ from spare.protocol.hub import (
 )
 from spare.protocol.renter import ErrorCode
 from spare.protocol.status import ProbeOutcome
+from spare.validator.hidden_jobs import JobTarget
 from spare.validator.probes import ProbeTarget, active_devices
 from spare.validator.service import ValidatorService
 
@@ -148,6 +149,17 @@ async def test_relay_refusal_fails_the_probe_and_a_lost_phone_is_unknown(world: 
     assert (lost.outcome, lost.path) == (ProbeOutcome.UNKNOWN.value, "none")
     world.gateway.relay_answer = None
     assert (await service.prober.probe(target)).outcome == ProbeOutcome.OK.value
+
+
+async def test_a_relay_that_does_not_answer_is_unknown(world: World, service: ValidatorService) -> None:
+    """NEW-1: the validator waits for the relay's own answer (its wait plus a margin); only a relay that gives none
+    at all leaves the probe unreachable, which never counts against the miner."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=10)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    world.gateway.relay_delay_s = 30.0
+    row = await service.prober.probe(await _target(service, world, miner, period))
+    assert (row.outcome, row.path) == (ProbeOutcome.UNKNOWN.value, "none")
 
 
 async def test_no_path_is_unknown(world: World, service: ValidatorService) -> None:
@@ -324,8 +336,12 @@ async def _squat_and_return(world: World, service: ValidatorService, url: str, v
     assert (row.outcome, row.path) == (ProbeOutcome.OK.value, "link") and squatter.sign_requests == 0
     verdict = (await active_devices(service.store, period))[pub]
     assert verdict.ok and verdict.miner_hotkey == victim.hotkey
-    expected = await service.hidden_jobs._expected(pub, verdict)  # noqa: SLF001
-    assert (expected.screen.width, expected.screen.height) == (1080, 2400)
+    assert await service.hidden_jobs.ensure_account()
+    (job,) = [t for t in await service.hidden_jobs.candidates() if t.device_pub == pub]
+    assert job.verdict == verdict
+    offer = job.offer.model_copy(update={"screen": ScreenInfo(width=720, height=1280, density_dpi=320)})
+    expected = await service.hidden_jobs._expected(JobTarget(offer, verdict))  # noqa: SLF001
+    assert (expected.screen.width, expected.screen.height) == (1080, 2400)  # the proven announcement wins
     await squatter.close()
     await host.close()
 
