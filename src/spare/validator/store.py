@@ -5,7 +5,8 @@ in-memory counters, so a restart (or a repeated scan) cannot double count:
 
 * ``meta``                    small key/value facts: the chain cursor, the scan floor, the block of the last read
                               of every hotkey's commitment, the gateway's first ledger period, this validator's
-                              first verified period, the ledger audits' sample key, the last published status;
+                              first verified period, the highest gamma count verified, the ledger audits' sample
+                              key, the last published status;
 * ``blocks``                  block timestamps the validator needed (chain time, never the local clock);
 * ``chain_snapshots``         emission facts and TAO/USD at pinned blocks;
 * ``scan_gaps``               block ranges the chain scan could not read (pruned state), until read again;
@@ -189,6 +190,7 @@ META_COMMITMENTS_POLLED = "commitments_polled"
 META_LEDGER_FROM = "ledger_from_period"
 META_FIRST_LEDGER_PERIOD = "first_ledger_period"
 META_FIRST_VERIFIED_PERIOD = "first_verified_period"
+META_GAMMA_HIGH_WATER = "gamma_high_water"  # "<period>:<cumulative gamma revenue>": the highest count verified
 META_SAMPLE_KEY = "audit_sample_key"
 META_LAST_STATUS = "last_status"
 META_SCHEMA_VERSION = "schema_version"
@@ -462,6 +464,27 @@ class ValidatorStore:
         await self._write("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
                           "CAST(MIN(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
                           (META_FIRST_VERIFIED_PERIOD, str(period)))
+
+    async def note_gamma_count(self, period: int, cum_uusd: int) -> None:
+        """Remember the cumulative gamma revenue of a verified header if it is the highest seen (the earliest period
+        that showed it): the count never goes back below it (:func:`spare.validator.runner.check_gamma_claims`)."""
+        async with self._lock:
+            db = self._conn()
+            async with db.execute("SELECT value FROM meta WHERE key = ?", (META_GAMMA_HIGH_WATER,)) as cursor:
+                row = await cursor.fetchone()
+            if row is not None and cum_uusd <= int(str(row[0]).split(":")[1]):
+                return
+            await db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
+                             "excluded.value", (META_GAMMA_HIGH_WATER, f"{period}:{cum_uusd}"))
+            await db.commit()
+
+    async def gamma_high_water(self) -> tuple[int, int] | None:
+        """``(period, cumulative gamma revenue)`` of the highest count noted, or None."""
+        value = await self.get_meta(META_GAMMA_HIGH_WATER)
+        if value is None:
+            return None
+        period, cum = value.split(":")
+        return int(period), int(cum)
 
     # ------------------------------------------------------------------ chain facts
 

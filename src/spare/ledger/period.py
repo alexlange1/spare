@@ -80,6 +80,8 @@ def _leaf_problems(leaves: Sequence[LedgerLeaf], period: int, period_ms: int) ->
             problems.append(f"lease leaf {key} ends outside its period")
         if leaf.kind is LeafKind.ADJUSTMENT and leaf.ref_period is not None and leaf.ref_period > leaf.period:
             problems.append(f"adjustment {key} corrects a later period")
+        if leaf.kind is LeafKind.ADJUSTMENT and leaf.rail is not Rail.CARD:
+            problems.append(f"adjustment {key} on rail {leaf.rail.value}: only card payments are refunded")
     return problems
 
 
@@ -130,8 +132,9 @@ class PeriodBuilder:
         period); this period's gamma revenue is added to it.
 
         Raises:
-            PeriodBuildError: the leaves or the header fields cannot form a valid period file (also any integer
-                outside +/-(2**53 - 1), which canonical JSON cannot encode).
+            PeriodBuildError: the leaves or the header fields cannot form a valid period file (an adjustment on a rail
+                other than card among them, or any integer outside +/-(2**53 - 1), which canonical JSON cannot
+                encode).
         """
         ordered = order_leaves(leaves)
         problems = _leaf_problems(ordered, period, self._period_ms)
@@ -251,7 +254,8 @@ def verify_period_file(
     3. ``UNCHAINED``: ``prev`` differs from ``expected_prev``;
     4. ``BAD_HEADER``: a field of the header is wrong on its own (period, ``period_ms`` or netuid other than
        expected, start/end not the period's bounds, ``up_ms`` longer than the period);
-    5. ``BAD_LEAF``: the served leaves are not the signed ones (order, leaf validity, root);
+    5. ``BAD_LEAF``: the served leaves are not the signed ones (order, leaf validity, root), or one is an adjustment
+       on a rail other than card (only card payments are refunded, so gamma revenue is never negative);
     6. ``BAD_HEADER``: the served leaves are the signed ones, but the header summarises them wrongly
        (``leaf_count``, or ``revenue_uusd`` not the net leaf amounts per rail, a missing rail counting as 0);
     7. else ``GOOD``.

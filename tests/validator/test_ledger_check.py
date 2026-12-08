@@ -25,7 +25,7 @@ from spare.validator.gateway_client import GatewayProtocolError, TrustDocument
 from spare.validator.ledger_check import allocation_choice, sample_leaves, verified_available
 from spare.validator.runner import ScoringWindow
 from spare.validator.service import ValidatorService
-from spare.validator.store import META_SAMPLE_KEY, ValidatorStore
+from spare.validator.store import META_FIRST_LEDGER_PERIOD, META_LEDGER_FROM, META_SAMPLE_KEY, ValidatorStore
 from tests.scoring.builders import hotkey, lease_leaf
 
 from .helpers import MOCK, World, announcement, device_pub_of, make_bundle
@@ -55,6 +55,22 @@ async def test_good_periods(world: World, service: ValidatorService) -> None:
     assert await service.store.available_checked(first) is True
     # nothing changes on a second round (idempotent)
     assert _own(world, await _check(world, service)) == verdicts
+
+
+async def test_a_restart_is_never_taken_for_the_first_ledger_period(world: World, service: ValidatorService) -> None:
+    """ECO2-1: a header with prev = zeros is the gateway's first period only when no file of the period before it is
+    stored; a restart in the middle of the ledger never becomes it, also for a validator that starts after the real
+    first period (a later zero-prev header would otherwise restart the gamma count unnoticed)."""
+    gw = world.gateway
+    restart = gw.first_period + 3
+    gw.restart_at.add(restart)
+    await service.store.set_meta(META_LEDGER_FROM, str(gw.first_period + 1))  # started after the real first period
+    await world.advance(12)
+    verdicts = await _check(world, service)
+    stored = await service.store.period_file(restart)
+    assert stored is not None and stored[2] == V.GOOD.value and verdicts[restart] is V.UNCHAINED  # a signed file
+    assert await service.store.meta_int(META_FIRST_LEDGER_PERIOD) is None
+    assert (await service.store.gamma_high_water() or (0, 0))[0] < restart
 
 
 async def test_missing_and_late_commitments(world: World, service: ValidatorService) -> None:

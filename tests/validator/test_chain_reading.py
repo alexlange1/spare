@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import httpx
 
-from spare.chain.keys import dev_bundle
+from spare.chain.keys import dev_bundle, keypair_from_dev_uri
 from spare.config import SimPhoneSpec
+from spare.crypto.canonical import hash_canonical
+from spare.ledger.period import PeriodBuilder
 from spare.protocol.common import ZERO_HASH
-from spare.protocol.ledger import PeriodHeader, Rail
-from spare.scoring import ScoringInputs
+from spare.protocol.ledger import AllocMode, LeafKind, LedgerLeaf, PeriodFile, PeriodHeader, Rail
+from spare.protocol.status import PeriodVerdict
+from spare.scoring import PeriodLedger, RailBurn, ScoringInputs
 from spare.validator.chainwatch import emission_stride
 from spare.validator.devicesets import device_runs
-from spare.validator.runner import GammaCheck, check_gamma_claims, device_records, realized_emission_rao
+from spare.validator.runner import (
+    GammaCheck,
+    ScoringWindow,
+    WeightRunner,
+    check_gamma_claims,
+    device_records,
+    realized_emission_rao,
+)
 from spare.validator.service import ValidatorService
-from spare.validator.store import SnapshotRow
+from spare.validator.store import META_FIRST_LEDGER_PERIOD, SnapshotRow, ValidatorStore
 
 from .helpers import MOCK, TAO, TAO_USD_UUSD, World, announcement, device_pub_of, make_bundle
 
@@ -54,9 +65,10 @@ async def test_card_burns_count_per_miner_and_only_from_the_buyback_coldkey(worl
     assert len(await service.store.buybacks(0, 10**9)) == 5
 
 
-async def _gamma_round(world: World, service: ValidatorService, *, spent_units: int) -> tuple[ScoringInputs, int]:
+async def _gamma_round(world: World, service: ValidatorService, *, spent_units: int
+                       ) -> tuple[ScoringInputs, int, ScoringWindow]:
     """A renter minted and spent gamma at the service hotkey long before the window; one gamma lease ends inside it.
-    Returns the window's inputs and the lease's amount."""
+    Returns the window's inputs, the lease's amount and the window."""
     chain, netuid = world.chain, world.netuid
     renter = dev_bundle("//Spare/Renter/Cold", "//Spare/Renter", MOCK)
     await chain.fund(renter.coldkey_ss58, 100 * TAO)
@@ -83,43 +95,99 @@ async def _gamma_round(world: World, service: ValidatorService, *, spent_units: 
     mints = [e for e in await service.store.buybacks(window.start_block, window.end_block) if e.kind == "gamma_mint"]
     assert mints == []  # no gamma was minted in the window
     inputs, _counted, _batches, _ignored = await service.runner.build_inputs(window)
-    return inputs, leaf["amount_uusd"]
+    return inputs, leaf["amount_uusd"], window
 
 
 async def test_gamma_spent_before_the_window_still_backs_its_revenue(world: World, service: ValidatorService) -> None:
     world.gateway.gamma_spent_cum_uusd = 2_000_000
-    inputs, amount = await _gamma_round(world, service, spent_units=2_000_000_000)
+    inputs, amount, _window = await _gamma_round(world, service, spent_units=2_000_000_000)
     assert [(b.rail, b.uusd) for b in inputs.burns if b.rail is Rail.GAMMA] == [(Rail.GAMMA, amount)]  # β = 1: s = 1
     assert not inputs.gateway_fraud
 
 
 async def test_gamma_claims_beyond_the_chain_are_fraud(world: World, service: ValidatorService) -> None:
     world.gateway.gamma_spent_cum_uusd = 3_000_000  # the chain shows only $2 spent at the service
-    inputs, _amount = await _gamma_round(world, service, spent_units=2_000_000_000)
+    inputs, _amount, _window = await _gamma_round(world, service, spent_units=2_000_000_000)
     assert inputs.gateway_fraud and not [b for b in inputs.burns if b.rail is Rail.GAMMA]
 
 
-def _header(period: int, *, gamma: int, cum: int, spent: int, first: bool = False) -> PeriodHeader:
-    return PeriodHeader(netuid=2, period=period, period_ms=1000, start_ms=period * 1000, end_ms=period * 1000 + 1000,
-                        leaf_count=0, root=ZERO_HASH, prev=ZERO_HASH if first else "ab" * 32,
-                        revenue_uusd={"gamma": gamma} if gamma else {}, up_ms=0, available_root=ZERO_HASH,
-                        available_count=0, gamma_spent_cum_uusd=spent, gamma_revenue_cum_uusd=cum,
-                        gateway_key="5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA")
+async def test_a_ledger_restarted_in_the_window_is_gamma_fraud(world: World, service: ValidatorService) -> None:
+    """ECO2-1 variant B: a header with prev = zeros after the gateway's first period restarts the cumulative gamma
+    count, so the spend counted before it could be claimed again. It is never taken for the ledger's first period, and
+    the gamma check treats it as fraud for every window that holds it."""
+    world.gateway.gamma_spent_cum_uusd = 2_000_000
+    restart = world.gateway.first_period + 9
+    world.gateway.restart_at.add(restart)
+    inputs, _amount, window = await _gamma_round(world, service, spent_units=2_000_000_000)
+    assert window.first_period - 1 <= restart <= window.last_period
+    assert inputs.gateway_fraud and not [b for b in inputs.burns if b.rail is Rail.GAMMA]
+    assert await service.store.meta_int(META_FIRST_LEDGER_PERIOD) != restart
+
+
+GATEWAY = "5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA"
+
+
+def _chain(start: int, *claims: tuple[int, int, int], genesis: int | None = None) -> dict[int, PeriodHeader]:
+    """Headers of periods ``start``.. with ``(gamma revenue, cumulative gamma revenue, gamma spent)`` each, every one
+    chained by hash to the one before it; ``genesis`` (if given) has prev = zeros, as the gateway's first header."""
+    headers: dict[int, PeriodHeader] = {}
+    for period, (gamma, cum, spent) in enumerate(claims, start):
+        before = headers.get(period - 1)
+        prev = ZERO_HASH if period == genesis else hash_canonical(before) if before is not None else "ab" * 32
+        headers[period] = PeriodHeader(
+            netuid=2, period=period, period_ms=1000, start_ms=period * 1000, end_ms=period * 1000 + 1000,
+            leaf_count=0, root=ZERO_HASH, prev=prev, revenue_uusd={"gamma": gamma} if gamma else {}, up_ms=0,
+            available_root=ZERO_HASH, available_count=0, gamma_spent_cum_uusd=spent, gamma_revenue_cum_uusd=cum,
+            gateway_key=GATEWAY)
+    return headers
+
+
+def _problems(headers: dict[int, PeriodHeader | None], spent: int | None = 150, first: int | None = 0) -> int:
+    return len(check_gamma_claims(headers, spent, first_ledger_period=first).problems)
 
 
 def test_gamma_claims_must_chain_and_stay_below_the_spend() -> None:
-    honest = [_header(9, gamma=0, cum=40, spent=100), _header(10, gamma=30, cum=70, spent=100),
-              _header(11, gamma=0, cum=70, spent=120)]
-    assert check_gamma_claims(honest, 150) == GammaCheck((), True)
-    assert check_gamma_claims([None, _header(10, gamma=30, cum=30, spent=30, first=True)], None).problems == ()
-    reset = [honest[0], _header(10, gamma=30, cum=30, spent=100), honest[2]]
-    assert len(check_gamma_claims(reset, 150).problems) == 2  # both links of the reset period break
-    assert check_gamma_claims([_header(10, gamma=30, cum=0, spent=30, first=True)], 30).problems
-    assert check_gamma_claims([*honest[:2], _header(11, gamma=0, cum=70, spent=60)], 150).problems  # revenue > spend
-    assert check_gamma_claims(honest, 119).problems  # the chain shows less spent than the header claims
-    gap = check_gamma_claims([honest[0], None, honest[2]], 150)
+    honest = _chain(9, (0, 40, 100), (30, 70, 100), (0, 70, 120))
+    assert check_gamma_claims(honest, 150, first_ledger_period=0) == GammaCheck((), True)
+    assert _problems({**honest, 10: honest[10].model_copy(update={"gamma_revenue_cum_uusd": 30})}) == 2  # a reset
+    assert _problems({**honest, 11: honest[11].model_copy(update={"gamma_spent_cum_uusd": 60})}) == 2  # > spend
+    assert _problems(honest, 119) == 1  # the chain shows less spent than the header claims
+    gap = check_gamma_claims({**honest, 10: None}, 150, first_ledger_period=0)
     assert gap == GammaCheck((), False)
-    assert check_gamma_claims([None, *honest[1:]], 150).complete is False  # the period before the window is missing
+    assert not check_gamma_claims({**honest, 9: None}, 150, first_ledger_period=0).complete  # the period before
+
+
+def test_a_gamma_count_starts_only_at_the_gateways_first_period() -> None:
+    """The first header (prev = zeros) counts only its own revenue; a later one with prev = zeros restarts the count
+    and is fraud (ECO2-1 variant B), also when the validator never saw the real first period."""
+    first = _chain(10, (30, 30, 30), (0, 30, 40), genesis=10)
+    assert check_gamma_claims({9: None, **first}, None, first_ledger_period=10) == GammaCheck((), True)
+    assert _problems({9: None, **first}, None, first=10) == 0
+    assert _problems({9: None, **first}, None, first=5) == 1  # the ledger started at 5: this is a restart
+    assert _problems({9: None, **first}, None, first=None) == 1
+    assert _problems({9: _chain(9, (0, 0, 30))[9], **first}, None, first=10) == 1  # a header before the "first"
+    assert _problems({9: None, **_chain(10, (30, 0, 30), (0, 0, 40), genesis=10)}, None, first=10) == 1
+
+
+def test_gamma_revenue_is_never_negative_and_the_chain_is_checked_by_hash() -> None:
+    """ECO2-1 variant A: a gamma 'refund' lowers the count so the next period can claim the same spend again. Gamma
+    has no refunds, so negative gamma revenue is fraud, whatever the spend says; so is a link that does not chain by
+    hash, a spend that goes down, or any header claiming more than its own spend."""
+    lease, refund = 1_800_000, -1_800_000
+    alternating = _chain(9, (lease, lease, lease), (refund, 0, lease), (lease, lease, lease), (refund, 0, lease))
+    assert _problems(alternating, lease) == 2
+    assert _problems(_chain(9, (lease, lease, 0), (refund, 0, 0), (lease, lease, 0), (refund, 0, 0)), None) == 4
+    unchained = {**alternating, 10: alternating[10].model_copy(update={"prev": "cd" * 32})}
+    assert any("does not chain" in p for p in check_gamma_claims(unchained, lease, first_ledger_period=0).problems)
+    assert _problems(_chain(9, (0, 0, 50), (0, 0, 40))) == 1  # the spend went down
+    assert _problems(_chain(9, (40, 40, 30), (0, 40, 50))) == 1  # an earlier header claimed more than its spend
+
+
+def test_the_gamma_burn_never_exceeds_the_count_growth() -> None:
+    """Even when every check holds, the window's gamma burn is at most what the cumulative count grew by."""
+    headers = _chain(9, (0, 40, 100), (30, 70, 100), (0, 70, 120))
+    assert check_gamma_claims(headers, 150, first_ledger_period=0).problems == ()
+    assert headers[11].gamma_revenue_cum_uusd - headers[9].gamma_revenue_cum_uusd == 30
 
 
 async def test_device_set_commitments_resolve_and_build_runs(world: World, service: ValidatorService) -> None:
@@ -190,3 +258,73 @@ def test_emission_is_integrated_piecewise() -> None:
     assert realized_emission_rao([SnapshotRow(0, 0, 5, price, None)], 0, 10) == 0
     # no snapshot at the start: the earliest one holds from the start
     assert realized_emission_rao(snaps[1:], 50, 150) == 100 * 200
+
+
+# ---------------------------------------------------------------------------------------------- ECO2-1 variant B
+
+
+_PERIOD_MS = 3_600_000
+_P0 = 500_000  # the gateway's first ledger period
+_LEASE_MS = 3_599_999
+_SPEND = _LEASE_MS * 30_000 // 60_000  # one hour of gamma, really spent at the service hotkey once
+
+
+def _gamma_ledger(lease_periods: set[int], restart: int, until: int) -> list[PeriodFile]:
+    """Periods ``_P0..until``, each with one hour-long gamma lease in ``lease_periods``; ``restart`` starts the hash
+    chain and the gamma count over (prev = zeros). Every header claims the one real spend."""
+    builder = PeriodBuilder(netuid=2, period_ms=_PERIOD_MS, signer=keypair_from_dev_uri("//Spare/Gateway", MOCK))
+    files: list[PeriodFile] = []
+    for period in range(_P0, until + 1):
+        start = period * _PERIOD_MS
+        leaves = [LedgerLeaf(
+            kind=LeafKind.LEASE, lease_id=f"ls_{period:024x}", period=period, miner_hotkey=GATEWAY,
+            device_pub="aa" * 32, renter="bb" * 32, rail=Rail.GAMMA, payment_ref="cc" * 32, price_uusd_per_min=30_000,
+            billed_ms=_LEASE_MS, amount_uusd=_SPEND, demand_class="pixel-8a", start_ms=start, end_ms=start + _LEASE_MS,
+            receipts_root="dd" * 32, receipt_count=3, gateway_nonce="ee" * 32, alloc=AllocMode.DEVICE,
+            candidate_count=1, candidates_root="ff" * 32)] if period in lease_periods else []
+        before = None if period in (_P0, restart) else files[-1]
+        files.append(builder.build(period, leaves, ZERO_HASH if before is None else before.header_hash,
+                                   up_ms=_PERIOD_MS, gamma_spent_cum_uusd=_SPEND,
+                                   prev_gamma_revenue_cum_uusd=0 if before is None else
+                                   before.header.gamma_revenue_cum_uusd))
+    return files
+
+
+async def _gamma_burn_of(store: ValidatorStore, files: list[PeriodFile], first: int, last: int
+                         ) -> tuple[RailBurn | None, bool]:
+    """The runner's gamma burn for the window ``[first, last]``, all its periods GOOD."""
+
+    class Chain:
+        async def gamma_spends(self, netuid: int, service: str, block: int) -> dict[str, int]:
+            return {"renter": _SPEND * 1_000}
+
+    by_period = {pf.header.period: pf for pf in files}
+    periods = tuple(PeriodLedger(p, PeriodVerdict.GOOD, tuple(by_period[p].leaves), by_period[p].header.revenue_uusd)
+                    for p in range(first, last + 1))
+    runner = WeightRunner(store, Chain(), None, settings=MOCK, signer=None,  # type: ignore[arg-type]
+                          buyback_coldkey=lambda: None)
+    window = ScoringWindow(first_period=first, last_period=last, start_block=0, end_block=10**6,
+                           start_ms=first * _PERIOD_MS, end_ms=(last + 3) * _PERIOD_MS, current_attest_period=10)
+    return await runner._gamma_burn(window, periods, TAO_USD_UUSD, GATEWAY)  # noqa: SLF001
+
+
+async def test_a_spend_is_never_claimed_twice_after_a_restart(tmp_path: Path) -> None:
+    """ECO2-1 variant B, after the restart left the window: the one real spend was claimed at the gateway's first
+    period; the gateway starts its count over and, once the restart is out of the window, claims the same spend
+    again. Inside the window everything chains, but this validator verified the earlier, higher count: fraud, no
+    gamma burn. A window that holds the restart is fraud by the restart itself."""
+    restart, reclaim = _P0 + 25, _P0 + 30
+    files = _gamma_ledger({_P0, reclaim}, restart, _P0 + 50)
+    store = ValidatorStore(tmp_path / "validator.sqlite3")
+    await store.open()
+    try:
+        await store.set_meta(META_FIRST_LEDGER_PERIOD, str(_P0))
+        for pf in files:
+            await store.put_period_file(pf.header.period, pf.header_hash, pf.model_dump_json(), "good", 0)
+            await store.note_gamma_count(pf.header.period, pf.header.gamma_revenue_cum_uusd)
+        assert await store.gamma_high_water() == (_P0, _SPEND)
+        assert await _gamma_burn_of(store, files, _P0 + 24, _P0 + 47) == (None, True)  # holds the restart
+        burn, fraud = await _gamma_burn_of(store, files, _P0 + 27, _P0 + 50)
+        assert fraud and burn is None, "the same spend is claimed again"
+    finally:
+        await store.close()

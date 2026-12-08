@@ -263,9 +263,11 @@ class LedgerChecker:
                 logger.warning("period file rejected: %s", "; ".join(check.problems)[:300],
                                extra={"event": "period_file_rejected", "period": period, "reason": verdict.value})
         if verdict is PeriodVerdict.GOOD:
-            if pf.header.prev == ZERO_HASH and await self._store.get_meta(META_FIRST_LEDGER_PERIOD) is None:
+            if pf.header.prev == ZERO_HASH and await self._store.get_meta(META_FIRST_LEDGER_PERIOD) is None \
+                    and await self._store.period_file(period - 1) is None:  # a restart mid-ledger is no genesis
                 await self._store.set_meta(META_FIRST_LEDGER_PERIOD, str(period))
             await self._store.note_verified_period(period)
+            await self._store.note_gamma_count(period, pf.header.gamma_revenue_cum_uusd)
             await self._check_available(period, pf)
 
     async def _check_available(self, period: int, pf: PeriodFile) -> None:

@@ -142,10 +142,11 @@ def test_headers_chain_by_prev(builder: PeriodBuilder) -> None:
 
 def test_explicit_revenue_and_adjustments(builder: PeriodBuilder) -> None:
     leaves = leaves_for_period(2)
-    adj = build_adjustment_leaf(leaves[0], period=P, adj_seq=1, amount_uusd=-10)
-    pf = builder.build(P, [*leaves, adj], ZERO_HASH)
+    card = leaves[0].model_copy(update={"rail": Rail.CARD})
+    adj = build_adjustment_leaf(card, period=P, adj_seq=1, amount_uusd=-10)
+    pf = builder.build(P, [card, leaves[1], adj], ZERO_HASH)
     assert pf.leaves[pf.leaves.index(adj) - 1].lease_id == adj.lease_id  # adjustment right after its lease
-    assert pf.header.revenue_uusd == {"fake": sum(lf.amount_uusd for lf in leaves) - 10}
+    assert pf.header.revenue_uusd == {"card": card.amount_uusd - 10, "fake": leaves[1].amount_uusd}
     total = sum(lf.amount_uusd for lf in leaves)
     explicit = builder.build(P, leaves, ZERO_HASH, revenue_uusd={Rail.FAKE: total, Rail.CARD: 0})
     verdict, check = verify_period_file(explicit, GATEWAY.ss58_address)
@@ -209,6 +210,23 @@ def test_builder_refuses_bad_leaves(builder: PeriodBuilder) -> None:
         builder.build(P, leaves, "not-a-hash")
     with pytest.raises(PeriodBuildError):
         PeriodBuilder(netuid=NETUID, period_ms=0, signer=GATEWAY)
+
+
+@pytest.mark.parametrize("rail", [Rail.GAMMA, Rail.FAKE])
+def test_adjustments_exist_only_on_the_card_rail(builder: PeriodBuilder, rail: Rail) -> None:
+    """ECO2-1 (lead decision M): only card payments are refunded. An adjustment on another rail would let gamma revenue
+    go negative and the cumulative gamma count claim the same spend again, so the gateway refuses to build it and
+    validators find it BAD_LEAF."""
+    lease = leaves_for_period(1)[0].model_copy(update={"rail": rail})
+    refund = build_adjustment_leaf(lease, period=P, adj_seq=1, amount_uusd=-lease.amount_uusd)
+    with pytest.raises(PeriodBuildError, match=f"adjustment .* on rail {rail.value}"):
+        builder.build(P, [lease, refund], ZERO_HASH)
+    clean = builder.build(P, [lease], ZERO_HASH)  # signed in by a gateway that skips the check
+    forged = resign(clean.model_copy(update={"leaves": order_leaves([lease, refund])}), leaf_count=2,
+                    root=leaves_root([lease, refund]), revenue_uusd=revenue_by_rail([lease, refund]))
+    verdict, check = verify_period_file(forged, GATEWAY.ss58_address)
+    assert verdict is PeriodVerdict.BAD_LEAF and check.root_ok and not check.leaves_ok
+    assert any("only card payments are refunded" in problem for problem in check.problems)
 
 
 def test_builder_refuses_lease_leaf_ending_in_another_period() -> None:

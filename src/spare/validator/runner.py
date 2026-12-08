@@ -15,10 +15,12 @@ keybox mints any number of phones); the status document lists the batch keys wit
 Burns: card burns are attributed to miners, one :class:`~spare.scoring.RailBurn` per hotkey that the window's
 ``AddStakeBurn`` s by the published buyback coldkey name. Gamma is pooled: every gamma unit a renter spent at the
 gateway's service hotkey was burned when it was minted, so the window's gamma revenue counts as burned at β, provided
-the gateway's cumulative gamma claims hold (:func:`check_gamma_claims`): the headers' ``gamma_revenue_cum_uusd`` chain
-from the period before the window to its end, never exceed the gamma the linked renters spent
+the gateway's cumulative gamma claims hold (:func:`check_gamma_claims`): from the period before the window to its end
+the headers form one hash chain whose ``gamma_revenue_cum_uusd`` only grows by each period's gamma revenue (never
+negative, restarted only at the gateway's first ledger period) and never exceeds the gamma the linked renters spent
 (``gamma_spent_cum_uusd``), which never exceeds what the chain shows spent at the service at the window-end block. A
-broken claim is gateway fraud for the window; a missing file leaves the gamma claims unchecked and unpaid.
+broken claim is gateway fraud for the window; a missing file leaves the gamma claims unchecked and unpaid. The gamma
+burn never exceeds what the count grew by over the window.
 
 Refunds: an adjustment leaf counts only if it checks out against the card lease index
 (:mod:`spare.validator.adjustments`); the others are left out of the window's leaves and counted by reason in the
@@ -34,13 +36,14 @@ import logging
 import math
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 
 from ..chain.adapter import ChainAdapter, ChainError, MetagraphView, StateUnavailable
 from ..chain.keys import KeyBundle
 from ..config import Settings
+from ..crypto.canonical import hash_canonical
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO, ZERO_HASH
 from ..protocol.ledger import DemandStat, LeafKind, PeriodFile, PeriodHeader, Rail
@@ -62,6 +65,7 @@ from .adjustments import IgnoredAdjustment, card_floor, check_adjustments, lease
 from .chainwatch import block_timestamp, emission_stride, last_block_at_or_before, store_snapshot
 from .devicesets import DeviceSetResolver
 from .store import (
+    META_FIRST_LEDGER_PERIOD,
     META_FIRST_VERIFIED_PERIOD,
     META_LAST_STATUS,
     JobOutcome,
@@ -105,31 +109,54 @@ class GammaCheck:
     complete: bool
 
 
-def check_gamma_claims(headers: Sequence[PeriodHeader | None], spent_uusd: int | None) -> GammaCheck:
+def check_gamma_claims(headers: Mapping[int, PeriodHeader | None], spent_uusd: int | None, *,
+                       first_ledger_period: int | None, high_water: tuple[int, int] | None = None) -> GammaCheck:
     """Check the gateway's cumulative gamma claims over ``headers``: the verified headers of the period before the
-    window up to the window's last period, in order (None where no verified file exists).
+    window up to the window's last period, by period (None where no verified file exists).
 
-    Every header's ``gamma_revenue_cum_uusd`` must be the previous header's plus its own ``revenue_uusd["gamma"]``
-    (the gateway's first header, ``prev`` = zeros, just its own; periods before it are ignored). The last header's
-    cumulative revenue may not exceed its ``gamma_spent_cum_uusd``, nor that ``spent_uusd``, the gamma the chain
-    shows spent at the service hotkey (None: not read, because the header claims no spend).
+    The headers must be one hash chain carrying one count (lead decision M): gamma revenue is never negative (gamma
+    has no refunds, so a lower count could claim the same spend again); each header's ``prev`` is the hash of the one
+    before it, its ``gamma_revenue_cum_uusd`` that one's plus its own ``revenue_uusd["gamma"]`` and its
+    ``gamma_spent_cum_uusd`` never below that one's. ``prev`` = zeros starts the count (the cumulative revenue is then
+    its own) only at the gateway's first ledger period ``first_ledger_period``, with no header before it; anywhere
+    else the count restarted, so a gateway ledger reset is gamma fraud for every window that holds it. Every header's
+    cumulative revenue stays within its own ``gamma_spent_cum_uusd``, and the last one's spend within ``spent_uusd``,
+    the gamma the chain shows spent at the service hotkey (None: not read, because the header claims no spend). The
+    count never falls below ``high_water``, the highest count this validator verified, at its period: a count that
+    restarted before the window would otherwise claim the spend counted before the restart again. A missing header
+    leaves its links unchecked (``complete`` False), unless its period is before the gateway's first ledger period.
     """
-    genesis = next((i for i, h in enumerate(headers) if h is not None and h.prev == ZERO_HASH), 0)
-    chain = list(headers[genesis:])
     problems: list[str] = []
-    first = chain[0] if chain else None
-    if first is not None and first.prev == ZERO_HASH and first.gamma_revenue_cum_uusd != _gamma(first):
-        problems.append(f"period {first.period}: the first cumulative gamma revenue is not its own")
-    for before, after in zip(chain, chain[1:], strict=False):
-        if before is not None and after is not None \
-                and after.gamma_revenue_cum_uusd != before.gamma_revenue_cum_uusd + _gamma(after):
-            problems.append(f"period {after.period}: cumulative gamma revenue does not follow period {before.period}")
-    last = next((h for h in reversed(chain) if h is not None), None)
-    if last is not None and last.gamma_revenue_cum_uusd > last.gamma_spent_cum_uusd:
-        problems.append(f"period {last.period}: more gamma revenue claimed than the linked renters spent")
+    for header in headers.values():
+        if header is None:
+            continue
+        if _gamma(header) < 0:
+            problems.append(f"period {header.period}: negative gamma revenue")
+        if header.prev == ZERO_HASH and (header.period != first_ledger_period
+                                         or headers.get(header.period - 1) is not None):
+            problems.append(f"period {header.period}: the gamma count restarts after the gateway's first period")
+        elif header.prev == ZERO_HASH and header.gamma_revenue_cum_uusd != _gamma(header):
+            problems.append(f"period {header.period}: the first cumulative gamma revenue is not its own")
+        if header.gamma_revenue_cum_uusd > header.gamma_spent_cum_uusd:
+            problems.append(f"period {header.period}: more gamma revenue claimed than the linked renters spent")
+        if high_water is not None and header.period > high_water[0] and header.gamma_revenue_cum_uusd < high_water[1]:
+            problems.append(f"period {header.period}: the gamma count is below the count of period {high_water[0]}")
+    for period in sorted(headers)[1:]:
+        before, after = headers[period - 1], headers[period]
+        if before is None or after is None or after.prev == ZERO_HASH:
+            continue
+        if after.prev != hash_canonical(before):
+            problems.append(f"period {period}: the header does not chain to period {period - 1}")
+        elif after.gamma_revenue_cum_uusd != before.gamma_revenue_cum_uusd + _gamma(after):
+            problems.append(f"period {period}: cumulative gamma revenue does not follow period {period - 1}")
+        if after.gamma_spent_cum_uusd < before.gamma_spent_cum_uusd:
+            problems.append(f"period {period}: the gamma spent went down")
+    last = next((headers[p] for p in sorted(headers, reverse=True) if headers[p] is not None), None)
     if last is not None and spent_uusd is not None and last.gamma_spent_cum_uusd > spent_uusd:
         problems.append(f"period {last.period}: more gamma spent claimed than the chain shows at the service")
-    return GammaCheck(tuple(problems), all(h is not None for h in chain))
+    complete = all(header is not None or (first_ledger_period is not None and period < first_ledger_period)
+                   for period, header in headers.items())
+    return GammaCheck(tuple(problems), complete)
 
 
 def _gamma(header: PeriodHeader) -> int:
@@ -426,19 +453,22 @@ class WeightRunner:
                           service_hotkey: str) -> tuple[RailBurn | None, bool]:
         """The window's gamma revenue as burned at β if the gateway's cumulative gamma claims hold; True with it if
         they prove fraud."""
-        headers = [await self._verified_header(p) for p in range(window.first_period - 1, window.last_period + 1)]
-        last = next((h for h in reversed(headers) if h is not None), None)
+        headers = {p: await self._verified_header(p) for p in range(window.first_period - 1, window.last_period + 1)}
+        last = next((headers[p] for p in sorted(headers, reverse=True) if headers[p] is not None), None)
         spent = None
         if last is not None and last.gamma_spent_cum_uusd > 0:
             spends = await self._chain.gamma_spends(self._settings.netuid, service_hotkey, window.end_block)
             spent = sum(spends.values()) // GAMMA_UNITS_PER_UUSD
-        check = check_gamma_claims(headers, spent)
+        check = check_gamma_claims(headers, spent,
+                                   first_ledger_period=await self._store.meta_int(META_FIRST_LEDGER_PERIOD),
+                                   high_water=await self._store.gamma_high_water())
         if check.problems:
             GAMMA_CLAIMS.inc(result="fraud")
             logger.warning("gateway gamma claims do not hold: %s", "; ".join(check.problems)[:300],
                            extra={"event": "gamma_claims_fraud", "period": window.last_period})
             return None, True
-        claimed = sum(p.revenue_uusd.get(Rail.GAMMA.value, 0) for p in periods if p.verdict is PeriodVerdict.GOOD)
+        claimed = sum(_gamma(header) for p in periods
+                      if p.verdict is PeriodVerdict.GOOD and (header := headers.get(p.period)) is not None)
         if not check.complete:
             GAMMA_CLAIMS.inc(result="unchecked")
             if claimed:
@@ -446,6 +476,9 @@ class WeightRunner:
                             extra={"event": "gamma_claims_unchecked", "period": window.last_period})
             return None, False
         GAMMA_CLAIMS.inc(result="ok")
+        if last is not None:  # never more than the count grew over the window
+            before = headers[window.first_period - 1]
+            claimed = min(claimed, last.gamma_revenue_cum_uusd - (before.gamma_revenue_cum_uusd if before else 0))
         if claimed <= 0:
             return None, False
         uusd = math.ceil(to_fraction(self._settings.economics.rails[Rail.GAMMA.value].beta) * claimed)

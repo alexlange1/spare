@@ -3,7 +3,8 @@
 Encoding rules (validators must reproduce roots byte for byte):
 
 * ``leaf.period = end_ms // period_ms`` (gateway clock) for lease leaves; adjustments carry the period in
-  which they were created and point at the corrected lease with ``ref_period``.
+  which they were created and point at the corrected lease with ``ref_period``. Adjustments (refunds) exist only on
+  the card rail: one on any other rail makes its period ``BAD_LEAF``, so gamma revenue is never negative.
 * Leaves of a period are ordered by :func:`leaf_sort_key` and Merkle-rooted (RFC 6962) over
   ``canonical(leaf)``.
 * ``receipts_root`` = RFC 6962 root over ``canonical(Receipt)`` in seq order.
