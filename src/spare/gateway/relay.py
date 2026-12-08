@@ -4,12 +4,13 @@ Both routes need btauth with the owner hotkey as receiver; the caller must hold 
 subnet (refreshed metagraph) or be listed in ``GatewayConfig.validator_hotkeys``. Bundles and nonce answers
 are self-authenticating, so the gateway can only withhold them, never forge them.
 
-``POST /v1/relay/nonce`` answers ``DEVICE_LOST`` (410) only when the phone's host is not connected (or drops the
-socket before answering), ``DEVICE_REFUSED`` (502) when the phone was reached but refused or failed to sign, and
-``ACTION_TIMEOUT`` (504) when no answer came in time. Validators count a refusal as a failed probe and a lost phone
-as unreachable. A validator gets one relayed nonce per phone at a time and at most
-:data:`~spare.protocol.hub.NONCES_PER_PROBE_INTERVAL` per probe interval; beyond that ``RATE_LIMITED`` (429), so
-one permit holder cannot flood a phone's host through the gateway.
+``POST /v1/relay/nonce`` answers ``DEVICE_LOST`` (410) only when the phone's host is not connected when asked (or the
+gateway is shutting down), ``DEVICE_REFUSED`` (502) when the phone was reached but refused or failed to sign, and
+``ACTION_TIMEOUT`` (504) when no answer came in time or the host's socket went away after it had the nonce
+(:class:`~spare.gateway.hub.HostDropped`: dropping the socket is no way out of a probe). Validators count a refusal
+and a timeout as a failed probe and a lost phone as unreachable. A validator gets one relayed nonce per phone at a
+time and at most :data:`~spare.protocol.hub.NONCES_PER_PROBE_INTERVAL` per probe interval; beyond that
+``RATE_LIMITED`` (429), so one permit holder cannot flood a phone's host through the gateway.
 """
 
 import logging
@@ -24,7 +25,7 @@ from ..protocol.attest import AttestationBundle, NonceRequest, NonceResponse
 from ..protocol.hub import NONCES_PER_PROBE_INTERVAL
 from ..protocol.renter import ErrorCode
 from .errors import ApiError
-from .hub import HostGone, Hub
+from .hub import HostDropped, HostGone, Hub
 from .registry import Registry
 
 log = logging.getLogger(__name__)
@@ -55,6 +56,8 @@ def relay_router(*, owner_hotkey: str, registry: Registry, hub: Hub, allowed: Ca
         relaying.add(key)
         try:
             answer = await hub.request_nonce(request.device_pub, request.nonce, request.validator_hotkey, wait_s)
+        except HostDropped:
+            raise ApiError(ErrorCode.ACTION_TIMEOUT, "the phone's host dropped its socket without an answer") from None
         except HostGone:
             raise ApiError(ErrorCode.DEVICE_LOST, "the phone is not connected to the gateway") from None
         except TimeoutError:

@@ -15,9 +15,11 @@ host or phone but no signature came back in time, or the phone answered without 
 signature on the link, a link the host closed or replaced while the nonce was pending, ``DEVICE_REFUSED`` or
 ``ACTION_TIMEOUT`` from the relay, a public endpoint that answers too slowly or with more than a nonce answer),
 ``UNKNOWN`` (no path was reachable at all, e.g. the relay's ``DEVICE_LOST``: never counted, so a gateway outage costs
-miners nothing). The relay waits :func:`relay_wait_s` for the phone before it answers ``ACTION_TIMEOUT``; the
-validator waits :data:`RELAY_MARGIN_S` longer, so a host that is connected to the gateway but stays silent is a
-``TIMEOUT`` and only a relay that does not answer at all leaves the probe unreachable. Each probe is stored with its
+miners nothing). The relay waits :func:`relay_wait_s` for the phone before it answers ``ACTION_TIMEOUT``, and answers
+it at once when the host's hub socket goes away with the nonce pending (``DEVICE_LOST`` only for a host that was not
+connected when asked, or a gateway that is shutting down); the validator waits :data:`RELAY_MARGIN_S` longer, so a
+host that is connected to the gateway but stays silent, or drops its socket on the nonce, is a ``TIMEOUT`` and only a
+relay that does not answer at all leaves the probe unreachable. Each probe is stored with its
 ledger period; at scoring time it counts only if the gateway's verified available set of that period shows the
 device admitted for some of it.
 
@@ -58,7 +60,8 @@ DEFAULT_CONCURRENCY = 32
 RELAY_MIN_WAIT_S = 1.0  # the relay waits two probe timeouts for the phone, at least this long (gateway/relay.py)
 RELAY_MARGIN_S = 2.0  # the validator waits this much longer for the relay's answer
 # Relay answers that mean the phone was reached but gave no signature: a failed probe, like an unsigned answer on the
-# probe link. DEVICE_LOST (the host is not on the gateway hub) stays unreachable.
+# probe link (ACTION_TIMEOUT also when the host dropped its hub socket on the nonce). DEVICE_LOST (the host was not on
+# the gateway hub when asked) stays unreachable.
 RELAY_FAILED_PROBE = frozenset({ErrorCode.ACTION_TIMEOUT, ErrorCode.DEVICE_REFUSED})
 MAX_PUBLIC_ANSWER_BYTES = 4096  # a nonce answer is a few hundred bytes: the prober never reads more of a public one
 DEADLINE_MARGIN_S = 3.0  # what a whole probe may take beyond the deadlines of its paths
@@ -239,7 +242,7 @@ class Prober:
         except GatewayUnavailable as exc:  # DEVICE_REFUSED and ACTION_TIMEOUT: the phone failed the probe
             return _Reach.TIMEOUT if exc.code in RELAY_FAILED_PROBE else _Reach.UNREACHABLE
         except GatewayRequestError:
-            return _Reach.UNREACHABLE  # DEVICE_LOST: the host is not on the gateway hub either
+            return _Reach.UNREACHABLE  # DEVICE_LOST: the host was not on the gateway hub either
         except Exception as exc:  # a malformed relay answer is the gateway's fault, never the miner's
             logger.info("relay nonce failed: %s", type(exc).__name__, extra={"device_pub": target.device_pub})
             return _Reach.UNREACHABLE

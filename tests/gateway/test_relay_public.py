@@ -87,6 +87,60 @@ async def test_relay_tells_a_refusing_phone_from_a_lost_host(env: Env) -> None:
     assert lost.status_code == 410 and lost.json()["error"] == "device_lost"
 
 
+async def _pending_relayed_nonce(env: Env, host: Any, pub: str) -> asyncio.Task[httpx.Response]:
+    """Relay a validator nonce the phone never answers; returns once the host has the ``SignNonce``."""
+    await env.chain.add_stake(env.netuid, env.validator, 10 * RAO_PER_TAO)
+    validator = signed(env, env.validator)
+    await until(lambda: _status(validator, "/v1/relay/bundles", 200), within=8)
+    sim = host.phone(pub)
+    original = sim.sign_nonce
+    asked = asyncio.Event()
+
+    async def silent_for_validators(nonce: str, requester: str) -> Any:
+        if requester == env.validator.hotkey_ss58:  # the gateway's own liveness nonces are still signed
+            asked.set()
+            await asyncio.Event().wait()
+        return await original(nonce, requester)
+
+    sim.sign_nonce = silent_for_validators
+    body = {"device_pub": pub, "validator_hotkey": env.validator.hotkey_ss58, "nonce": secrets.token_hex(32)}
+    pending = asyncio.create_task(validator.post("/v1/relay/nonce", json=body))
+    await asyncio.wait_for(asked.wait(), 5)
+    return pending
+
+
+async def test_dropping_the_hub_socket_on_a_pending_relayed_nonce_is_a_failed_probe(env: Env) -> None:
+    """VAL3-1: a host whose phone cannot answer a relayed nonce dropped its hub socket and was answered
+    ``device_lost``, which validators count as unreachable (UNKNOWN, never counted). It had the nonce: the answer is
+    ``action_timeout``, a failed probe, as if it had stayed connected and silent."""
+    a, _b = await standard_hosts(env)
+    pending = await _pending_relayed_nonce(env, a, a.device_pubs[0])
+    await a.drop()
+    answer = await asyncio.wait_for(pending, 10)
+    assert answer.status_code == 504 and answer.json()["error"] == "action_timeout"
+
+
+async def test_a_replaced_hub_socket_fails_its_pending_relayed_nonce_too(env: Env) -> None:
+    a, _b = await standard_hosts(env)
+    pending = await _pending_relayed_nonce(env, a, a.device_pubs[0])
+    old = env.gw.hub.connection(a.hotkey)
+    assert old is not None
+    await a.connect()  # a second socket of the same hotkey replaces the first
+    await until(lambda: old.detached)
+    answer = await asyncio.wait_for(pending, 10)
+    assert answer.status_code == 504 and answer.json()["error"] == "action_timeout"
+
+
+async def test_a_gateway_shutdown_leaves_a_pending_relayed_nonce_device_lost(env: Env) -> None:
+    """The gateway closing the socket itself is not the host's doing: the probe stays unreachable."""
+    a, _b = await standard_hosts(env)
+    pending = await _pending_relayed_nonce(env, a, a.device_pubs[0])
+    env.gw.leases.begin_shutdown()
+    await env.gw.hub.close_all()
+    answer = await asyncio.wait_for(pending, 10)
+    assert answer.status_code == 410 and answer.json()["error"] == "device_lost"
+
+
 async def test_stats_trust_and_ops(env: Env) -> None:
     await standard_hosts(env)
     _key, client = await env.renter()
