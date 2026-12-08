@@ -121,6 +121,13 @@ The test profile (2 s periods, 0.5 s grace and end-receipt timeout, 1.4 s commit
 overrides written into the env files (`scripts/devnet.py: TEST_TIMING`): attestation periods of 200 blocks of 0.1 s
 (20 s instead of 4 s, so bundles do not churn while the processes start) and probes every 2 s with a 1.5 s timeout.
 
+The test plan feeds $400 per TAO, so a buyback burn needs about $1 of revenue per miner (the chain's 0.002 TAO
+minimum at β 0.8): short demo rentals only carry over (`buyback_planned` with `count` 0, `buybacks_rao` 0 in the
+validators' status). To see per-miner burns on the fake chain, lower its price while it runs
+(`RemoteFakeChain("http://127.0.0.1:8790").set_tao_usd(2_000_000)`, as the demo profile feeds); the next buyback
+run then burns for every miner owed $0.004 or more, with `hotkey_ss58` = the miner. The 5-period window of the test
+profile moves past a burn within 10 s, so read `buybacks_rao` right after it.
+
 ## Localnet demo
 
 ```sh
@@ -135,45 +142,49 @@ of 0.25 s blocks, buybacks every 5 periods, weights every 120 blocks, TAO/USD fe
 revenue already reach the chain's 0.002 TAO minimum stake):
 
 * Attestation period 0 anchors at block 1 (`spare.protocol.attest.anchor_block`), because the genesis block has no
-  timestamp to check `K_ser` against, so phones should be admitted from the start on a fresh container too (tested
-  on the fake chain; the localnet run below predates the change: period 0 then anchored at block 0, its bundles
-  failed with `bad_chain` and the phones were only admitted from block 1200 on).
+  timestamp to check `K_ser` against, so the phones are admitted within seconds on a fresh container (before the
+  change, period 0 anchored at block 0, its bundles failed with `bad_chain` and phones waited for block 1200).
 * The miners get both validators as static probe links (`SPARE_MINER__VALIDATORS` in their env files): subtensor
   refuses loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
 * Periods before the gateway's first period are reported `unchained` by the validators (there is no file for them).
 * Hidden jobs open the check page under `<validator public_url>/c` (`ValidatorConfig.challenge_base_url` unset);
   simulated phones render it offline.
 
-### Observed on subtensor-localnet:v498 (8 Dec 2026, demo profile, ~12 minutes)
+### Observed on subtensor-localnet:v498 (8 Dec 2026, contract v1.2, demo profile, 18 minutes)
 
-Fresh container, `local_stack --network local --profile demo --reset`, three demo-renter runs (REST and MCP,
-20 to 30 s holds). Everything below was read back from the chain (`ws://127.0.0.1:9944`) and from the validators'
-`/v1/status`. This run predates contract v1.2 (period 0 still anchored at the genesis block, CLI flags instead of
-the env variables above):
+Fresh container, `local_stack --network local --profile demo --reset --duration 1080`, eight demo-renter runs (four
+REST, four MCP, 20 to 30 s holds) during the first 13 minutes. Everything below was read back from the chain
+(`ws://127.0.0.1:9944`), the validators' `/v1/status` and stores, and the gateway's ledger API. The node made a
+block about every 0.3 s (3542 blocks in 18 minutes), so an attestation period took 6 minutes:
 
 | Check | Result |
 |---|---|
-| bootstrap | subnet 2, uids: owner 0, validators 1-2 (permits after one epoch), miners 3-5; about 9 s |
-| `sd1` device-set commitments | every miner committed for attestation period 0 (blocks 42-48) and period 1 (block 1207); miner 3's set counts 2 phones |
-| admission | 0 phones during attestation period 0 (genesis anchor, see above), 6 phones from block ~1200 on |
-| `sp1` ledger commitments | one per 60 s period by the owner hotkey (period 29945052 at block 1895); every period from the gateway's first one `good` on both validators |
-| buyback | `AddStakeBurn` of 16 926 000 rao at block 1894 (fake-rail revenue of periods 48-52 x 0.8 at $2/TAO); both validators count it (`buybacks_rao` 16926000) |
-| hidden jobs | validator 1: 8 passed (leaves `match`), 3 failed; validator 2: 14 passed, 1 failed (the failures are the unreliable phone) |
-| weights | set every 120 blocks by both validators (5 of 5 successful); incentive moved from 0 to miner 1 0.94, miner 2 0.04, miner 3 0.016 |
-| scores | miner 1 3 verified phones, miner 2 2 verified + 1 duplicate, miner 3 1 verified + 1 rejected (untrusted root) and gated; 36/24/12 probes all OK |
-| logs | no errors; warnings only for the sim trust root, the refused loopback axons and the unreliable phone's refused sessions |
+| bootstrap | subnet 2, uids: owner 0, validators 1-2 (permits by block 163), miners 3-5; 9 s |
+| admission | from the start: by block 132 the gateway offered all 6 admissible phones (3 + 2 + 1), and by block 170 both validators had verified 7 bundles of attestation period 0 (the clone's included) and rejected 1 (untrusted root) |
+| `sd1` device-set commitments | every miner for attestation periods 0 (blocks 69-84), 1 (block 1205) and 2 (block 2407); miner 3's set counts 2 phones |
+| `sp1` ledger commitments | one per 60 s period by the owner hotkey, about every 196 blocks (period 29945449 at block 104 to period 29945466 at block 3415); every period from the gateway's first one `good` on both validators (10 of 10 in every window from minute 12 on), the ones before it `unchained` |
+| availability | every full period's header has `up_ms` 60000 and an entry of 60000 admitted ms per phone (the gateway's first period ran 6 s: 4049 ms for miner 1's phones, 47 ms for the later ones); `uptime` 1.000 for every miner once the window held only full periods; probes 120/80/40, all OK |
+| buybacks | three runs (at the close of periods 29945453, 29945458 and 29945463) and six `AddStakeBurn`s by the buyback coldkey, each naming one miner hotkey: miner 2 6 524 500 and miner 1 6 440 000 rao (blocks 895-896), miner 2 4 899 000 and miner 1 18 826 000 (blocks 1873-1874), miner 1 6 980 000 and miner 3 6 393 000 (blocks 2849-2850); smaller amounts carried over. Both validators stored all six with their hotkeys (`buybacks_rao` 37 098 000 over the last window) |
+| hidden jobs | validator 1: 61 passed with leaves `match` (3 more pending), 3 failed; validator 2: 54 passed (3 pending), 5 failed; every failure is miner 3's unreliable phone |
+| weights | set every 120 blocks by both validators (29 sets each); the two vectors agree within 0.002 (validator 1: 0.758 / 0.184 / 0.058, validator 2: 0.760 / 0.184 / 0.056) |
+| incentive | on chain at block 3542: miner 1 0.7585, miner 2 0.1838, miner 3 0.0576 (at block 886 already 0.638 / 0.353 / 0.009) |
+| scores | miner 1 3 verified phones (r 0.987); miner 2 2 verified + 1 `duplicate` (r 0.985); miner 3 1 verified + 1 rejected (`untrusted_root`, listed with `stale_bundle` because it never verified), r 0.76 to 0.79 and gated |
+| logs | no errors; warnings only for the sim trust root, the refused loopback axons (`InvalidIpAddress`), miner 3's unproven announcement (`host_fault`, `unproven_announcement`) and the unreliable phone's refused sessions; every process stopped cleanly |
 
 Notes from the run:
 
-* The young localnet's realized miner emission over a 10-period window is tiny (about 0.008 TAO), so the fake-rail
-  burn already exceeds `u_max x E` and `u_eff` is 0.9: usage dominates the weights.
+* The young localnet's realized miner emission over a 10-period window is tiny (0.013 TAO at minute 13, 0.035 at
+  minute 18), so the fake-rail burns exceed `u_max x E` and `u_eff` is 0.9 (0.58 at minute 18): usage dominates the
+  weights.
 * The two validators' weights differ until every device has a passed hidden job from each validator (usage counts
-  only devices with one, ARCHITECTURE §10.3; hidden jobs are each validator's own). Yuma clips the difference.
-  In the in-process test both validators run the same jobs and agree within 1e-6.
+  only devices with one, ARCHITECTURE §10.3; hidden jobs are each validator's own). Here miner 1's first rental, on
+  its Pixel 9, paid it nothing until that phone passed a hidden job, so miner 2 held 0.9 of the weight for a few
+  rounds. Yuma clips the difference. In the in-process test both validators run the same jobs and agree within 1e-6.
 * Localnet nodes keep state for about 256 blocks. Block timestamps are therefore read from the raw block body
   (`Timestamp.set` inherent, decoded with the current runtime), and a validator whose window start is pruned
-  extends its earliest emission snapshot back to it. Validators that must agree exactly on emission need an
-  archive endpoint (`SPARE_CHAIN_ARCHIVE_ENDPOINTS`).
+  extends its earliest emission snapshot back to it (`snapshot_pruned` in its log). Validators that must agree
+  exactly on emission need an archive node; `SPARE_CHAIN_ARCHIVE_ENDPOINTS` is not passed to `BittensorChain` yet
+  (open review finding ROB-5).
 * The TAO/USD oracle feed goes stale after 300 blocks (75 s). Reading the price is unaffected, but minting gamma
   (`BittensorAdmin.mint_gamma`) re-feeds it first; a gamma-rail demo needs that call or a periodic feed.
 * The outage scenario (`--kill-gateway-after`) was run on the fake chain; on the demo profile an outage must last

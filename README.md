@@ -38,8 +38,8 @@ The full design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Part | State |
 |---|---|
-| Gateway, miner host, validator | Built and tested. The whole network runs end to end on a local subtensor chain (`subtensor-localnet:v498`): attestation, rentals over REST and MCP, ledger commitments, buybacks and weights |
-| Android agent app | Source complete with JVM unit tests and golden vectors shared with Python. The APK is not built yet (building needs the Android SDK license) |
+| Gateway, miner host, validator | Built and tested against contract v1.2. The whole network runs end to end on a local subtensor chain (`subtensor-localnet:v498`): attestation from the first block, rentals over REST and MCP, ledger commitments, buybacks burned per miner hotkey, and weights |
+| Android agent app | Source complete; its JVM unit tests pass against the golden vectors shared with Python, and every source type-checks against Android 16. The APK is not built yet (building needs the Android SDK license) |
 | Website | Landing page, live network dashboard, docs and a renter console (`web/`, Next.js 16) |
 | Testnet | Not registered yet, see [docs/TESTNET.md](docs/TESTNET.md) |
 
