@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from scripts import local_stack
 from scripts.bootstrap import TRUST_FILE, dev_settings, write_run_dir
 from scripts.devnet import (
     BUYBACK_URI,
@@ -30,7 +31,7 @@ from scripts.devnet import (
     read_env_file,
     write_env_file,
 )
-from scripts.local_stack import child_env, parse_args
+from scripts.local_stack import Child, child_env, parse_args
 from spare.attestation.simca import SimCA
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
 from spare.config import Network, Profile, Settings
@@ -89,6 +90,31 @@ def test_env_files_configure_every_process(tmp_path: Path, monkeypatch: pytest.M
         timing = miner.timing
         assert (timing.ledger_grace_s, timing.commit_deadline_s, timing.attest_period_blocks) == (0.5, 1.4, 200)
     assert all("SPARE_VALIDATOR__TRUST_ANCHORS" not in path.read_text() for path in files.values())
+
+
+async def test_a_mock_run_wipes_the_old_state_before_the_fake_chain_starts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wipe of an earlier run's logs must not take the new fake chain's log with it."""
+    run_dir = tmp_path / "run"
+    old_log = run_dir / "logs" / "gateway.log"
+    old_log.parent.mkdir(parents=True)
+    old_log.write_text("an earlier run\n")
+
+    async def start(child: Child) -> None:  # opens the log like a real start, spawns nothing
+        child._open_log()
+
+    async def healthy(child: Child, timeout_s: float = 0.0) -> None:
+        return None
+
+    async def stop_after_the_chain(args: object, ports: Ports) -> None:
+        raise RuntimeError("stopped by the test")
+
+    monkeypatch.setattr(Child, "start", start)
+    monkeypatch.setattr(Child, "wait_healthy", healthy)
+    monkeypatch.setattr(local_stack.bootstrap, "run", stop_after_the_chain)
+    assert await local_stack.run(parse_args(["--run-dir", str(run_dir)])) == 1
+    assert not old_log.exists()
+    assert (run_dir / "logs" / "fakechain.log").exists()
 
 
 def test_children_never_inherit_spare_settings(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -244,12 +244,13 @@ async def run(args: argparse.Namespace) -> int:
         loop.add_signal_handler(sig, stop.set)
     code = 0
     try:
+        if not args.skip_bootstrap:  # before the fake chain starts, so its new log is not wiped with the old ones
+            reset_state(args.run_dir, wipe=network is Network.MOCK or args.reset)
         if network is Network.MOCK:
             await stack.launch(stack.fakechain())
         else:
             await check_localnet(args.endpoint or bootstrap.default_endpoint(network, ports))
         if not args.skip_bootstrap:
-            reset_state(args.run_dir, wipe=network is Network.MOCK or args.reset)
             await bootstrap.run(argparse.Namespace(network=args.network, endpoint=args.endpoint,
                                                    profile=args.profile, run_dir=args.run_dir,
                                                    no_gamma=args.no_gamma), ports)
