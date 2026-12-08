@@ -4,10 +4,12 @@ the status API, and a restart that counts nothing twice."""
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
+from spare.chain.adapter import TxResult
 from spare.config import SimPhoneSpec
 from spare.protocol.hub import PROBE_PATH
 from spare.protocol.status import PeriodVerdict, RejectReason, ValidatorStatus
@@ -15,7 +17,7 @@ from spare.validator import hidden_jobs
 from spare.validator.probes import active_devices
 from spare.validator.service import ValidatorService
 
-from .helpers import Miner, ProbeHost, World, eventually, make_bundle, serve, validator_service
+from .helpers import Miner, ProbeHost, World, announcement, eventually, make_bundle, serve, validator_service
 
 CLONED_SERIAL = "SPARECLONE0001"
 
@@ -157,3 +159,51 @@ async def test_full_round_sets_weights_and_survives_restart(world: World, tmp_pa
         assert weight_sets == counts[3] + (0 if before.window.end_block == current.window.end_block else 1)
     finally:
         await again.close()
+
+
+async def test_waiting_for_the_weights_interval_reads_no_metagraph(world: World, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """R.3: the weights loop read the full metagraph every few blocks only to learn whether its interval had passed;
+    the due block now follows from the last set, so waiting costs one head read per call. A set that fails sends it
+    back to the chain for the due block."""
+    svc = validator_service(world, tmp_path / "v")
+    await svc.start()
+    try:
+        miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=40)])
+        await world.advance(8)  # settled periods: a scoring window
+        period = await world.current_attest_period()
+        await world.enter_attest_period(period)
+        await svc.bundles.submit(await make_bundle(world, miner, miner.phones[0], period),
+                                 await announcement(miner, miner.phones[0]), "relay")
+        await svc.bundles.verify_pending()
+        reads = 0
+        metagraph = world.chain.metagraph
+
+        async def counted(*args: Any, **kwargs: Any) -> Any:
+            nonlocal reads
+            reads += 1
+            return await metagraph(*args, **kwargs)
+
+        monkeypatch.setattr(world.chain, "metagraph", counted)
+        assert await svc.runner.maybe_set_weights()  # due at once: nothing was set yet
+        interval = world.settings.timing.weights_interval_blocks
+        reads = 0
+        for _ in range(interval - 2):
+            await world.chain.mine(1)
+            assert not await svc.runner.maybe_set_weights()
+        assert reads == 0
+        await world.chain.mine(2)
+        assert await svc.runner.maybe_set_weights()
+        assert reads == 1  # the scoring round's metagraph at the window-end block
+
+        async def refused(*args: Any, **kwargs: Any) -> TxResult:
+            return TxResult(False, message="SettingWeightsTooFast")
+
+        monkeypatch.setattr(world.chain, "set_weights", refused)
+        await world.chain.mine(interval)
+        reads = 0
+        assert not await svc.runner.maybe_set_weights()
+        assert not await svc.runner.maybe_set_weights()  # read the due block from the chain again: still due
+        assert reads == 1 + 2  # that read, and the two rounds' own
+    finally:
+        await svc.close()

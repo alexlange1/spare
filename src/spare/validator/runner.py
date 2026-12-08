@@ -323,6 +323,7 @@ class WeightRunner:
         self._buyback_coldkey = buyback_coldkey
         self._gateway_reachable = gateway_reachable
         self._head = head
+        self._due_block: int | None = None  # weights are due from this block on (None: read it from the chain)
         self.last_round: Round | None = None
 
     # ------------------------------------------------------------------ window
@@ -585,28 +586,38 @@ class WeightRunner:
         return self.last_round
 
     async def maybe_set_weights(self) -> bool:
-        """Score and set weights if ``weights_interval_blocks`` passed since this hotkey's last update.
-        Returns True if weights were set."""
+        """Score and set weights once ``weights_interval_blocks`` passed since this hotkey's last weight set. The due
+        block follows from the last set; the metagraph (this hotkey's ``last_update``) is read only when it is not
+        known, at the start and after a set that failed, so waiting costs one head read per call (lead decision
+        R.3). Returns True if weights were set."""
         head = await self._chain.current_block()
-        metagraph = await self._chain.metagraph(self._settings.netuid)
-        me = metagraph.by_hotkey(self._signer.hotkey_ss58)
-        if me is None:
-            logger.error("validator hotkey is not registered on the subnet", extra={"event": "not_registered"})
-            return False
-        if me.last_update and head - me.last_update < self._timing.weights_interval_blocks:
-            return False
-        last = await self._store.last_successful_weight_block()
-        if last is not None and head - last < self._timing.weights_interval_blocks:
+        if self._due_block is None:
+            self._due_block = await self._read_due_block()
+        if self._due_block is None or head < self._due_block:
             return False
         current = await self.score_round()
         if current is None or current.result.weights is None:
             logger.info("no weights to set", extra={"event": "weights_skipped"})
             return False
-        return await self._submit(current)
+        return await self._submit(current, head)
 
-    async def _submit(self, current: Round) -> bool:
+    async def _read_due_block(self) -> int | None:
+        """The block from which this hotkey may set weights again: ``weights_interval_blocks`` after its
+        ``last_update`` on chain or its last successful set in the store, whichever is later (0 before any); None
+        when the hotkey is not registered."""
+        me = (await self._chain.metagraph(self._settings.netuid)).by_hotkey(self._signer.hotkey_ss58)
+        if me is None:
+            logger.error("validator hotkey is not registered on the subnet", extra={"event": "not_registered"})
+            return None
+        last = max(me.last_update, await self._store.last_successful_weight_block() or 0)
+        return last + self._timing.weights_interval_blocks if last else 0
+
+    async def _submit(self, current: Round, head: int) -> bool:
+        """Set ``current``'s weights. After a set the chain took, the next one is due an interval after its block;
+        after one that failed, the due block is read from the chain again."""
         weights = dict(current.result.weights or {})
         window = current.window
+        self._due_block = None
         try:
             tx = await self._chain.set_weights(self._settings.netuid, weights, self._signer,
                                                version_key=self._settings.validator.version_key)
@@ -614,6 +625,8 @@ class WeightRunner:
             WEIGHT_SETS.inc(result="unavailable")
             logger.warning("set_weights failed: %s", exc, extra={"event": "weights_failed"})
             return False
+        if tx.success:
+            self._due_block = (tx.block if tx.block is not None else head) + self._timing.weights_interval_blocks
         await self._store.put_weight_set(end_block=window.end_block, window=(window.first_period, window.last_period),
                                          weights=weights, success=tx.success, message=tx.message,
                                          tx_block=tx.block if tx.success else None, now_ms=int(time.time() * 1000))
