@@ -283,7 +283,9 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   `loops` false meanwhile; a miner's attestation survives any error and its `/readyz` adds `attest` (done with the
   current or previous attestation period). A refused `sd1` is retried until the period ends.
 * A real phone's agent must prove `K_id` after every reconnect (an app squatting its socket name cannot), and the
-  gateway re-checks its newest ledger commitment once final, committing again if a reorg dropped it.
+  gateway re-checks its newest ledger commitment once final, committing again if a reorg dropped it. The agent
+  never gives the name up for good: after a restart it removes leftover users first (stopping their apps), then
+  retries the bind (0.5 s doubling to 30 s) for as long as its service runs.
 * `SPARE_FORBIDDEN_COLDKEYS` entries match by public key in any SS58 format, also against the coldkey that signs,
   and a malformed entry stops the process; a wallet whose coldkey file and `coldkeypub.txt` differ is refused.
 
