@@ -379,8 +379,8 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
         (row,) = await store.verdicts()
         assert row.ok and row.factory_batches == ()
         assert await store.put_bundle("aa", 4, "hotkey-1", "{}", "probe", 1)
-        assert await store.replace_bundle("aa", 4, "hotkey-1", "{1}", "probe", 2, max_attempts=2)
-        assert not await store.replace_bundle("aa", 4, "hotkey-1", "{2}", "probe", 3, max_attempts=2)
+        assert await store.replace_bundle("aa", 4, "hotkey-1", "{1}", "probe", max_attempts=2)
+        assert not await store.replace_bundle("aa", 4, "hotkey-1", "{2}", "probe", max_attempts=2)
     finally:
         await store.close()
 

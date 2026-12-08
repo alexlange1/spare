@@ -14,11 +14,11 @@ Each attestation period ``P`` (``block // attest_period_blocks``) the host:
    gives the period up.
 
 Phones that join or come back during a period are attested for it on the spot; phones whose attestation failed
-are retried every ``retry_s`` until the period ends, also while a refused commitment waits for its next attempt (the
-commitment keeps the device set of the period's first round). A period that fails for any reason (chain
-unavailable, a full disk) is retried
-with backoff, so attestation never stops for the life of the host; :attr:`Attestor.completed_period` tells
-readiness how far it got.
+are retried every ``retry_s`` until the period ends, also while a refused commitment waits for its next attempt.
+Every attempt commits the phones attested so far, never an older set: validators reproduce the root from the bundles
+they hold when the commitment lands, and those include every bundle pushed meanwhile. A period that fails for any
+reason (chain unavailable, a full disk) is retried with backoff, so attestation never stops for the life of the
+host; :attr:`Attestor.completed_period` tells readiness how far it got.
 """
 
 from __future__ import annotations
@@ -139,13 +139,16 @@ class Attestor:
                      extra={"event": "attest_period", "period": period})
         phones = [p for p in self._fleet.ready() if not self._has_bundle(p, period)]
         await asyncio.gather(*(self.attest_phone(p) for p in phones))
-        built = [b for b in self._bundles.values() if b.attest_period == period]
-        await self._commit_device_set(period, [b.device_pub for b in built])
+        await self._commit_device_set(period)
         self._completed = period
         self._period_done.set()
         async with self._period_cond:
             self._period_cond.notify_all()
-        return built
+        return self._built(period)
+
+    def _built(self, period: int) -> list[AttestationBundle]:
+        """The bundles built so far for ``period``."""
+        return [b for b in self._bundles.values() if b.attest_period == period]
 
     async def _wait_finalized(self, block: int) -> None:
         delay = max(0.05, min(2.0, await self._chain.block_time_s()))
@@ -225,18 +228,21 @@ class Attestor:
 
     # ------------------------------------------------------------------ device-set commitment
 
-    async def _commit_device_set(self, period: int, device_pubs: list[str]) -> None:
-        if not device_pubs:
+    async def _commit_device_set(self, period: int) -> None:
+        """Commit the phones attested for ``period``, once. Every attempt names the bundles built so far (phones are
+        retried between attempts): a set without a bundle validators already hold would not reproduce there."""
+        if not self._built(period):
             log.info("no attested phones, no device-set commitment", extra={"event": "device_set_empty",
                                                                              "period": period})
             return
         if await self._store.commit_for(period) is not None:
             return
-        payload = device_set_payload(period, len(device_pubs), sorted_ascii_root(device_pubs))
         unavailable = Backoff(base_s=0.5, cap_s=10.0)
         refused = Backoff(base_s=1.0, cap_s=300.0)  # a refused extrinsic may cost a fee: retry more slowly
         end_block = (period + 1) * self._apb
         while True:
+            device_pubs = [b.device_pub for b in self._built(period)]
+            payload = device_set_payload(period, len(device_pubs), sorted_ascii_root(device_pubs))
             try:
                 result = await self._chain.commit(self._netuid, payload, self._signer)
             except ChainError as exc:

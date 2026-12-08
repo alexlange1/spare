@@ -6,11 +6,13 @@ import asyncio
 from pathlib import Path
 
 import httpx
+import pytest
 
 from spare.chain.adapter import TxResult
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
 from spare.config import SimPhoneSpec
 from spare.crypto.canonical import hash_canonical
+from spare.crypto.merkle import sorted_ascii_root
 from spare.ledger.period import PeriodBuilder
 from spare.protocol.common import ZERO_HASH
 from spare.protocol.ledger import (
@@ -25,8 +27,9 @@ from spare.protocol.ledger import (
 )
 from spare.protocol.status import PeriodVerdict
 from spare.scoring import CardBurn, PeriodLedger, RailBurn, ScoringInputs
+from spare.validator import bundles
 from spare.validator.chainwatch import emission_stride
-from spare.validator.devicesets import device_runs
+from spare.validator.devicesets import DeviceSetResolver, device_runs
 from spare.validator.runner import (
     GammaCheck,
     ScoringWindow,
@@ -36,7 +39,7 @@ from spare.validator.runner import (
     realized_emission_rao,
 )
 from spare.validator.service import ValidatorService
-from spare.validator.store import META_FIRST_LEDGER_PERIOD, SnapshotRow, ValidatorStore
+from spare.validator.store import META_FIRST_LEDGER_PERIOD, DeviceSetRow, SnapshotRow, ValidatorStore, VerdictRow
 
 from .helpers import MOCK, TAO, TAO_USD_UUSD, Miner, World, announcement, device_pub_of, make_bundle
 
@@ -264,6 +267,60 @@ async def test_unreproducible_root_stays_unresolved(world: World, service: Valid
     assert await service.devicesets.commits() == ()
     (row,) = await service.store.device_set_commitments()
     assert row.device_pubs is None and row.count == 2
+
+
+async def test_a_bundle_pushed_after_the_commitment_never_breaks_it(world: World, service: ValidatorService,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """VAL3-3: a phone attested later in the period (retried, joined, back) pushes its bundle after the miner's
+    commitment landed. The validator then holds more bundles than the commitment names; it used to try only the full
+    set, so the commitment never reproduced and the whole host had none for the period."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1), SimPhoneSpec(index=1, seed=2)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    first, late = [await make_bundle(world, miner, phone, period) for phone in miner.phones]
+    await service.bundles.submit(first, await announcement(miner, miner.phones[0]), "probe")
+    await world.commit_device_set(miner, period, [first.device_pub])
+    landed_ms = await world.chain.block_timestamp_ms(await world.chain.current_block())
+    monkeypatch.setattr(bundles, "now_ms", lambda: landed_ms + 1)
+    await service.bundles.submit(late, await announcement(miner, miner.phones[1]), "probe")
+    await world.chain.mine(3)
+    assert await service.bundles.verify_pending() == 2
+    await service.watcher.scan_to_head()
+    (commit,) = await service.devicesets.commits()
+    assert commit.device_pubs == {first.device_pub}
+    assert await service.store.verified_device_pubs(miner.hotkey, period) == {first.device_pub, late.device_pub}
+
+
+async def test_device_set_candidates_are_cut_at_the_commitments_block_time(tmp_path: Path) -> None:
+    apb, period, hk = 10, 100, "hk"
+    a, b, c = "aa" * 32, "bb" * 32, "cc" * 32
+    block = period * apb + 5
+    store = ValidatorStore(tmp_path / "v.sqlite3")
+    await store.open()
+    try:
+        await store.put_bundle(a, period, hk, "{}", "probe", 1_000)
+        await store.put_bundle(b, period, hk, "{}", "probe", 1_500)  # arrived in time, but never verifies
+        await store.put_bundle(c, period, hk, "{}", "probe", 3_000)  # pushed after the commitment landed
+        for pub in (a, c):
+            await store.put_verdict(VerdictRow(pub, period, hk, True, (), (), "id-" + pub[:2], None, "m", "m", "14",
+                                               (), False), 3_500)
+        assert await store.replace_bundle(b, period, hk, "{1}", "probe", max_attempts=4)  # still arrived at 1 500
+        assert await store.pushed_device_pubs(hk, period, until_ms=2_000) == {a, b}
+        await store.put_device_set_commitment(DeviceSetRow(hk, block, period, 1, sorted_ascii_root([a]), None))
+        resolver = DeviceSetResolver(store, attest_period_blocks=apb)
+        assert await resolver.resolve_pending(period) == 0  # without the block's time only the full sets are tried
+        await store.put_block_times([(block, 2_000)])
+        assert await resolver.resolve_pending(period) == 1  # the verified bundles that had arrived by then
+        (commit,) = await resolver.commits()
+        assert commit.device_pubs == {a}
+        await store.put_device_set_commitment(DeviceSetRow(hk, block + 1, period, 2, sorted_ascii_root([a, b]), None))
+        await store.put_block_times([(block + 1, 2_500)])
+        assert await resolver.resolve_pending(period) == 1  # every bundle that had arrived by then
+        await store.put_device_set_commitment(DeviceSetRow(hk, block + 2, period, 1, sorted_ascii_root([c]), None))
+        await store.put_block_times([(block + 2, 2_600)])
+        assert await resolver.resolve_pending(period) == 0  # never a set of later bundles only
+    finally:
+        await store.close()
 
 
 async def test_emission_reads_only_fixed_blocks(world: World, service: ValidatorService) -> None:

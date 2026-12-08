@@ -5,6 +5,11 @@ commitment's root from the bundles the miner pushed for that attestation period:
 sorted ``device_pub`` strings. Only reproduced commitments are passed to the scorer, which picks the keeper of a
 duplicated ``device_id`` by the longest unbroken run of commitments containing it.
 
+A miner commits the phones attested so far and goes on attesting: a phone that joins, comes back or is retried
+later in the period pushes its bundle after the commitment. So a commitment that names fewer phones than the miner
+pushed bundles for is also tried against the bundles that had arrived by its block time (the first arrival per
+phone on this validator's clock, against the chain's): a later bundle never breaks a commitment that landed.
+
 A commitment counts only if it was written during the attestation period it names (block within
 ``[P × attest_period_blocks, (P+1) × attest_period_blocks)``): a miner cannot lengthen its run by committing
 for past periods afterwards. Bundles are taken for two periods back at most, so a commitment that has not reproduced
@@ -56,21 +61,27 @@ class DeviceSetResolver:
         for row in await self._store.device_set_commitments(unresolved_only=True, min_period=min_period):
             if not written_in_period(row, self._apb):
                 continue
-            for candidate in await self._candidates(row):
-                if reproduces(row, candidate):
-                    await self._store.resolve_device_set(row.miner_hotkey, row.block, candidate)
-                    resolved += 1
-                    logger.info("device-set commitment reproduced", extra={
-                        "event": "device_set_resolved", "miner_hotkey": row.miner_hotkey,
-                        "period": row.attest_period, "count": row.count})
-                    break
+            device_pubs = await self._device_set(row)
+            if device_pubs is not None:
+                await self._store.resolve_device_set(row.miner_hotkey, row.block, device_pubs)
+                resolved += 1
+                logger.info("device-set commitment reproduced", extra={
+                    "event": "device_set_resolved", "miner_hotkey": row.miner_hotkey,
+                    "period": row.attest_period, "count": row.count})
         return resolved
 
-    async def _candidates(self, row: DeviceSetRow) -> list[frozenset[str]]:
-        """Device sets to try: every bundle the miner pushed for the period, then only the verified ones."""
+    async def _device_set(self, row: DeviceSetRow) -> frozenset[str] | None:
+        """The device set ``row`` commits to, or None while the stored bundles do not reproduce it. Tried in order:
+        every bundle the miner pushed for the period, then only the verified ones; with more bundles than the
+        commitment names, the same two among the bundles that had arrived by the commitment's block time."""
         pushed = await self._store.pushed_device_pubs(row.miner_hotkey, row.attest_period)
         verified = await self._store.verified_device_pubs(row.miner_hotkey, row.attest_period)
-        return [pushed] if pushed == verified else [pushed, verified]
+        candidates = [pushed, verified]
+        landed_ms = await self._store.block_time(row.block) if len(pushed) > row.count else None
+        if landed_ms is not None:
+            early = await self._store.pushed_device_pubs(row.miner_hotkey, row.attest_period, until_ms=landed_ms)
+            candidates += [early, early & verified]
+        return next((c for c in candidates if reproduces(row, c)), None)
 
     async def commits(self, *, up_to_block: int | None = None) -> tuple[DeviceSetCommit, ...]:
         """Reproduced commitments written inside their period (and at or before ``up_to_block``)."""

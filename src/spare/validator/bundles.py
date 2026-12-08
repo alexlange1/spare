@@ -152,7 +152,7 @@ class BundleService:
         else:  # a different bundle for the same period may fix a rejected one; an ok verdict stands
             if await self._store.has_verdict(*key, ok=True):
                 return
-            if not await self._store.replace_bundle(*key, raw, source, now_ms(), max_attempts=MAX_BUNDLES_PER_PERIOD):
+            if not await self._store.replace_bundle(*key, raw, source, max_attempts=MAX_BUNDLES_PER_PERIOD):
                 self._refuse(bundle, "too_many_bundles")
                 return
             await self._store.delete_verdict(*key)
