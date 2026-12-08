@@ -2,7 +2,7 @@
 
 The lifespan connects the chain, opens the database, pins the attestation trust anchors to the connected
 chain's genesis, loads the status list, recovers open leases, starts the background loops (lease timers,
-ledger writer + buybacks, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
+ledger writer, buyback burns, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
 hub pings, heartbeat) and enters the MCP session manager. Shutdown closes host sockets (leases survive for
 the reconnect grace and are recovered on the next start), stops every loop and closes the database.
 
@@ -158,7 +158,8 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
     streams.bind(leases.stream_control, leases.is_active)
     ledger = LedgerWriter(settings, db, chain, keys, registry, clock, leases.ledger_lock)
     leases.bind_ledger(ledger.min_open_ms)
-    buyback = BuybackService(settings, db, chain, keys, clock, first_period=lambda: ledger.first_period)
+    buyback = BuybackService(settings, db, chain, keys, clock, first_period=lambda: ledger.first_period,
+                             interval_s=max(0.5, min(6.0, timing.receipt_interval_s * 2)))
     ledger.on_close(buyback.after_close)
     service = settings.effective_service_hotkey or keys.owner_hotkey
     return Gateway(
@@ -166,7 +167,8 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
         billing=billing, fake=FakeRail(settings, db, billing, clock),
         gamma=GammaRail(settings, db, billing, chain, clock, service_hotkey=service,
                         poll_interval_s=max(0.5, min(6.0, timing.receipt_interval_s * 2))),
-        card=CardRail(settings, db, billing, clock, transport=stripe_transport), registry=registry,
+        card=CardRail(settings, db, billing, clock, ledger_lock=leases.ledger_lock, min_open_ms=ledger.min_open_ms,
+                      transport=stripe_transport), registry=registry,
         neurons=neurons, hub=hub, streams=streams, leases=leases, ledger=ledger, buyback=buyback,
         stats=StatsService(db, registry, ledger, clock, netuid=settings.netuid, price_uusd_per_min=price),
         trust=build_trust(settings, keys, trust_file), supervisor=supervisor, status_lists=lists,
@@ -204,6 +206,8 @@ async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | No
     sup.start("heartbeat", lambda: _heartbeat_loop(gw))
     if gw.gamma.enabled:
         sup.start("gamma", gw.gamma.run)
+    if gw.buyback.enabled:
+        sup.start("buyback", gw.buyback.run)
     lists = gw.status_lists
     if lists is not None:
         sup.start("status_list", lambda: _status_list_loop(gw, lists))

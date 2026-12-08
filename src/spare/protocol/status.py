@@ -118,6 +118,12 @@ class MinerScore(WireModel):
     usage_alloc_rao: int = Field(ge=0)
     availability_frac: float = Field(ge=0, le=1)
     weight: float = Field(ge=0, le=1)
+    burn_scales: dict[str, float] = Field(
+        default_factory=dict,
+        description="per rail the miner earned on, the share of its revenue verified as bought back and burned "
+                    "(s; card: the burns naming its hotkey)")
+    usage_debt_uusd: int = Field(default=0, ge=0, description="refunds of its leases beyond its revenue in the "
+                                                              "window, deducted from its weight")
 
 
 class FactoryBatch(WireModel):

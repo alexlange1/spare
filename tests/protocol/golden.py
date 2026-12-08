@@ -96,8 +96,10 @@ def _header() -> dict[str, Any]:
         "end_ms": 1_796_691_600_000, "leaf_count": 1, "root": _seeded_hex("root"), "prev": _seeded_hex("prev"),
         "revenue_uusd": {"card": 89_999}, "demand": {"pixel-8a": {"served_renters": 1, "unmet_renters": 0}},
         "up_ms": 3_598_750, "available_root": _seeded_hex("available"), "available_count": 3,
-        "buybacks": [{"kind": "stake_burn", "block": 7_200, "extrinsic_index": 2, "amount_rao": 1_000_000}],
-        "gamma_spent_cum": 0, "gamma_block": 0, "gateway_key": GATEWAY_KEY,
+        "buybacks": [{"kind": "stake_burn", "block": 7_200, "extrinsic_index": 2, "hotkey": MINER,
+                      "amount_rao": 1_000_000}],
+        "gamma_spent_cum_uusd": 2_500_000, "gamma_block": 7_190, "gamma_revenue_cum_uusd": 1_250_000,
+        "gateway_key": GATEWAY_KEY,
     }
 
 

@@ -11,6 +11,14 @@ persisted, and the last status document is kept for ``GET /v1/status``.
 Factory fan-out (shadow only): a factory (keybox) batch key behind more than ``ValidatorConfig.factory_fanout_max``
 phones of one hotkey, or under several hotkeys, gives its phones the shadow reason ``factory_fanout`` (a leaked
 keybox mints any number of phones); the status document lists the batch keys with their counts.
+
+Burns: card burns are attributed to miners, one :class:`~spare.scoring.RailBurn` per hotkey that the window's
+``AddStakeBurn`` s by the published buyback coldkey name. Gamma is pooled: every gamma unit a renter spent at the
+gateway's service hotkey was burned when it was minted, so the window's gamma revenue counts as burned at β, provided
+the gateway's cumulative gamma claims hold (:func:`check_gamma_claims`): the headers' ``gamma_revenue_cum_uusd`` chain
+from the period before the window to its end, never exceed the gamma the linked renters spent
+(``gamma_spent_cum_uusd``), which never exceeds what the chain shows spent at the service at the window-end block. A
+broken claim is gateway fraud for the window; a missing file leaves the gamma claims unchecked and unpaid.
 """
 
 from __future__ import annotations
@@ -27,7 +35,7 @@ from ..chain.adapter import ChainAdapter, ChainError, MetagraphView, StateUnavai
 from ..chain.keys import KeyBundle
 from ..config import Settings
 from ..obs import METRICS
-from ..protocol.common import RAO_PER_TAO
+from ..protocol.common import RAO_PER_TAO, ZERO_HASH
 from ..protocol.ledger import DemandStat, PeriodFile, PeriodHeader, Rail
 from ..protocol.status import FactoryBatch, PeriodVerdict, ProbeOutcome, RejectReason, ValidatorStatus
 from ..scoring import (
@@ -56,6 +64,8 @@ UNVERIFIED_ID_PREFIX = "unverified:"
 MAX_STATUS_BATCHES = 100  # factory batch keys listed in the status document
 WEIGHT_SETS = METRICS.counter("spare_validator_weight_sets_total", "Weight-setting attempts by result.", ("result",))
 U_EFF = METRICS.gauge("spare_validator_u_eff", "Share of miner emission paid as usage in the last scoring round.")
+GAMMA_CLAIMS = METRICS.counter("spare_validator_gamma_claims_total", "Scoring rounds by gamma claim check.",
+                               ("result",))
 
 
 @dataclass(frozen=True)
@@ -69,6 +79,46 @@ class ScoringWindow:
     start_ms: int
     end_ms: int
     current_attest_period: int
+
+
+@dataclass(frozen=True)
+class GammaCheck:
+    """Outcome of :func:`check_gamma_claims`: ``problems`` prove gateway fraud; ``complete`` is False when a missing
+    period file left a link of the cumulative gamma revenue unchecked."""
+
+    problems: tuple[str, ...]
+    complete: bool
+
+
+def check_gamma_claims(headers: Sequence[PeriodHeader | None], spent_uusd: int | None) -> GammaCheck:
+    """Check the gateway's cumulative gamma claims over ``headers``: the verified headers of the period before the
+    window up to the window's last period, in order (None where no verified file exists).
+
+    Every header's ``gamma_revenue_cum_uusd`` must be the previous header's plus its own ``revenue_uusd["gamma"]``
+    (the gateway's first header, ``prev`` = zeros, just its own; periods before it are ignored). The last header's
+    cumulative revenue may not exceed its ``gamma_spent_cum_uusd``, nor that ``spent_uusd``, the gamma the chain
+    shows spent at the service hotkey (None: not read, because the header claims no spend).
+    """
+    genesis = next((i for i, h in enumerate(headers) if h is not None and h.prev == ZERO_HASH), 0)
+    chain = list(headers[genesis:])
+    problems: list[str] = []
+    first = chain[0] if chain else None
+    if first is not None and first.prev == ZERO_HASH and first.gamma_revenue_cum_uusd != _gamma(first):
+        problems.append(f"period {first.period}: the first cumulative gamma revenue is not its own")
+    for before, after in zip(chain, chain[1:], strict=False):
+        if before is not None and after is not None \
+                and after.gamma_revenue_cum_uusd != before.gamma_revenue_cum_uusd + _gamma(after):
+            problems.append(f"period {after.period}: cumulative gamma revenue does not follow period {before.period}")
+    last = next((h for h in reversed(chain) if h is not None), None)
+    if last is not None and last.gamma_revenue_cum_uusd > last.gamma_spent_cum_uusd:
+        problems.append(f"period {last.period}: more gamma revenue claimed than the linked renters spent")
+    if last is not None and spent_uusd is not None and last.gamma_spent_cum_uusd > spent_uusd:
+        problems.append(f"period {last.period}: more gamma spent claimed than the chain shows at the service")
+    return GammaCheck(tuple(problems), all(h is not None for h in chain))
+
+
+def _gamma(header: PeriodHeader) -> int:
+    return header.revenue_uusd.get(Rail.GAMMA.value, 0)
 
 
 @dataclass(frozen=True)
@@ -241,7 +291,8 @@ class WeightRunner:
         periods, headers = await self._periods(window)
         snapshots = await self._snapshots(window)
         tao_usd = snapshots[-1].tao_usd_uusd if snapshots and snapshots[-1].block == window.end_block else None
-        burns, buyback_rao = await self._burns(window, periods, headers, tao_usd)
+        burns, buyback_rao, gamma_fraud = await self._burns(window, periods, tao_usd,
+                                                            self._settings.service_hotkey or metagraph.owner_hotkey)
         inputs = ScoringInputs(
             economics=self._settings.economics, dev_network=self._settings.is_dev_network,
             current_attest_period=window.current_attest_period,
@@ -251,7 +302,7 @@ class WeightRunner:
             kid_bindings=tuple(KidBinding(p, i) for p, i in await self._store.kid_bindings()),
             hidden_jobs=await self._hidden_jobs(window), probes=await self._probes(window), periods=periods,
             burns=burns, demand=self._demand(headers, periods), owner_hotkey=metagraph.owner_hotkey,
-            gateway_fraud=await self._gateway_fraud(window))
+            gateway_fraud=gamma_fraud or await self._gateway_fraud(window))
         return inputs, buyback_rao, batches
 
     async def _snapshots(self, window: ScoringWindow) -> list[SnapshotRow]:
@@ -293,31 +344,58 @@ class WeightRunner:
         good = [headers[p.period] for p in periods if p.verdict is PeriodVerdict.GOOD and p.period in headers]
         return window_demand(good[-self._timing.demand_window_periods:])
 
-    async def _burns(self, window: ScoringWindow, periods: tuple[PeriodLedger, ...], headers: dict[int, PeriodHeader],
-                     tao_usd: int | None) -> tuple[tuple[RailBurn, ...], int]:
-        events = await self._store.buybacks(window.start_block, window.end_block)
+    async def _burns(self, window: ScoringWindow, periods: tuple[PeriodLedger, ...], tao_usd: int | None,
+                     service_hotkey: str) -> tuple[tuple[RailBurn, ...], int, bool]:
+        """The window's verified burns (card per miner hotkey, gamma and fake pooled), the counted buyback rao and
+        whether the gateway's gamma claims prove fraud (see the module docstring)."""
         buyback = self._buyback_coldkey()
-        card_rao = sum(e.amount_rao for e in events
-                       if e.kind == "stake_burn" and buyback and e.signer_coldkey == buyback)
-        gamma_rao = sum(e.amount_rao for e in events if e.kind == "gamma_mint")
-        burns = []
-        if card_rao:
-            burns.append(RailBurn(Rail.CARD, card_rao, _uusd(card_rao, tao_usd)))
-        if gamma_rao:
-            spent = _gamma_spent_uusd(headers, await self._good_header(window.first_period - 1))
-            value = _uusd(gamma_rao, tao_usd)
-            burns.append(RailBurn(Rail.GAMMA, gamma_rao, value if spent is None else min(value, spent)))
-        fake = self._fake_burn(periods, tao_usd)
-        if fake is not None:
-            burns.append(fake)
-        return tuple(burns), card_rao + gamma_rao
+        card: dict[str, int] = defaultdict(int)
+        for event in await self._store.buybacks(window.start_block, window.end_block):
+            if event.kind == "stake_burn" and buyback and event.signer_coldkey == buyback:
+                card[event.hotkey] += event.amount_rao
+        burns = [RailBurn(Rail.CARD, rao, _uusd(rao, tao_usd), miner_hotkey=hotkey)
+                 for hotkey, rao in sorted(card.items())]
+        gamma, fraud = await self._gamma_burn(window, periods, tao_usd, service_hotkey)
+        for burn in (gamma, self._fake_burn(periods, tao_usd)):
+            if burn is not None:
+                burns.append(burn)
+        return tuple(burns), sum(card.values()) + (gamma.rao if gamma is not None else 0), fraud
 
-    async def _good_header(self, period: int) -> PeriodHeader | None:
+    async def _gamma_burn(self, window: ScoringWindow, periods: tuple[PeriodLedger, ...], tao_usd: int | None,
+                          service_hotkey: str) -> tuple[RailBurn | None, bool]:
+        """The window's gamma revenue as burned at β if the gateway's cumulative gamma claims hold; True with it if
+        they prove fraud."""
+        headers = [await self._verified_header(p) for p in range(window.first_period - 1, window.last_period + 1)]
+        last = next((h for h in reversed(headers) if h is not None), None)
+        spent = None
+        if last is not None and last.gamma_spent_cum_uusd > 0:
+            spends = await self._chain.gamma_spends(self._settings.netuid, service_hotkey, window.end_block)
+            spent = sum(spends.values()) // GAMMA_UNITS_PER_UUSD
+        check = check_gamma_claims(headers, spent)
+        if check.problems:
+            GAMMA_CLAIMS.inc(result="fraud")
+            logger.warning("gateway gamma claims do not hold: %s", "; ".join(check.problems)[:300],
+                           extra={"event": "gamma_claims_fraud", "period": window.last_period})
+            return None, True
+        claimed = sum(p.revenue_uusd.get(Rail.GAMMA.value, 0) for p in periods if p.verdict is PeriodVerdict.GOOD)
+        if not check.complete:
+            GAMMA_CLAIMS.inc(result="unchecked")
+            if claimed:
+                logger.info("a period file is missing: the window's gamma revenue is not paid",
+                            extra={"event": "gamma_claims_unchecked", "period": window.last_period})
+            return None, False
+        GAMMA_CLAIMS.inc(result="ok")
+        if claimed <= 0:
+            return None, False
+        uusd = math.ceil(to_fraction(self._settings.economics.rails[Rail.GAMMA.value].beta) * claimed)
+        return RailBurn(Rail.GAMMA, uusd * RAO_PER_TAO // tao_usd if tao_usd else 0, uusd), False
+
+    async def _verified_header(self, period: int) -> PeriodHeader | None:
+        """The header of ``period``'s verified period file (whatever its commitment verdict), or None."""
         if period < 0:
             return None
-        verdict = (await self._store.period_verdicts(period, period)).get(period)
         stored = await self._store.period_file(period)
-        if verdict != PeriodVerdict.GOOD.value or stored is None:
+        if stored is None or stored[2] != PeriodVerdict.GOOD.value:
             return None
         return PeriodFile.model_validate_json(stored[1]).header
 
@@ -435,12 +513,3 @@ class WeightRunner:
 
 def _uusd(rao: int, tao_usd: int | None) -> int:
     return rao * tao_usd // RAO_PER_TAO if tao_usd else 0
-
-
-def _gamma_spent_uusd(headers: dict[int, PeriodHeader], before: PeriodHeader | None) -> int | None:
-    """Growth of the gateway's cumulative ``gamma_spent`` over the window in micro-USD: from the GOOD header just
-    before the window (else the window's first GOOD header) to its last one. None without two data points."""
-    ordered = ([before] if before is not None else []) + [headers[p] for p in sorted(headers)]
-    if len(ordered) < 2:
-        return None
-    return max(0, ordered[-1].gamma_spent_cum - ordered[0].gamma_spent_cum) // GAMMA_UNITS_PER_UUSD

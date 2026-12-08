@@ -15,7 +15,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..crypto import sr25519
-from ..crypto.canonical import dumps, hash_canonical
+from ..crypto.canonical import CanonicalError, dumps, hash_canonical
 from ..crypto.merkle import MerkleError, merkle_root_hex
 from ..protocol.ledger import (
     AvailableEntry,
@@ -113,8 +113,9 @@ class PeriodBuilder:
         available: Iterable[AvailableEntry] = (),
         up_ms: int = 0,
         buybacks: Iterable[BuybackRef] = (),
-        gamma_spent_cum: int = 0,
+        gamma_spent_cum_uusd: int = 0,
         gamma_block: int = 0,
+        prev_gamma_revenue_cum_uusd: int = 0,
         commit_block: int | None = None,
     ) -> PeriodFile:
         """Header, hash and signature for ``period``.
@@ -125,9 +126,12 @@ class PeriodBuilder:
         period's distinct renters per demand class, ``demand_window`` the distinct renters over the demand
         window ending with this period (``Timing.demand_window_periods``). ``up_ms`` is how long the gateway's
         ledger ticker ran in the period and ``available`` the phones' entries (rooted in ``available_root``).
+        ``prev_gamma_revenue_cum_uusd`` is the previous header's ``gamma_revenue_cum_uusd`` (0 for the first
+        period); this period's gamma revenue is added to it.
 
         Raises:
-            PeriodBuildError: the leaves or the header fields cannot form a valid period file.
+            PeriodBuildError: the leaves or the header fields cannot form a valid period file (also any integer
+                outside +/-(2**53 - 1), which canonical JSON cannot encode).
         """
         ordered = order_leaves(leaves)
         problems = _leaf_problems(ordered, period, self._period_ms)
@@ -164,8 +168,9 @@ class PeriodBuilder:
                 available_root=available_root(entries),
                 available_count=len(entries),
                 buybacks=sorted(buybacks, key=lambda b: (b.block, b.extrinsic_index)),
-                gamma_spent_cum=gamma_spent_cum,
+                gamma_spent_cum_uusd=gamma_spent_cum_uusd,
                 gamma_block=gamma_block,
+                gamma_revenue_cum_uusd=prev_gamma_revenue_cum_uusd + revenue.get(Rail.GAMMA.value, 0),
                 gateway_key=self.gateway_key,
             )
             header_hash = hash_canonical(header)
@@ -173,7 +178,7 @@ class PeriodBuilder:
             period_file = PeriodFile(
                 header=header, header_hash=header_hash, sig=sig, leaves=ordered, commit_block=commit_block
             )
-        except (ValidationError, MerkleError, sr25519.Sr25519Error) as exc:
+        except (ValidationError, MerkleError, CanonicalError, sr25519.Sr25519Error) as exc:
             raise PeriodBuildError(f"period {period}: {exc}") from exc
         logger.info(
             "period file built",

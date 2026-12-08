@@ -13,7 +13,7 @@ import re
 import secrets
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 PROTOCOL_VERSION = 1
 
@@ -22,6 +22,9 @@ UUSD_PER_USD = 1_000_000
 DEFAULT_PRICE_UUSD_PER_MIN = 30_000  # 3 cents a minute
 RAO_PER_TAO = 1_000_000_000
 MAX_SAFE_INT = 2**53 - 1  # largest integer every JSON implementation (JS, Kotlin) round-trips exactly
+
+SafeInt = Annotated[int, Field(ge=-MAX_SAFE_INT, le=MAX_SAFE_INT)]
+"""An integer inside +/-(2**53 - 1), the range canonical JSON accepts."""
 
 HEX64_PATTERN = r"^[0-9a-f]{64}$"
 LEASE_ID_PATTERN = r"^ls_[0-9a-f]{24}$"

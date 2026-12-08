@@ -200,6 +200,27 @@ def test_eligibility_floor_keeps_tiny_miners_visible() -> None:
     assert all(round(float(x / top) * 65535) >= 1 for x in w.values()), "every eligible miner survives u16"
 
 
+def test_debts_come_from_usage_then_availability() -> None:
+    """uid 1 owes 0.15 of the emission: its 0.1 of usage first, then 0.05 of availability. All of it goes to uid 2's
+    availability; nobody's usage is scaled."""
+    alloc = {1: Fraction(10**8)}
+    avail = {1: Fraction(1), 2: Fraction(1)}
+    clean = combine_weights(alloc, 10**9, avail, {1: 1, 2: 1})
+    owing = combine_weights(alloc, 10**9, avail, {1: 1, 2: 1}, {1: Fraction(15 * 10**7)})
+    assert clean.weights == {1: Fraction(11, 20), 2: Fraction(9, 20)}
+    assert owing.weights == {1: Fraction(2, 5), 2: Fraction(3, 5)}
+    assert clean.u_eff == Fraction(1, 10) and owing.u_eff == 0
+    assert owing.availability_frac == clean.availability_frac
+
+
+def test_a_debt_beyond_the_whole_weight_is_forgiven() -> None:
+    usage = {3: Fraction(2 * 10**8)}
+    result = combine_weights(usage, 10**9, {1: Fraction(1), 2: Fraction(1)}, {1: 1, 2: 1, 3: 1}, {1: Fraction(10**9)})
+    assert result.weights is not None and sum(result.weights.values()) == 1
+    total = 1 + ELIGIBILITY_FLOOR  # uid 1 keeps only the eligibility floor
+    assert result.weights == {1: ELIGIBILITY_FLOOR / total, 2: Fraction(4, 5) / total, 3: Fraction(1, 5) / total}
+
+
 WEIGHT_CASE = st.tuples(
     st.dictionaries(st.integers(0, 9), st.integers(0, 10**9), max_size=6),
     st.dictionaries(st.integers(0, 9), st.fractions(min_value=0, max_value=10, max_denominator=50), max_size=8),
@@ -231,3 +252,28 @@ def test_weights_sum_to_one_or_none(case: tuple) -> None:  # type: ignore[type-a
     for uid in eligible:  # usage term is never scaled up by the combination
         assert result.weights[uid] >= 0
         assert result.weights[uid] * (1 + len(eligible) * ELIGIBILITY_FLOOR) >= alloc.get(uid, 0) / emission
+
+
+@settings(max_examples=300)
+@given(WEIGHT_CASE, st.dictionaries(st.integers(0, 9), st.integers(1, 10**12), max_size=4))
+def test_debts_never_raise_a_debtor(case: tuple, debts: dict[int, int]) -> None:  # type: ignore[type-arg]
+    """With debts the vector still sums to 1 and u_eff never grows. While a miner without debt holds availability
+    weight to take what the debtors lose, no debtor ends higher than without its debt (up to the eligibility
+    floor's normalization)."""
+    alloc_int, avail, counts, emission = case
+    eligible = {uid for uid, n in counts.items() if n > 0}
+    scale = Fraction(9, 10) * emission / max(sum(alloc_int.values()), 1)
+    alloc = {uid: Fraction(a) * min(scale, 1) for uid, a in alloc_int.items() if uid in eligible}
+    avail = {uid: v for uid, v in avail.items() if uid in eligible}
+    clean = combine_weights(alloc, emission, avail, counts)
+    owing = combine_weights(alloc, emission, avail, counts, {uid: Fraction(d) for uid, d in debts.items()})
+    if not eligible:
+        assert owing.weights is None
+        return
+    assert clean.weights is not None and owing.weights is not None
+    assert sum(owing.weights.values()) == 1
+    assert owing.u_eff <= clean.u_eff
+    if any(frac > 0 and uid not in debts for uid, frac in clean.availability_frac.items()):
+        slack = 1 + len(eligible) * ELIGIBILITY_FLOOR
+        for uid in debts:
+            assert owing.weights.get(uid, 0) <= max(clean.weights.get(uid, 0), ELIGIBILITY_FLOOR) * slack

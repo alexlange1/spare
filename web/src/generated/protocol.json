@@ -1322,6 +1322,22 @@
             "minimum": 0,
             "maximum": 1
           }
+        },
+        {
+          "name": "burn_scales",
+          "type": "object<string, number>",
+          "required": false,
+          "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey)"
+        },
+        {
+          "name": "usage_debt_uusd",
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "description": "refunds of its leases beyond its revenue in the window, deducted from its weight",
+          "constraints": {
+            "minimum": 0
+          }
         }
       ]
     },

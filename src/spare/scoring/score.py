@@ -77,6 +77,7 @@ def score(inputs: ScoringInputs) -> ScoringResult:
             for d in eligible
             if usage_gate_open(rel[d.device_pub], econ)
         },
+        uids={d.miner_hotkey: d.uid for d in devices},
         dw=dw,
         burns=inputs.burns,
         economics=econ,
@@ -103,7 +104,7 @@ def score(inputs: ScoringInputs) -> ScoringResult:
         econ,
     )
     combined = combine_weights(
-        usage.alloc_rao, inputs.miner_emission_rao, availability, Counter(d.uid for d in eligible)
+        usage.alloc_rao, inputs.miner_emission_rao, availability, Counter(d.uid for d in eligible), usage.debts_rao
     )
     if combined.weights is None:
         notes.append("no eligible device: no weights")
@@ -190,6 +191,9 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
         availability_score=w.availability.get(uid, ZERO),
         availability_frac=w.combined.availability_frac.get(uid, ZERO),
         weight=0.0 if w.float_weights is None else w.float_weights.get(uid, 0.0),
+        burn_scales=w.usage.miner_scales.get(uid, {}),
+        usage_debt_uusd=w.usage.debts_uusd.get(uid, 0),
+        usage_debt_rao=w.usage.debts_rao.get(uid, ZERO),
     )
 
 

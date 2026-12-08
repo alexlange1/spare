@@ -2,46 +2,123 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import httpx
+
 from spare.chain.keys import dev_bundle
 from spare.config import SimPhoneSpec
-from spare.protocol.ledger import Rail
+from spare.protocol.common import ZERO_HASH
+from spare.protocol.ledger import PeriodHeader, Rail
+from spare.scoring import ScoringInputs
 from spare.validator.devicesets import device_runs
-from spare.validator.runner import device_records, realized_emission_rao
+from spare.validator.runner import GammaCheck, check_gamma_claims, device_records, realized_emission_rao
 from spare.validator.service import ValidatorService
 from spare.validator.store import SnapshotRow
 
-from .helpers import MOCK, TAO, TAO_USD_UUSD, World, announcement, make_bundle
+from .helpers import MOCK, TAO, TAO_USD_UUSD, World, announcement, device_pub_of, make_bundle
 
 
-async def test_buybacks_count_only_the_buyback_coldkey_and_gamma(world: World, service: ValidatorService) -> None:
+async def test_card_burns_count_per_miner_and_only_from_the_buyback_coldkey(world: World,
+                                                                            service: ValidatorService) -> None:
     chain, netuid = world.chain, world.netuid
     stranger = dev_bundle("//Spare/Stranger/Cold", "//Spare/Stranger", MOCK)
     renter = dev_bundle("//Spare/Renter/Cold", "//Spare/Renter", MOCK)
+    miner = await world.add_miner(1, [])
     for key in (stranger, renter):
         await chain.fund(key.coldkey_ss58, 100 * TAO)
-    assert (await chain.stake_burn(netuid, 2 * TAO, world.buyback, hotkey_ss58=world.owner.hotkey_ss58)).success
-    assert (await chain.stake_burn(netuid, 5 * TAO, stranger, hotkey_ss58=world.owner.hotkey_ss58)).success
+    for hotkey, rao in ((miner.hotkey, 2 * TAO), (world.owner.hotkey_ss58, TAO), (miner.hotkey, TAO)):
+        assert (await chain.stake_burn(netuid, rao, world.buyback, hotkey_ss58=hotkey)).success
+    assert (await chain.stake_burn(netuid, 5 * TAO, stranger, hotkey_ss58=miner.hotkey)).success
     await chain.sudo_set(netuid, "gamma_enabled", True)
     assert (await chain.mint_gamma(netuid, renter, 3 * TAO)).success
     await world.advance(12)
     await service.watcher.scan_to_head()
     events = await service.store.buybacks(0, 10**9)
     assert sorted((e.kind, e.amount_rao) for e in events) == [
-        ("gamma_mint", 3 * TAO), ("stake_burn", 2 * TAO), ("stake_burn", 5 * TAO)]
+        ("gamma_mint", 3 * TAO), ("stake_burn", TAO), ("stake_burn", TAO), ("stake_burn", 2 * TAO),
+        ("stake_burn", 5 * TAO)]
     await service.ledger.check_once()
     window = await service.runner.window()
     assert window is not None
     inputs, counted, _batches = await service.runner.build_inputs(window)
-    burns = {b.rail: b for b in inputs.burns}
-    assert burns[Rail.CARD].rao == 2 * TAO and burns[Rail.CARD].uusd == 2 * TAO_USD_UUSD
-    assert burns[Rail.GAMMA].rao == 3 * TAO
-    assert burns[Rail.GAMMA].uusd == 0  # the stub's headers report no gamma spent: nothing verified as burned
-    assert counted == 5 * TAO
+    assert sorted((b.rail, b.miner_hotkey, b.rao, b.uusd) for b in inputs.burns) == sorted([
+        (Rail.CARD, miner.hotkey, 3 * TAO, 3 * TAO_USD_UUSD),
+        (Rail.CARD, world.owner.hotkey_ss58, TAO, TAO_USD_UUSD)])  # no gamma revenue, so no gamma burn
+    assert counted == 4 * TAO
     assert inputs.tao_usd_uusd == TAO_USD_UUSD and inputs.miner_emission_rao > 0
     # a full rescan from block 0 adds nothing
     await service.store.set_chain_cursor(0)
     await service.watcher.scan_to_head()
-    assert len(await service.store.buybacks(0, 10**9)) == 3
+    assert len(await service.store.buybacks(0, 10**9)) == 5
+
+
+async def _gamma_round(world: World, service: ValidatorService, *, spent_units: int) -> tuple[ScoringInputs, int]:
+    """A renter minted and spent gamma at the service hotkey long before the window; one gamma lease ends inside it.
+    Returns the window's inputs and the lease's amount."""
+    chain, netuid = world.chain, world.netuid
+    renter = dev_bundle("//Spare/Renter/Cold", "//Spare/Renter", MOCK)
+    await chain.fund(renter.coldkey_ss58, 100 * TAO)
+    await chain.sudo_set(netuid, "gamma_enabled", True)
+    assert (await chain.set_service(netuid, "https://gateway.spare.test/services", world.owner)).success
+    assert (await chain.mint_gamma(netuid, renter, TAO)).success
+    assert (await chain.spend_gamma(netuid, world.owner.hotkey_ss58, renter.hotkey_ss58, spent_units)).success
+    await world.advance(16)  # the mint and the spend are long before the scoring window
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1)])
+    world.gateway.lease_rail = Rail.GAMMA
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=world.gateway.app),
+                                 base_url="http://gateway.test") as client:
+        headers = {"Authorization": f"Bearer {(await client.post('/v1/accounts')).json()['api_key']}"}
+        lease = (await client.post("/v1/leases", headers=headers, json={
+            "device_pub": await device_pub_of(miner, miner.phones[0]), "max_minutes": 1})).json()
+        await asyncio.sleep(1.2)
+        leaf = (await client.delete(f"/v1/leases/{lease['lease_id']}", headers=headers)).json()["leaf"]
+    assert leaf["rail"] == "gamma" and leaf["amount_uusd"] > 0
+    await world.advance(8)
+    await service.watcher.scan_to_head()
+    await service.ledger.check_once()
+    window = await service.runner.window()
+    assert window is not None and window.first_period <= leaf["period"] <= window.last_period
+    mints = [e for e in await service.store.buybacks(window.start_block, window.end_block) if e.kind == "gamma_mint"]
+    assert mints == []  # no gamma was minted in the window
+    inputs, _counted, _batches = await service.runner.build_inputs(window)
+    return inputs, leaf["amount_uusd"]
+
+
+async def test_gamma_spent_before_the_window_still_backs_its_revenue(world: World, service: ValidatorService) -> None:
+    world.gateway.gamma_spent_cum_uusd = 2_000_000
+    inputs, amount = await _gamma_round(world, service, spent_units=2_000_000_000)
+    assert [(b.rail, b.uusd) for b in inputs.burns if b.rail is Rail.GAMMA] == [(Rail.GAMMA, amount)]  # β = 1: s = 1
+    assert not inputs.gateway_fraud
+
+
+async def test_gamma_claims_beyond_the_chain_are_fraud(world: World, service: ValidatorService) -> None:
+    world.gateway.gamma_spent_cum_uusd = 3_000_000  # the chain shows only $2 spent at the service
+    inputs, _amount = await _gamma_round(world, service, spent_units=2_000_000_000)
+    assert inputs.gateway_fraud and not [b for b in inputs.burns if b.rail is Rail.GAMMA]
+
+
+def _header(period: int, *, gamma: int, cum: int, spent: int, first: bool = False) -> PeriodHeader:
+    return PeriodHeader(netuid=2, period=period, period_ms=1000, start_ms=period * 1000, end_ms=period * 1000 + 1000,
+                        leaf_count=0, root=ZERO_HASH, prev=ZERO_HASH if first else "ab" * 32,
+                        revenue_uusd={"gamma": gamma} if gamma else {}, up_ms=0, available_root=ZERO_HASH,
+                        available_count=0, gamma_spent_cum_uusd=spent, gamma_revenue_cum_uusd=cum,
+                        gateway_key="5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA")
+
+
+def test_gamma_claims_must_chain_and_stay_below_the_spend() -> None:
+    honest = [_header(9, gamma=0, cum=40, spent=100), _header(10, gamma=30, cum=70, spent=100),
+              _header(11, gamma=0, cum=70, spent=120)]
+    assert check_gamma_claims(honest, 150) == GammaCheck((), True)
+    assert check_gamma_claims([None, _header(10, gamma=30, cum=30, spent=30, first=True)], None).problems == ()
+    reset = [honest[0], _header(10, gamma=30, cum=30, spent=100), honest[2]]
+    assert len(check_gamma_claims(reset, 150).problems) == 2  # both links of the reset period break
+    assert check_gamma_claims([_header(10, gamma=30, cum=0, spent=30, first=True)], 30).problems
+    assert check_gamma_claims([*honest[:2], _header(11, gamma=0, cum=70, spent=60)], 150).problems  # revenue > spend
+    assert check_gamma_claims(honest, 119).problems  # the chain shows less spent than the header claims
+    gap = check_gamma_claims([honest[0], None, honest[2]], 150)
+    assert gap == GammaCheck((), False)
+    assert check_gamma_claims([None, *honest[1:]], 150).complete is False  # the period before the window is missing
 
 
 async def test_device_set_commitments_resolve_and_build_runs(world: World, service: ValidatorService) -> None:

@@ -258,6 +258,7 @@ class GatewayConfig(BaseModel):
     fake_topup_max_uusd: int = Field(default=100_000_000, gt=0)  # $100 per fake top-up (dev only)
     stripe_secret_key_file: Path | None = None
     stripe_webhook_secret_file: Path | None = None
+    gamma_max_links_per_account: int = Field(default=5, ge=1, description="hotkeys one account may link (gamma)")
     validator_hotkeys: list[str] = Field(default_factory=list, description="extra relay callers (dev)")
     trust_file: Path | None = Field(
         default=None, description="the owner-signed trust message (JSON message + signature); required off dev "

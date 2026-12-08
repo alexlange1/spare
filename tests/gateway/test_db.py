@@ -89,7 +89,7 @@ async def test_a_schema_1_database_without_ledger_periods_is_migrated(tmp_path: 
     await db.open()
     try:
         async with db.read() as tx:
-            assert await tx.get_meta("schema_version") == "2"
+            assert await tx.get_meta("schema_version") == "3"
             columns = {row[1] for row in await tx.all("PRAGMA table_info(leases)")}
             tables = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "stop_reason" in columns
@@ -103,4 +103,62 @@ async def test_a_schema_1_ledger_cannot_be_continued(tmp_path: Path) -> None:
     path = tmp_path / "gateway.sqlite3"
     await _schema_1(path, closed_periods=2)
     with pytest.raises(DatabaseError, match="new state directory"):
+        await Database(path).open()
+
+
+async def _schema_2(path: Path, *, closed_periods: int) -> None:
+    """A schema 2 database: one buyback per run, balance entries without refunds, an account with a credit."""
+    db = Database(path)
+    await db.open()
+    await db.close()
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DROP TABLE buyback_runs; DROP TABLE buyback_burns; DROP TABLE buyback_owed;
+            DROP TABLE card_refunds; DROP TABLE card_disputes; DROP TABLE balance_entries;
+            CREATE TABLE buyback_runs (last_period INTEGER PRIMARY KEY, first_period INTEGER NOT NULL,
+                revenue_json TEXT NOT NULL, amount_uusd INTEGER NOT NULL, amount_rao INTEGER NOT NULL,
+                tao_usd_uusd INTEGER NOT NULL, status TEXT NOT NULL, submit_block INTEGER NOT NULL, block INTEGER,
+                extrinsic_index INTEGER, updated_ms INTEGER NOT NULL);
+            CREATE TABLE buybacks (block INTEGER NOT NULL, idx INTEGER NOT NULL, amount_rao INTEGER NOT NULL,
+                period INTEGER NOT NULL, run_last_period INTEGER NOT NULL, PRIMARY KEY (block, idx));
+            CREATE TABLE balance_entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES accounts(account_id), rail TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('credit', 'charge')), amount_uusd INTEGER NOT NULL,
+                ref TEXT NOT NULL, rail_ref TEXT NOT NULL, created_ms INTEGER NOT NULL, UNIQUE (kind, ref));
+            CREATE INDEX balance_entries_account ON balance_entries(account_id, rail);
+            INSERT INTO accounts VALUES ('acct_0000000000000001', 'r1', 0, 0);
+            INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, created_ms)
+                VALUES ('acct_0000000000000001', 'card', 'credit', 5000000, 'tu_1', 'pi_1', 0);
+            UPDATE meta SET value = '2' WHERE key = 'schema_version';""")
+        for period in range(closed_periods):
+            conn.execute("INSERT INTO period_headers VALUES (?, ?, '{}', 0)", (period, "ab" * 32))
+
+
+async def test_a_schema_2_database_without_ledger_periods_is_migrated(tmp_path: Path) -> None:
+    path = tmp_path / "gateway.sqlite3"
+    await _schema_2(path, closed_periods=0)
+    db = Database(path)
+    await db.open()
+    try:
+        async with db.transaction() as tx:
+            assert await tx.get_meta("schema_version") == "3"
+            tables = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            indexes = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            await tx.execute("INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, "
+                             "created_ms) VALUES ('acct_0000000000000001', 'card', 'refund', -1, 'refund:1', 'pi_1', "
+                             "0)")
+            entries = await tx.all("SELECT kind, amount_uusd FROM balance_entries ORDER BY id")
+        assert {"buyback_burns", "buyback_owed", "card_refunds", "card_disputes"} <= tables
+        assert "buybacks" not in tables and "balance_entries_v2" not in tables
+        assert "balance_entries_account" in indexes
+        assert [tuple(row) for row in entries] == [("credit", 5_000_000), ("refund", -1)]
+    finally:
+        await db.close()
+
+
+async def test_a_schema_2_ledger_cannot_be_continued(tmp_path: Path) -> None:
+    """Its period headers name gamma_spent_cum and buybacks without a hotkey: the next header could not chain."""
+    path = tmp_path / "gateway.sqlite3"
+    await _schema_2(path, closed_periods=1)
+    with pytest.raises(DatabaseError, match="schema 2.*new state directory"):
         await Database(path).open()

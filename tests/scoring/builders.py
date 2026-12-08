@@ -206,11 +206,16 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
         for k, (outcome, period) in enumerate(draw(st.lists(st.tuples(OUTCOMES, st.integers(0, 3)), max_size=6))):
             probe_list.extend(probes(i, [outcome], period=period, start=k))
     price = draw(st.sampled_from([None, 1_000_000, 400_000_000]) | st.integers(1_000_000, 1_000_000_000))
-    burns = tuple(
+    burns = [  # gamma and fake are pooled; card burns name a miner (sometimes one without devices)
         RailBurn(r, draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)))
-        for r in Rail
+        for r in (Rail.FAKE, Rail.GAMMA)
         if draw(st.integers(0, 3)) > 0
-    )
+    ]
+    burns += [
+        RailBurn(Rail.CARD, draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)), miner_hotkey=hk)
+        for hk in sorted({d.miner_hotkey for d in devices} | {hotkey(98)})
+        if draw(st.integers(0, 2)) > 0
+    ]
     bindings = ()
     if devices and draw(st.integers(0, 4)) == 0:
         bindings = (KidBinding(devices[0].device_pub, device_id(99)),)
@@ -226,7 +231,7 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
         hidden_jobs=tuple(hidden),
         probes=tuple(probe_list),
         periods=tuple(periods),
-        burns=burns,
+        burns=tuple(burns),
         demand=draw(demand_tables()),
         owner_hotkey=draw(st.sampled_from([None, hotkey(3)])),
         gateway_fraud=draw(st.integers(0, 9)) == 0,

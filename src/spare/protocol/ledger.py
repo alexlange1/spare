@@ -19,6 +19,14 @@ Encoding rules (validators must reproduce roots byte for byte):
 * Every period gets a header, also when it has no leaves (root of the empty tree = SHA256("")).
 * ``revenue_uusd[rail]`` equals the sum of that period's leaf amounts on that rail (net of adjustments);
   validators report a mismatch as BAD_HEADER.
+* Every buyback burns for one miner: :class:`BuybackRef` names the miner hotkey of its ``AddStakeBurn``.
+* Gamma: ``gamma_spent_cum_uusd`` is what the renter hotkeys linked to the gateway have spent at its service hotkey
+  so far (read at the finalized ``gamma_block``, 10^3 gamma units per uusd, rounded down), and
+  ``gamma_revenue_cum_uusd`` the net gamma revenue of every period up to this one (the previous header's value plus
+  this period's ``revenue_uusd["gamma"]``). Validators check that it chains, that it never exceeds the spend, and
+  the spend against the chain.
+* Every integer stays within +/-(2**53 - 1) (:data:`~spare.protocol.common.MAX_SAFE_INT`), so canonical JSON can
+  always encode a header.
 * Renter pseudonyms use the ISO 8601 week (``YYYY-Www``, UTC) of the leaf's ``end_ms``.
 * ``header_hash = SHA256(canonical(header))``; the gateway key signs
   ``b"spare/header/v1" + header_hash_bytes`` (sr25519).
@@ -38,7 +46,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .common import SS58, CountryCode, Hex64, LeaseId, SigHex, Slug, WireModel
+from .common import MAX_SAFE_INT, SS58, CountryCode, Hex64, LeaseId, SafeInt, SigHex, Slug, WireModel
 
 COMMITMENT_PREFIX = "sp1"
 TAG_HEADER = b"spare/header/v1"
@@ -68,29 +76,31 @@ class LedgerLeaf(WireModel):
     v: Literal[1] = 1
     kind: LeafKind
     lease_id: LeaseId
-    adj_seq: int = Field(default=0, ge=0, description="0 for lease leaves, 1.. for adjustments of that lease")
-    ref_period: int | None = Field(default=None, ge=0, description="adjustments: period of the corrected leaf")
-    period: int = Field(ge=0)
+    adj_seq: int = Field(default=0, ge=0, le=MAX_SAFE_INT,
+                         description="0 for lease leaves, 1.. for adjustments of that lease")
+    ref_period: int | None = Field(default=None, ge=0, le=MAX_SAFE_INT,
+                                   description="adjustments: period of the corrected leaf")
+    period: int = Field(ge=0, le=MAX_SAFE_INT)
     miner_hotkey: SS58
     device_pub: Hex64
     renter: Hex64 = Field(description="HMAC-SHA256(pepper, renter_ref || iso_week) pseudonym")
     rail: Rail
     payment_ref: Hex64 = Field(description="HMAC-SHA256(pepper, rail || ':' || rail_ref), never a plain hash")
-    price_uusd_per_min: int = Field(ge=0)
+    price_uusd_per_min: int = Field(ge=0, le=MAX_SAFE_INT)
     billed_ms: int = Field(ge=0, le=24 * 3600 * 1000)
-    amount_uusd: int = Field(description="lease: >= 0; adjustment: <= 0")
+    amount_uusd: SafeInt = Field(description="lease: >= 0; adjustment: <= 0")
     demand_class: str = Field(max_length=96)
-    start_ms: int = Field(ge=0)
-    end_ms: int = Field(ge=0)
+    start_ms: int = Field(ge=0, le=MAX_SAFE_INT)
+    end_ms: int = Field(ge=0, le=MAX_SAFE_INT)
     receipts_root: Hex64
-    receipt_count: int = Field(ge=0)
+    receipt_count: int = Field(ge=0, le=MAX_SAFE_INT)
     gateway_nonce: Hex64
     # Allocation audit (validators recompute the published allocation rule on samples).
     alloc: AllocMode
     filter_model: Slug | None = None
     filter_country: CountryCode | None = None
-    filter_android_min: int | None = None
-    candidate_count: int = Field(ge=0)
+    filter_android_min: int | None = Field(default=None, ge=0, le=MAX_SAFE_INT)
+    candidate_count: int = Field(ge=0, le=MAX_SAFE_INT)
     candidates_root: Hex64
 
     @model_validator(mode="after")
@@ -127,15 +137,19 @@ class DemandStat(WireModel):
     pay the full reservation and no phone of that model was free. Each renter counts at most once per class per
     period."""
 
-    served_renters: int = Field(ge=0)
-    unmet_renters: int = Field(ge=0)
+    served_renters: int = Field(ge=0, le=MAX_SAFE_INT)
+    unmet_renters: int = Field(ge=0, le=MAX_SAFE_INT)
 
 
 class BuybackRef(WireModel):
+    """One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is
+    the miner hotkey it names, so validators attribute it to that miner's card revenue."""
+
     kind: Literal["stake_burn"] = "stake_burn"
-    block: int = Field(ge=0)
-    extrinsic_index: int = Field(ge=0)
-    amount_rao: int = Field(ge=0)
+    block: int = Field(ge=0, le=MAX_SAFE_INT)
+    extrinsic_index: int = Field(ge=0, le=MAX_SAFE_INT)
+    hotkey: SS58
+    amount_rao: int = Field(ge=0, le=MAX_SAFE_INT)
 
 
 @dataclass(frozen=True)
@@ -186,26 +200,33 @@ def available_problems(entries: Iterable[AvailableEntry], up_ms: int) -> list[st
 
 class PeriodHeader(WireModel):
     v: Literal[1] = 1
-    netuid: int = Field(ge=0)
-    period: int = Field(ge=0)
-    period_ms: int = Field(gt=0)
-    start_ms: int = Field(ge=0)
-    end_ms: int = Field(ge=0)
-    leaf_count: int = Field(ge=0)
+    netuid: int = Field(ge=0, le=MAX_SAFE_INT)
+    period: int = Field(ge=0, le=MAX_SAFE_INT)
+    period_ms: int = Field(gt=0, le=MAX_SAFE_INT)
+    start_ms: int = Field(ge=0, le=MAX_SAFE_INT)
+    end_ms: int = Field(ge=0, le=MAX_SAFE_INT)
+    leaf_count: int = Field(ge=0, le=MAX_SAFE_INT)
     root: Hex64
     prev: Hex64 = Field(description="hash of the previous period's header, 64 zeros for the first period")
-    revenue_uusd: dict[str, int] = Field(default_factory=dict, description="by rail")
+    revenue_uusd: dict[str, SafeInt] = Field(default_factory=dict, description="by rail")
     demand: dict[str, DemandStat] = Field(default_factory=dict, description="by demand class, this period")
     demand_window: dict[str, DemandStat] = Field(
         default_factory=dict,
         description="by demand class, distinct renters over the demand window ending with this period",
     )
-    up_ms: int = Field(ge=0, description="milliseconds the gateway's ledger ticker ran in this period")
+    up_ms: int = Field(ge=0, le=MAX_SAFE_INT, description="milliseconds the gateway's ledger ticker ran in this period")
     available_root: Hex64 = Field(description="root over the sorted entries device_pub|admitted_ms|leases|failures")
-    available_count: int = Field(ge=0, description="number of available-set entries")
+    available_count: int = Field(ge=0, le=MAX_SAFE_INT, description="number of available-set entries")
     buybacks: list[BuybackRef] = Field(default_factory=list)
-    gamma_spent_cum: int = Field(default=0, ge=0, description="gamma units spent at the service hotkey, cumulative")
-    gamma_block: int = Field(default=0, ge=0, description="finalized block at which gamma_spent_cum was read")
+    gamma_spent_cum_uusd: int = Field(
+        default=0, ge=0, le=MAX_SAFE_INT,
+        description="uusd of gamma the linked renter hotkeys spent at the service hotkey, cumulative")
+    gamma_block: int = Field(default=0, ge=0, le=MAX_SAFE_INT,
+                             description="finalized block at which gamma_spent_cum_uusd was read")
+    gamma_revenue_cum_uusd: int = Field(
+        default=0, ge=0, le=MAX_SAFE_INT,
+        description="net gamma revenue of every period up to this one: the previous header's value plus this "
+                    "period's revenue_uusd['gamma']")
     gateway_key: SS58
 
 

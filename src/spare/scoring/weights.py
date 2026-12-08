@@ -4,6 +4,12 @@
 eligible, ``1 − u_eff`` is spread evenly over the eligible devices. If nothing is eligible no weights are
 set. Usage is never normalized up: ``A / E`` is used as is.
 
+Refund debts: a miner that owes usage pay for refunds beyond its revenue (``D_m``, rao) loses ``D_m / E`` of its
+weight, from its usage weight first (the reported ``u_eff`` shrinks accordingly) and then from its availability
+weight. Everything it loses goes to the availability weight of the miners that owe nothing, in proportion to
+theirs, so the vector still sums to 1 without scaling anyone's usage up. A debt beyond the miner's whole weight is
+forgiven.
+
 Eligibility floor: every miner with an eligible device gets at least :data:`ELIGIBILITY_FLOOR` before
 the vector is renormalized, so an honest miner earning nothing yet keeps a non-zero u16 weight and is not
 pruned. The chain quantizes ``round(w / max(w) × 65535)``; since ``max(w) <= 1`` a weight of at least
@@ -32,11 +38,6 @@ class WeightResult:
     availability_frac: Mapping[int, Fraction]
 
 
-def usage_share(alloc_rao: Mapping[int, Fraction], emission_rao: int) -> Fraction:
-    """``u_eff = ΣA / E`` (zero when there is no emission)."""
-    return ratio(sum(alloc_rao.values(), ZERO), emission_rao)
-
-
 def availability_fractions(
     availability: Mapping[int, Fraction], eligible_devices: Mapping[int, int]
 ) -> dict[int, Fraction]:
@@ -53,6 +54,7 @@ def combine_weights(
     emission_rao: int,
     availability: Mapping[int, Fraction],
     eligible_devices: Mapping[int, int],
+    debts_rao: Mapping[int, Fraction] | None = None,
 ) -> WeightResult:
     """Build the exact weight vector.
 
@@ -61,21 +63,49 @@ def combine_weights(
         emission_rao: miner emission ``E`` over the window.
         availability: availability score ``V_m`` per uid.
         eligible_devices: number of eligible devices per uid (miners without one may be absent).
+        debts_rao: usage pay ``D_m`` a uid owes for refunds beyond its revenue (see the module docstring).
     """
-    u_eff = usage_share(alloc_rao, emission_rao) if emission_rao > 0 else ZERO
     eligible = {uid: n for uid, n in sorted(eligible_devices.items()) if n > 0}
+    usage = {uid: ratio(a, emission_rao) for uid, a in sorted(alloc_rao.items())}
+    pool = ONE - sum(usage.values(), ZERO)  # the availability share before any debt
+    dues = {uid: ratio(d, emission_rao) for uid, d in sorted((debts_rao or {}).items()) if d > 0}
+    freed = ZERO
+    for uid, due in dues.items():  # usage weight first
+        paid = min(usage.get(uid, ZERO), due)
+        if paid:
+            usage[uid] -= paid
+            dues[uid] -= paid
+            freed += paid
+    u_eff = sum(usage.values(), ZERO)  # ΣA / E after debts (zero without emission)
     if not eligible:
         return WeightResult(weights=None, u_eff=u_eff, availability_frac={})
 
     avail_frac = availability_fractions(availability, eligible)
+    avail = _settle(dues, freed, {uid: pool * frac for uid, frac in avail_frac.items()})
     raw: dict[int, Fraction] = {}
-    for uid in sorted(set(alloc_rao) | set(avail_frac) | set(eligible)):
-        usage = ratio(alloc_rao.get(uid, ZERO), emission_rao)
-        raw[uid] = usage + (ONE - u_eff) * avail_frac.get(uid, ZERO)
+    for uid in sorted(set(usage) | set(avail) | set(eligible)):
+        raw[uid] = usage.get(uid, ZERO) + avail.get(uid, ZERO)
     floored = {uid: max(w, ELIGIBILITY_FLOOR) if uid in eligible else w for uid, w in raw.items()}
     total = sum(floored.values(), ZERO)
     weights = {uid: w / total for uid, w in floored.items() if w > 0}
     return WeightResult(weights=weights, u_eff=u_eff, availability_frac=avail_frac)
+
+
+def _settle(dues: Mapping[int, Fraction], freed: Fraction, avail: dict[int, Fraction]) -> dict[int, Fraction]:
+    """Take what each debtor still owes from its availability weight, then give everything freed (``freed`` from
+    usage plus this) to the availability of the uids that owe nothing, in proportion to it. If nobody can take
+    it, the final normalization spreads it."""
+    for uid, due in dues.items():
+        taken = min(avail.get(uid, ZERO), due)
+        if taken:
+            avail[uid] -= taken
+            freed += taken
+    takers = {uid: a for uid, a in avail.items() if a > 0 and uid not in dues}
+    total = sum(takers.values(), ZERO)
+    if freed and total:
+        for uid, a in takers.items():
+            avail[uid] += freed * a / total
+    return avail
 
 
 def to_float_weights(weights: Mapping[int, Fraction]) -> dict[int, float]:

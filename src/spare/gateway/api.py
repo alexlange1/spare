@@ -39,6 +39,11 @@ def renter_router(gw: Gateway) -> APIRouter:
     router = APIRouter(prefix="/v1", tags=["renter"])
     AccountDep = Annotated[Account, Depends(gw.auth.dependency)]  # noqa: N806
     signups = TokenBucket(rate_per_s=0.5, burst=20)
+    gamma_links = TokenBucket(rate_per_s=0.2, burst=10)  # per account: challenges and links (a link checks a signature)
+
+    def gamma_allowed(account: Account) -> None:
+        if not gamma_links.allow(account.account_id):
+            raise ApiError(ErrorCode.RATE_LIMITED, "too many gamma link requests, slow down")
 
     @router.post("/accounts", response_model=AccountCreated)
     async def create_account(request: Request) -> AccountCreated:
@@ -70,10 +75,12 @@ def renter_router(gw: Gateway) -> APIRouter:
 
     @router.post("/rails/gamma/challenge", response_model=GammaChallenge)
     async def gamma_challenge(account: AccountDep) -> GammaChallenge:
+        gamma_allowed(account)
         return gw.gamma.challenge(account)
 
     @router.post("/rails/gamma/link", response_model=GammaLink)
     async def gamma_link(account: AccountDep, body: GammaLinkRequest) -> GammaLink:
+        gamma_allowed(account)
         return await gw.gamma.link(account, body)
 
     @router.post("/stripe/webhook", include_in_schema=False)

@@ -6773,21 +6773,32 @@
   },
   "spare.protocol.ledger.BuybackRef": {
     "additionalProperties": false,
+    "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, so validators attribute it to that miner's card revenue.",
     "properties": {
       "amount_rao": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Amount Rao",
         "type": "integer"
       },
       "block": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Block",
         "type": "integer"
       },
       "extrinsic_index": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Extrinsic Index",
         "type": "integer"
+      },
+      "hotkey": {
+        "maxLength": 50,
+        "minLength": 46,
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+        "title": "Hotkey",
+        "type": "string"
       },
       "kind": {
         "const": "stake_burn",
@@ -6799,6 +6810,7 @@
     "required": [
       "block",
       "extrinsic_index",
+      "hotkey",
       "amount_rao"
     ],
     "title": "BuybackRef",
@@ -6809,11 +6821,13 @@
     "description": "Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a\nnamed ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could\npay the full reservation and no phone of that model was free. Each renter counts at most once per class per\nperiod.",
     "properties": {
       "served_renters": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Served Renters",
         "type": "integer"
       },
       "unmet_renters": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Unmet Renters",
         "type": "integer"
@@ -6860,6 +6874,7 @@
       "adj_seq": {
         "default": 0,
         "description": "0 for lease leaves, 1.. for adjustments of that lease",
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Adj Seq",
         "type": "integer"
@@ -6869,6 +6884,8 @@
       },
       "amount_uusd": {
         "description": "lease: >= 0; adjustment: <= 0",
+        "maximum": 9007199254740991,
+        "minimum": -9007199254740991,
         "title": "Amount Uusd",
         "type": "integer"
       },
@@ -6879,6 +6896,7 @@
         "type": "integer"
       },
       "candidate_count": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Candidate Count",
         "type": "integer"
@@ -6899,6 +6917,7 @@
         "type": "string"
       },
       "end_ms": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "End Ms",
         "type": "integer"
@@ -6906,6 +6925,8 @@
       "filter_android_min": {
         "anyOf": [
           {
+            "maximum": 9007199254740991,
+            "minimum": 0,
             "type": "integer"
           },
           {
@@ -6969,11 +6990,13 @@
         "type": "string"
       },
       "period": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Period",
         "type": "integer"
       },
       "price_uusd_per_min": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Price Uusd Per Min",
         "type": "integer"
@@ -6982,6 +7005,7 @@
         "$ref": "#/$defs/Rail"
       },
       "receipt_count": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Receipt Count",
         "type": "integer"
@@ -6994,6 +7018,7 @@
       "ref_period": {
         "anyOf": [
           {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           },
@@ -7012,6 +7037,7 @@
         "type": "string"
       },
       "start_ms": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Start Ms",
         "type": "integer"
@@ -7060,21 +7086,32 @@
       },
       "BuybackRef": {
         "additionalProperties": false,
+        "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, so validators attribute it to that miner's card revenue.",
         "properties": {
           "amount_rao": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Amount Rao",
             "type": "integer"
           },
           "block": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Block",
             "type": "integer"
           },
           "extrinsic_index": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Extrinsic Index",
             "type": "integer"
+          },
+          "hotkey": {
+            "maxLength": 50,
+            "minLength": 46,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+            "title": "Hotkey",
+            "type": "string"
           },
           "kind": {
             "const": "stake_burn",
@@ -7086,6 +7123,7 @@
         "required": [
           "block",
           "extrinsic_index",
+          "hotkey",
           "amount_rao"
         ],
         "title": "BuybackRef",
@@ -7096,11 +7134,13 @@
         "description": "Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a\nnamed ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could\npay the full reservation and no phone of that model was free. Each renter counts at most once per class per\nperiod.",
         "properties": {
           "served_renters": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Served Renters",
             "type": "integer"
           },
           "unmet_renters": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Unmet Renters",
             "type": "integer"
@@ -7127,6 +7167,7 @@
           "adj_seq": {
             "default": 0,
             "description": "0 for lease leaves, 1.. for adjustments of that lease",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Adj Seq",
             "type": "integer"
@@ -7136,6 +7177,8 @@
           },
           "amount_uusd": {
             "description": "lease: >= 0; adjustment: <= 0",
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
             "title": "Amount Uusd",
             "type": "integer"
           },
@@ -7146,6 +7189,7 @@
             "type": "integer"
           },
           "candidate_count": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Candidate Count",
             "type": "integer"
@@ -7166,6 +7210,7 @@
             "type": "string"
           },
           "end_ms": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "End Ms",
             "type": "integer"
@@ -7173,6 +7218,8 @@
           "filter_android_min": {
             "anyOf": [
               {
+                "maximum": 9007199254740991,
+                "minimum": 0,
                 "type": "integer"
               },
               {
@@ -7236,11 +7283,13 @@
             "type": "string"
           },
           "period": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Period",
             "type": "integer"
           },
           "price_uusd_per_min": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Price Uusd Per Min",
             "type": "integer"
@@ -7249,6 +7298,7 @@
             "$ref": "#/$defs/Rail"
           },
           "receipt_count": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Receipt Count",
             "type": "integer"
@@ -7261,6 +7311,7 @@
           "ref_period": {
             "anyOf": [
               {
+                "maximum": 9007199254740991,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -7279,6 +7330,7 @@
             "type": "string"
           },
           "start_ms": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Start Ms",
             "type": "integer"
@@ -7320,6 +7372,7 @@
         "properties": {
           "available_count": {
             "description": "number of available-set entries",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Available Count",
             "type": "integer"
@@ -7354,22 +7407,33 @@
             "type": "object"
           },
           "end_ms": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "End Ms",
             "type": "integer"
           },
           "gamma_block": {
             "default": 0,
-            "description": "finalized block at which gamma_spent_cum was read",
+            "description": "finalized block at which gamma_spent_cum_uusd was read",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Gamma Block",
             "type": "integer"
           },
-          "gamma_spent_cum": {
+          "gamma_revenue_cum_uusd": {
             "default": 0,
-            "description": "gamma units spent at the service hotkey, cumulative",
+            "description": "net gamma revenue of every period up to this one: the previous header's value plus this period's revenue_uusd['gamma']",
+            "maximum": 9007199254740991,
             "minimum": 0,
-            "title": "Gamma Spent Cum",
+            "title": "Gamma Revenue Cum Uusd",
+            "type": "integer"
+          },
+          "gamma_spent_cum_uusd": {
+            "default": 0,
+            "description": "uusd of gamma the linked renter hotkeys spent at the service hotkey, cumulative",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "Gamma Spent Cum Uusd",
             "type": "integer"
           },
           "gateway_key": {
@@ -7380,22 +7444,26 @@
             "type": "string"
           },
           "leaf_count": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Leaf Count",
             "type": "integer"
           },
           "netuid": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Netuid",
             "type": "integer"
           },
           "period": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Period",
             "type": "integer"
           },
           "period_ms": {
             "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
             "title": "Period Ms",
             "type": "integer"
           },
@@ -7407,6 +7475,8 @@
           },
           "revenue_uusd": {
             "additionalProperties": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "type": "integer"
             },
             "description": "by rail",
@@ -7419,12 +7489,14 @@
             "type": "string"
           },
           "start_ms": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Start Ms",
             "type": "integer"
           },
           "up_ms": {
             "description": "milliseconds the gateway's ledger ticker ran in this period",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Up Ms",
             "type": "integer"
@@ -7515,21 +7587,32 @@
     "$defs": {
       "BuybackRef": {
         "additionalProperties": false,
+        "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, so validators attribute it to that miner's card revenue.",
         "properties": {
           "amount_rao": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Amount Rao",
             "type": "integer"
           },
           "block": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Block",
             "type": "integer"
           },
           "extrinsic_index": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Extrinsic Index",
             "type": "integer"
+          },
+          "hotkey": {
+            "maxLength": 50,
+            "minLength": 46,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+            "title": "Hotkey",
+            "type": "string"
           },
           "kind": {
             "const": "stake_burn",
@@ -7541,6 +7624,7 @@
         "required": [
           "block",
           "extrinsic_index",
+          "hotkey",
           "amount_rao"
         ],
         "title": "BuybackRef",
@@ -7551,11 +7635,13 @@
         "description": "Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a\nnamed ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could\npay the full reservation and no phone of that model was free. Each renter counts at most once per class per\nperiod.",
         "properties": {
           "served_renters": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Served Renters",
             "type": "integer"
           },
           "unmet_renters": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Unmet Renters",
             "type": "integer"
@@ -7573,6 +7659,7 @@
     "properties": {
       "available_count": {
         "description": "number of available-set entries",
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Available Count",
         "type": "integer"
@@ -7607,22 +7694,33 @@
         "type": "object"
       },
       "end_ms": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "End Ms",
         "type": "integer"
       },
       "gamma_block": {
         "default": 0,
-        "description": "finalized block at which gamma_spent_cum was read",
+        "description": "finalized block at which gamma_spent_cum_uusd was read",
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Gamma Block",
         "type": "integer"
       },
-      "gamma_spent_cum": {
+      "gamma_revenue_cum_uusd": {
         "default": 0,
-        "description": "gamma units spent at the service hotkey, cumulative",
+        "description": "net gamma revenue of every period up to this one: the previous header's value plus this period's revenue_uusd['gamma']",
+        "maximum": 9007199254740991,
         "minimum": 0,
-        "title": "Gamma Spent Cum",
+        "title": "Gamma Revenue Cum Uusd",
+        "type": "integer"
+      },
+      "gamma_spent_cum_uusd": {
+        "default": 0,
+        "description": "uusd of gamma the linked renter hotkeys spent at the service hotkey, cumulative",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "title": "Gamma Spent Cum Uusd",
         "type": "integer"
       },
       "gateway_key": {
@@ -7633,22 +7731,26 @@
         "type": "string"
       },
       "leaf_count": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Leaf Count",
         "type": "integer"
       },
       "netuid": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Netuid",
         "type": "integer"
       },
       "period": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Period",
         "type": "integer"
       },
       "period_ms": {
         "exclusiveMinimum": 0,
+        "maximum": 9007199254740991,
         "title": "Period Ms",
         "type": "integer"
       },
@@ -7660,6 +7762,8 @@
       },
       "revenue_uusd": {
         "additionalProperties": {
+          "maximum": 9007199254740991,
+          "minimum": -9007199254740991,
           "type": "integer"
         },
         "description": "by rail",
@@ -7672,12 +7776,14 @@
         "type": "string"
       },
       "start_ms": {
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Start Ms",
         "type": "integer"
       },
       "up_ms": {
         "description": "milliseconds the gateway's ledger ticker ran in this period",
+        "maximum": 9007199254740991,
         "minimum": 0,
         "title": "Up Ms",
         "type": "integer"
@@ -8371,6 +8477,7 @@
           "adj_seq": {
             "default": 0,
             "description": "0 for lease leaves, 1.. for adjustments of that lease",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Adj Seq",
             "type": "integer"
@@ -8380,6 +8487,8 @@
           },
           "amount_uusd": {
             "description": "lease: >= 0; adjustment: <= 0",
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
             "title": "Amount Uusd",
             "type": "integer"
           },
@@ -8390,6 +8499,7 @@
             "type": "integer"
           },
           "candidate_count": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Candidate Count",
             "type": "integer"
@@ -8410,6 +8520,7 @@
             "type": "string"
           },
           "end_ms": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "End Ms",
             "type": "integer"
@@ -8417,6 +8528,8 @@
           "filter_android_min": {
             "anyOf": [
               {
+                "maximum": 9007199254740991,
+                "minimum": 0,
                 "type": "integer"
               },
               {
@@ -8480,11 +8593,13 @@
             "type": "string"
           },
           "period": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Period",
             "type": "integer"
           },
           "price_uusd_per_min": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Price Uusd Per Min",
             "type": "integer"
@@ -8493,6 +8608,7 @@
             "$ref": "#/$defs/Rail"
           },
           "receipt_count": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Receipt Count",
             "type": "integer"
@@ -8505,6 +8621,7 @@
           "ref_period": {
             "anyOf": [
               {
+                "maximum": 9007199254740991,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -8523,6 +8640,7 @@
             "type": "string"
           },
           "start_ms": {
+            "maximum": 9007199254740991,
             "minimum": 0,
             "title": "Start Ms",
             "type": "integer"
@@ -9298,6 +9416,14 @@
         "title": "Availability Frac",
         "type": "number"
       },
+      "burn_scales": {
+        "additionalProperties": {
+          "type": "number"
+        },
+        "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey)",
+        "title": "Burn Scales",
+        "type": "object"
+      },
       "devices": {
         "items": {
           "$ref": "#/$defs/DeviceVerdict"
@@ -9366,6 +9492,13 @@
       "usage_alloc_rao": {
         "minimum": 0,
         "title": "Usage Alloc Rao",
+        "type": "integer"
+      },
+      "usage_debt_uusd": {
+        "default": 0,
+        "description": "refunds of its leases beyond its revenue in the window, deducted from its weight",
+        "minimum": 0,
+        "title": "Usage Debt Uusd",
         "type": "integer"
       },
       "usage_uusd": {
@@ -9633,6 +9766,14 @@
             "title": "Availability Frac",
             "type": "number"
           },
+          "burn_scales": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey)",
+            "title": "Burn Scales",
+            "type": "object"
+          },
           "devices": {
             "items": {
               "$ref": "#/$defs/DeviceVerdict"
@@ -9701,6 +9842,13 @@
           "usage_alloc_rao": {
             "minimum": 0,
             "title": "Usage Alloc Rao",
+            "type": "integer"
+          },
+          "usage_debt_uusd": {
+            "default": 0,
+            "description": "refunds of its leases beyond its revenue in the window, deducted from its weight",
+            "minimum": 0,
+            "title": "Usage Debt Uusd",
             "type": "integer"
           },
           "usage_uusd": {

@@ -5,9 +5,11 @@
   ``up_ms`` and the same to every phone admitted at that tick (its ``admitted_ms``). The counts are persisted, so a
   restart keeps them. :class:`~spare.gateway.leases.LeaseService` counts the leases that end on each phone.
 * Period ``P`` closes at ``(P+1) * period + grace``: its leaves (``end_ms // period == P``), demand, buybacks
-  recorded during ``P``, the latest gamma reading, ``up_ms`` and the phones' entries (``available_root``) go into a
-  header that chains to ``P-1`` by ``prev`` and is signed with the gateway key. Every period gets a header, also an
-  empty one. After a restart, missed periods are closed oldest first.
+  recorded during ``P`` (each naming its miner hotkey), the latest gamma reading, the cumulative gamma revenue,
+  ``up_ms`` and the phones' entries (``available_root``) go into a header that chains to ``P-1`` by ``prev`` and is
+  signed with the gateway key. Every period gets a header, also an empty one. After a restart, missed periods are
+  closed oldest first. A period that cannot be built (it would not verify) stops the ledger: it is retried every
+  tick and counted in ``spare_gateway_period_build_failures_total`` (alert on it).
 * Nothing is credited to, and no lease ends in, a closed period: :meth:`LedgerWriter.min_open_ms` (the start of the
   oldest open period) is the floor of every lease end time, also when the wall clock steps back.
 * The owner hotkey commits ``sp1|P|<header_hash>`` for the newest closed period, at most one per
@@ -53,6 +55,8 @@ COMMITTED = "committed"
 COVERED = "covered"  # settled by a later period's commitment through the prev chain
 
 PERIODS_CLOSED = METRICS.counter("spare_gateway_periods_closed_total", "Ledger periods closed.")
+BUILD_FAILURES = METRICS.counter("spare_gateway_period_build_failures_total",
+                                 "Attempts to close a ledger period whose file could not be built.")
 COMMITS = METRICS.counter("spare_gateway_commitments_total", "Ledger commitments sent.", ("outcome",))
 LEDGER_HEAD = METRICS.gauge("spare_gateway_ledger_head_period", "Latest closed ledger period.")
 
@@ -176,12 +180,18 @@ class LedgerWriter:
             self._next_close = max(self._next_close, period + 1)
             return PeriodFile.model_validate_json(existing)
         async with self._ledger_lock:  # no lease may end in the period while it closes
-            pf, entries = await self._build(period)
-            verdict, check = verify_period_file(pf, self._keys.gateway_key, pf.header.prev, expected_period=period,
-                                                expected_period_ms=self._period_ms,
-                                                expected_netuid=self._settings.netuid)
-            if verdict is not PeriodVerdict.GOOD:
-                raise PeriodBuildError(f"own period file {period} does not verify: {check.problems}")
+            try:
+                pf, entries = await self._build(period)
+                verdict, check = verify_period_file(pf, self._keys.gateway_key, pf.header.prev,
+                                                    expected_period=period, expected_period_ms=self._period_ms,
+                                                    expected_netuid=self._settings.netuid)
+                if verdict is not PeriodVerdict.GOOD:
+                    raise PeriodBuildError(f"own period file {period} does not verify: {check.problems}")
+            except PeriodBuildError as exc:
+                BUILD_FAILURES.inc()
+                log.error("ledger period cannot be built: %s", str(exc)[:300],
+                          extra={"event": "period_build_failed", "period": period})
+                raise
             async with self._db.transaction() as tx:
                 await tx.put_period(period, pf.header_hash, pf.model_dump_json(), self._clock())
                 await tx.put_available_set(period, [e.entry for e in entries])
@@ -199,25 +209,30 @@ class LedgerWriter:
         window = self._timing.demand_window_periods
         async with self._db.read() as tx:
             leaves = [LedgerLeaf.model_validate_json(raw) for raw in await tx.leaves_in_period(period)]
-            prev = ZERO_HASH if period <= self.first_period else await tx.header_hash(period - 1)
+            prev_file = None if period <= self.first_period else await tx.period_file(period - 1)
             up_ms = await tx.up_time(period)
             phones = await tx.device_periods(period)
             demand_rows = await tx.demand_rows(period - window + 1, period)
-            buyback_rows = await tx.all("SELECT block, idx, amount_rao FROM buybacks WHERE period=?", (period,))
+            buyback_rows = await tx.all(
+                "SELECT block, extrinsic_index, hotkey, amount_rao FROM buyback_burns WHERE period=? "
+                "AND status='done' AND block IS NOT NULL", (period,))
             gamma_cum = int(await tx.get_meta(META_SPENT_CUM) or 0)
             gamma_block = int(await tx.get_meta(META_SPENT_BLOCK) or 0)
-        if prev is None:
+        if period > self.first_period and prev_file is None:
             raise PeriodBuildError(f"period {period - 1} has no header; cannot chain period {period}")
+        before = PeriodFile.model_validate_json(prev_file) if prev_file is not None else None
         up_ms = min(up_ms, self._period_ms)  # a clock stepped back across a restart cannot stretch a period
         entries = [AvailableEntry(pub, min(admitted, up_ms), leases, failures)
                    for pub, admitted, leases, failures in phones]
         entries = [e for e in entries if e.admitted_ms or e.leases]
         demand, demand_window = _demand(demand_rows, period)
-        buybacks = [BuybackRef(block=r["block"], extrinsic_index=r["idx"], amount_rao=r["amount_rao"])
-                    for r in buyback_rows]
-        pf = self._builder.build(period, leaves, prev, demand=demand, demand_window=demand_window,
-                                 available=entries, up_ms=up_ms, buybacks=buybacks, gamma_spent_cum=gamma_cum,
-                                 gamma_block=gamma_block)
+        buybacks = [BuybackRef(block=r["block"], extrinsic_index=r["extrinsic_index"], hotkey=r["hotkey"],
+                               amount_rao=r["amount_rao"]) for r in buyback_rows]
+        pf = self._builder.build(
+            period, leaves, ZERO_HASH if before is None else before.header_hash, demand=demand,
+            demand_window=demand_window, available=entries, up_ms=up_ms, buybacks=buybacks,
+            gamma_spent_cum_uusd=gamma_cum, gamma_block=gamma_block,
+            prev_gamma_revenue_cum_uusd=0 if before is None else before.header.gamma_revenue_cum_uusd)
         return pf, entries
 
     # ------------------------------------------------------------------ commitments

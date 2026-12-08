@@ -2,12 +2,15 @@
 
 * ``create_topup`` creates a Checkout Session (``mode=payment``, one line item in USD, our ``topup_id`` as
   ``client_reference_id`` and metadata, ``Idempotency-Key`` = ``topup_id``) and returns its URL. The renter's
-  human pays on Stripe's page.
+  human pays on Stripe's page. A renter's first card top-up requests 3-D Secure (``request_three_d_secure=any``),
+  which usually moves fraud-chargeback liability to the card issuer.
 * ``POST /v1/stripe/webhook`` delivers events. The signature is checked as Stripe documents it: the
   ``Stripe-Signature`` header carries ``t=<unix seconds>`` and one or more ``v1=<hex>``; the expected value
   is ``HMAC-SHA256(webhook_secret, "<t>.<raw body>")``; the timestamp must be within 300 s. Each event id is
   processed once (``stripe_events``). ``checkout.session.completed`` / ``async_payment_succeeded`` with
   ``payment_status == "paid"`` credit the top-up; ``expired`` / ``async_payment_failed`` mark it failed.
+  ``charge.refunded`` and ``charge.dispute.created`` take the money back from the renter's balance and card leases
+  (:mod:`spare.gateway.refunds`); a dispute also freezes the account.
 
 The rail is disabled (``RAIL_DISABLED``) unless it is listed in ``GatewayConfig.rails`` and both secret files
 are configured. Secrets are never logged.
@@ -15,12 +18,13 @@ are configured. Secrets are never logged.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,9 +34,10 @@ from ...config import Settings
 from ...protocol.common import UUSD_PER_USD
 from ...protocol.ledger import Rail
 from ...protocol.renter import ErrorCode, Topup, TopupStatus
+from .. import refunds
 from ..auth import Account
 from ..billing import Billing
-from ..db import Database
+from ..db import Database, Tx
 from ..errors import ApiError
 from ..util import Clock
 from .base import insert_topup, new_topup_id
@@ -46,6 +51,8 @@ MIN_TOPUP_UUSD = 50 * UUSD_PER_CENT  # Stripe's USD minimum charge
 CHECKOUT_TTL_S = 30 * 60
 PAID_EVENTS = frozenset({"checkout.session.completed", "checkout.session.async_payment_succeeded"})
 FAILED_EVENTS = frozenset({"checkout.session.expired", "checkout.session.async_payment_failed"})
+REFUNDED_EVENT = "charge.refunded"
+DISPUTED_EVENT = "charge.dispute.created"
 
 
 class WebhookSignatureError(ValueError):
@@ -106,11 +113,15 @@ class CardRail:
     rail = Rail.CARD
 
     def __init__(self, settings: Settings, db: Database, billing: Billing, clock: Clock, *,
+                 ledger_lock: asyncio.Lock, min_open_ms: Callable[[], int],
                  transport: httpx.AsyncBaseTransport | None = None, api_base: str = STRIPE_API) -> None:
         self._settings = settings
         self._db = db
         self._billing = billing
         self._clock = clock
+        self._ledger_lock = ledger_lock  # refunds write adjustment leaves: never into a period that is closing
+        self._min_open_ms = min_open_ms
+        self._period_ms = settings.timing.ledger_period_ms
         self._transport = transport
         self._api_base = api_base.rstrip("/")
         self._secret_key = _read_secret(settings.gateway.stripe_secret_key_file)
@@ -129,10 +140,12 @@ class CardRail:
             raise ApiError(ErrorCode.INVALID_REQUEST, "card top-ups are whole cents, at least 0.50 USD")
         topup_id = new_topup_id()
         async with self._db.transaction() as tx:
+            first = not await tx.scalar("SELECT COUNT(*) FROM topups WHERE account_id=? AND rail=? AND "
+                                        "status='credited'", (account.account_id, Rail.CARD.value), 0)
             await insert_topup(tx, topup_id, account.account_id, Rail.CARD, TopupStatus.PENDING, amount_uusd,
                                self._clock())
         try:
-            session = await self._create_session(topup_id, amount_uusd)
+            session = await self._create_session(topup_id, amount_uusd, three_d_secure=first)
         except (httpx.HTTPError, ValueError) as exc:
             log.warning("stripe checkout failed: %s", type(exc).__name__, extra={"event": "stripe_error"})
             await self._set_status(topup_id, TopupStatus.FAILED)
@@ -143,7 +156,7 @@ class CardRail:
         return Topup(topup_id=topup_id, rail=Rail.CARD, status=TopupStatus.PENDING, amount_uusd=amount_uusd,
                      credited_uusd=0, checkout_url=session["url"])
 
-    async def _create_session(self, topup_id: str, amount_uusd: int) -> dict[str, Any]:
+    async def _create_session(self, topup_id: str, amount_uusd: int, *, three_d_secure: bool) -> dict[str, Any]:
         base = self._settings.gateway.public_url.rstrip("/")
         form = {
             "mode": "payment",
@@ -159,6 +172,8 @@ class CardRail:
             "success_url": f"{base}/billing/done?topup={topup_id}",
             "cancel_url": f"{base}/billing",
         }
+        if three_d_secure:  # a renter's first card payment: stolen cards rarely pass 3-D Secure
+            form["payment_method_options[card][request_three_d_secure]"] = "any"
         headers = {"Authorization": f"Bearer {self._secret_key}", "Idempotency-Key": topup_id}
         async with httpx.AsyncClient(transport=self._transport, timeout=20.0) as client:
             response = await client.post(f"{self._api_base}/v1/checkout/sessions", data=form, headers=headers)
@@ -200,11 +215,13 @@ class CardRail:
         return await self._apply_event(event_id, event_type, obj)
 
     async def _apply_event(self, event_id: str, event_type: str, obj: Mapping[str, Any]) -> str:
-        async with self._db.transaction() as tx:
+        async with self._ledger_lock, self._db.transaction() as tx:
             fresh = await tx.execute("INSERT INTO stripe_events(event_id, type, received_ms) VALUES(?, ?, ?) "
                                      "ON CONFLICT DO NOTHING", (event_id, event_type, self._clock()))
             if not fresh:
                 return "duplicate"
+            if event_type in (REFUNDED_EVENT, DISPUTED_EVENT):
+                return await self._take_back(tx, event_type, obj)
             topup_id = _topup_id(obj)
             row = await tx.one("SELECT * FROM topups WHERE topup_id=? AND rail='card'", (topup_id,)) \
                 if topup_id else None
@@ -233,7 +250,35 @@ class CardRail:
         await self._billing.credit(tx, row["account_id"], Rail.CARD, amount, row["topup_id"], rail_ref)
         await tx.execute("UPDATE topups SET status='credited', credited_uusd=?, updated_ms=? WHERE topup_id=?",
                          (amount, self._clock(), row["topup_id"]))
+        await self._claw_back(tx, rail_ref)  # a refund or dispute reported before the payment's credit
         return "credited"
+
+    async def _take_back(self, tx: Tx, event_type: str, obj: Mapping[str, Any]) -> str:
+        """``charge.refunded`` (cumulative ``amount_refunded``) or ``charge.dispute.created`` (``amount``)."""
+        payment_intent = obj.get("payment_intent")
+        cents = obj.get("amount_refunded" if event_type == REFUNDED_EVENT else "amount")
+        if not isinstance(payment_intent, str) or not isinstance(cents, int) or cents < 0 \
+                or str(obj.get("currency", "usd")).lower() != "usd":
+            return "ignored"
+        if event_type == REFUNDED_EVENT:
+            await refunds.record_refund(tx, payment_intent, cents * UUSD_PER_CENT, self._clock())
+        else:
+            dispute_id = obj.get("id")
+            if not isinstance(dispute_id, str):
+                return "ignored"
+            await refunds.record_dispute(tx, dispute_id, payment_intent, cents * UUSD_PER_CENT, self._clock())
+        await self._claw_back(tx, payment_intent)
+        return "refunded" if event_type == REFUNDED_EVENT else "disputed"
+
+    async def _claw_back(self, tx: Tx, payment_intent: str) -> None:
+        """Apply what is refunded or disputed on ``payment_intent``; a dispute freezes the paying account."""
+        period = max(self._clock(), self._min_open_ms()) // self._period_ms  # never a closed period
+        await refunds.claw_back(tx, self._billing, payment_intent, period=period, now_ms=self._clock())
+        account_id = await refunds.disputed_payer(tx, payment_intent)
+        if account_id is not None and await tx.execute(
+                "UPDATE accounts SET frozen=1 WHERE account_id=? AND frozen=0", (account_id,)):
+            log.warning("card payment disputed: account frozen", extra={"event": "account_frozen",
+                                                                        "account_id": account_id})
 
 
 def _topup_id(obj: Mapping[str, Any]) -> str | None:

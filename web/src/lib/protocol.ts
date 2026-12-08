@@ -79,6 +79,8 @@ export const MinerScoreSchema = z.object({
   usage_alloc_rao: nonNegInt(),
   availability_frac: ratio(),
   weight: ratio(),
+  burn_scales: z.record(z.string(), ratio()).default({}),
+  usage_debt_uusd: nonNegInt().default(0),
 });
 export type MinerScore = z.infer<typeof MinerScoreSchema>;
 

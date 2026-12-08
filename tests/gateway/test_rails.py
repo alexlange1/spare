@@ -7,12 +7,14 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+from spare.chain.fake import FakeChain
 from spare.chain.keys import dev_bundle
 from spare.config import GatewayConfig, KeySpec, Network, Settings
 from spare.gateway.auth import Account
@@ -20,14 +22,15 @@ from spare.gateway.billing import Billing
 from spare.gateway.db import Database
 from spare.gateway.errors import ApiError
 from spare.gateway.keys import GatewayConfigError, load_keys, load_pepper
-from spare.gateway.rails import FakeRail, WebhookSignatureError, stripe_signature, verify_stripe_signature
+from spare.gateway.rails import FakeRail, GammaRail, WebhookSignatureError, stripe_signature, verify_stripe_signature
+from spare.gateway.rails.gamma import META_SPENT_CUM
 from spare.gateway.trust import build_trust
 from spare.ledger.leaves import payment_ref
 from spare.protocol.common import RAO_PER_TAO
-from spare.protocol.ledger import PeriodFile, Rail
-from spare.protocol.renter import ErrorCode
+from spare.protocol.ledger import LedgerLeaf, PeriodFile, Rail
+from spare.protocol.renter import ErrorCode, GammaLinkRequest
 
-from .env import DEV, EnvFactory, phone, until
+from .env import DEV, Env, EnvFactory, phone, until
 
 SECRET_KEY = "sk_test_" + "a" * 24
 WEBHOOK_SECRET = "whsec_" + "b" * 32
@@ -142,7 +145,10 @@ async def test_card_and_gamma_rails(make_env: EnvFactory, tmp_path: Path) -> Non
     assert leaf["payment_ref"] == payment_ref(gw.pepper, Rail.GAMMA, rail_ref)
     period = leaf["period"]
     pf = await until(lambda: _period(client, period), within=8)
-    assert pf.header.gamma_spent_cum == 5 * 10**9 + 1_500 and pf.header.gamma_block > 0
+    assert pf.header.gamma_spent_cum_uusd == 5_000_001 and pf.header.gamma_block > 0  # 10^3 units per uusd
+    files = [await _period(client, p) for p in range(gw.ledger.first_period, period + 1)]
+    gamma = sum(f.header.revenue_uusd.get("gamma", 0) for f in files if f is not None)
+    assert pf.header.gamma_revenue_cum_uusd == gamma == leaf["amount_uusd"]  # every period's gamma revenue so far
     assert host.sessions == {}
 
 
@@ -150,9 +156,171 @@ async def _balance(client: httpx.AsyncClient, expected: int) -> bool:
     return (await client.get("/v1/balance")).json()["balance_uusd"] == expected
 
 
+def charge_event(event_id: str, payment_intent: str, *, refunded_cents: int) -> dict:
+    return {"id": event_id, "type": "charge.refunded", "data": {"object": {
+        "id": f"ch_{payment_intent}", "object": "charge", "payment_intent": payment_intent, "amount": 2000,
+        "amount_refunded": refunded_cents, "currency": "usd"}}}
+
+
+def dispute_event(event_id: str, payment_intent: str, *, cents: int) -> dict:
+    return {"id": event_id, "type": "charge.dispute.created", "data": {"object": {
+        "id": f"dp_{event_id}", "object": "dispute", "charge": f"ch_{payment_intent}", "payment_intent": payment_intent,
+        "amount": cents, "currency": "usd"}}}
+
+
+async def test_card_refunds_and_disputes_take_the_money_back(make_env: EnvFactory, tmp_path: Path) -> None:
+    """A refund comes out of the renter's unspent card balance first; a dispute for the rest refunds its card leases,
+    most recent first, as adjustment leaves, and freezes the account. Replays change nothing, a refund reported
+    before its payment's credit is applied when the credit arrives, and only a renter's first card top-up asks for
+    3-D Secure."""
+    (tmp_path / "sk").write_text(SECRET_KEY)
+    (tmp_path / "wh").write_text(WEBHOOK_SECRET)
+    seen: list[httpx.Request] = []
+    env = await make_env(
+        settings_kwargs={"rails": [Rail.FAKE, Rail.CARD],
+                         "gateway_extra": {"stripe_secret_key_file": tmp_path / "sk",
+                                           "stripe_webhook_secret_file": tmp_path / "wh"}},
+        app_kwargs={"stripe_transport": stripe_mock(seen)})
+    anon = env.client()
+
+    async def deliver(event: dict) -> str:
+        payload, headers = webhook(event)
+        return str((await anon.post("/v1/stripe/webhook", content=payload, headers=headers)).json()["outcome"])
+
+    _key, client = await env.renter(topup_uusd=0)
+    topup = (await client.post("/v1/topups", json={"rail": "card", "amount_uusd": 20_000_000})).json()
+    assert parse_qs(seen[-1].content.decode())["payment_method_options[card][request_three_d_secure]"] == ["any"]
+    assert await deliver(checkout_event("evt_1", "checkout.session.completed", topup["topup_id"],
+                                        f"cs_test_{topup['topup_id'][3:]}", 2000)) == "credited"
+    await client.post("/v1/topups", json={"rail": "card", "amount_uusd": 5_000_000})
+    assert "payment_method_options[card][request_three_d_secure]" not in parse_qs(seen[-1].content.decode())
+    await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    leaves = []
+    for _ in range(2):
+        lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+        await asyncio.sleep(0.6)
+        leaves.append((await client.delete(f"/v1/leases/{lid}")).json()["leaf"])
+    assert all(leaf["rail"] == "card" and leaf["amount_uusd"] > 0 for leaf in leaves)
+    spent = sum(leaf["amount_uusd"] for leaf in leaves)
+
+    # $10 refunded: the unspent balance covers it, no lease is touched
+    assert await deliver(charge_event("evt_2", "pi_evt_1", refunded_cents=1000)) == "refunded"
+    assert await deliver(charge_event("evt_2", "pi_evt_1", refunded_cents=1000)) == "duplicate"
+    assert await deliver(charge_event("evt_3", "pi_evt_1", refunded_cents=500)) == "refunded"  # older, smaller
+    assert (await client.get("/v1/balance")).json()["balance_uusd"] == 10_000_000 - spent
+    async with env.gw.db.read() as tx:
+        assert await tx.scalar("SELECT COUNT(*) FROM leaves WHERE adj_seq > 0") == 0
+
+    # the rest is disputed: what is left of the balance, then the two leases, newest first
+    assert await deliver(dispute_event("evt_4", "pi_evt_1", cents=1000)) == "disputed"
+    assert (await client.get("/v1/balance")).status_code == 403  # frozen
+    async with env.gw.db.read() as tx:
+        balance = await tx.scalar("SELECT SUM(amount_uusd) FROM balance_entries WHERE rail='card'")
+        refunds = await tx.all("SELECT amount_uusd FROM balance_entries WHERE kind='refund' ORDER BY id")
+        adjustments = [LedgerLeaf.model_validate_json(r[0]) for r in await tx.all(
+            "SELECT leaf_json FROM leaves WHERE adj_seq > 0 ORDER BY lease_id")]
+    assert balance == 0 and [r[0] for r in refunds] == [-10_000_000, -(10_000_000 - spent)]
+    assert sorted((a.lease_id, a.amount_uusd, a.ref_period) for a in adjustments) == sorted(
+        (leaf["lease_id"], -leaf["amount_uusd"], leaf["period"]) for leaf in leaves)
+    assert await deliver(dispute_event("evt_5", "pi_evt_1", cents=2000)) == "disputed"  # capped at the payment
+    async with env.gw.db.read() as tx:
+        assert await tx.scalar("SELECT COUNT(*) FROM leaves WHERE adj_seq > 0") == 2
+
+    # a refund reported before the payment's credit
+    _key2, other = await env.renter(topup_uusd=0)
+    late = (await other.post("/v1/topups", json={"rail": "card", "amount_uusd": 20_000_000})).json()
+    assert await deliver(charge_event("evt_6", "pi_evt_7", refunded_cents=500)) == "refunded"
+    assert await deliver(checkout_event("evt_7", "checkout.session.completed", late["topup_id"],
+                                        f"cs_test_{late['topup_id'][3:]}", 2000)) == "credited"
+    assert (await other.get("/v1/balance")).json()["balance_uusd"] == 15_000_000
+
+
 async def _period(client: httpx.AsyncClient, period: int) -> PeriodFile | None:
     response = await client.get(f"/v1/ledger/periods/{period}")
     return PeriodFile.model_validate(response.json()) if response.status_code == 200 else None
+
+
+class CountingChain:
+    """A FakeChain that counts the gamma reads."""
+
+    def __init__(self, inner: FakeChain) -> None:
+        self.inner = inner
+        self.calls: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("gamma_"):
+            self.calls.append(name)
+        return getattr(self.inner, name)
+
+
+async def test_gamma_links_are_capped_and_polled_in_one_read(tmp_path: Path) -> None:
+    chain = FakeChain()
+    owner = dev_bundle("//Spare/Owner", "//Spare/Owner", DEV)
+    await chain.fund(owner.coldkey_ss58, 2_000 * RAO_PER_TAO)
+    netuid = await chain.ensure_subnet(owner)
+    await chain.sudo_set(netuid, "gamma_enabled", True)
+    await chain.set_tao_usd(400_000_000)
+    assert (await chain.set_service(netuid, "https://gateway.spare.test/services", owner)).success
+    settings = Settings(network=Network.MOCK, netuid=netuid, gateway=GatewayConfig(rails=[Rail.GAMMA]))
+    db = Database(tmp_path / "gamma.sqlite3")
+    await db.open()
+    counting = CountingChain(chain)
+    billing = Billing(db, settings.economics, lambda: 0, [Rail.GAMMA])
+    rail = GammaRail(settings, db, billing, counting, lambda: 0, service_hotkey=owner.hotkey_ss58)  # type: ignore[arg-type]
+    accounts = [Account(f"acct_{i:016x}", f"r{i}") for i in range(3)]
+    async with db.transaction() as tx:
+        for account in accounts:
+            await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms) VALUES(?, ?, 0)",
+                             (account.account_id, account.renter_ref))
+    try:
+        # at most 5 open challenges per account
+        challenges = [rail.challenge(accounts[0]) for _ in range(5)]
+        with pytest.raises(ApiError) as too_many:
+            rail.challenge(accounts[0])
+        assert too_many.value.code is ErrorCode.RATE_LIMITED
+        rail.challenge(accounts[1])  # other accounts are not affected
+
+        # at most 5 linked hotkeys per account; using a challenge frees its slot
+        renters = [dev_bundle(f"//Spare/RenterCold/{i}", f"//Spare/Renter/{i}", DEV) for i in range(7)]
+        for renter, challenge in zip(renters, challenges, strict=False):
+            text = challenge.challenge
+            await rail.link(accounts[0], GammaLinkRequest(hotkey=renter.hotkey_ss58, challenge=text,
+                                                          signature=renter.hotkey.sign(text.encode()).hex()))
+        text = rail.challenge(accounts[0]).challenge
+        with pytest.raises(ApiError) as capped:
+            await rail.link(accounts[0], GammaLinkRequest(hotkey=renters[5].hotkey_ss58, challenge=text,
+                                                          signature=renters[5].hotkey.sign(text.encode()).hex()))
+        assert capped.value.code is ErrorCode.FORBIDDEN
+        text = rail.challenge(accounts[2]).challenge
+        await rail.link(accounts[2], GammaLinkRequest(hotkey=renters[6].hotkey_ss58, challenge=text,
+                                                      signature=renters[6].hotkey.sign(text.encode()).hex()))
+
+        # one chain read per poll, however many hotkeys are linked
+        for renter in (renters[0], renters[3], renters[6]):
+            await chain.fund(renter.coldkey_ss58, 10 * RAO_PER_TAO)
+            assert (await chain.mint_gamma(netuid, renter, RAO_PER_TAO)).success
+        for renter, units in ((renters[0], 2 * 10**9 + 999), (renters[3], 10**9), (renters[6], 3_000)):
+            assert (await chain.spend_gamma(netuid, owner.hotkey_ss58, renter.hotkey_ss58, units)).success
+        await chain.mine(3)
+        assert await rail.poll_once() == 3
+        assert counting.calls == ["gamma_spends"]
+        assert (await billing.balance(accounts[0].account_id)).balance_uusd == 3_000_000
+        assert (await billing.balance(accounts[2].account_id)).balance_uusd == 3
+        async with db.read() as tx:
+            assert await tx.get_meta(META_SPENT_CUM) == str((3 * 10**9 + 3_999) // 1_000)
+        assert await rail.poll_once() == 0 and counting.calls == ["gamma_spends"] * 2
+    finally:
+        await db.close()
+
+
+async def test_gamma_link_requests_are_rate_limited_per_account(env: Env) -> None:
+    _key, client = await env.renter(topup_uusd=0)
+    bad = {"hotkey": env.owner.hotkey_ss58, "challenge": "spare-link:v1:x", "signature": "00" * 64}
+    answers = [(await client.post("/v1/rails/gamma/link", json=bad)).status_code for _ in range(11)]
+    assert answers == [422] * 10 + [429]
+    _key2, other = await env.renter(topup_uusd=0)
+    assert (await other.post("/v1/rails/gamma/challenge")).status_code == 200
 
 
 def test_stripe_signature_scheme() -> None:

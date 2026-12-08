@@ -1,8 +1,9 @@
 """Prepaid renter balances in integer micro-USD (ARCHITECTURE §7 "Billing").
 
-* ``balance_entries`` is append-only: ``credit`` entries (top-ups, gamma spends) and ``charge`` entries (lease
-  costs, negative). Each entry carries the rail that funded it and a natural key ``(kind, ref)`` so replays
-  are no-ops.
+* ``balance_entries`` is append-only: ``credit`` entries (top-ups, gamma spends), ``charge`` entries (lease
+  costs, negative) and ``refund`` entries (card payments returned to the renter, negative; see
+  :mod:`spare.gateway.refunds`). Each entry carries the rail that funded it and a natural key ``(kind, ref)`` so
+  replays are no-ops.
 * A lease reserves ``max_minutes x price`` at start and each extension reserves its minutes; at the end the
   reservation is released and the real cost is charged in the same transaction.
 * Every lease is paid from ONE rail (its leaf names one rail): the first of gamma, card, fake whose available
@@ -115,6 +116,16 @@ class Billing:
             log.info("balance credited", extra={"event": "credit", "account_id": account_id, "rail": rail.value,
                                                 "amount_uusd": amount_uusd})
         return added
+
+    async def refund(self, tx: Tx, account_id: str, rail: Rail, amount_uusd: int, ref: str, rail_ref: str) -> bool:
+        """Take ``amount_uusd`` that went back to the renter off its balance, once per ``ref``. Returns False if it
+        was already taken."""
+        if amount_uusd <= 0:
+            raise ValueError("refunds must be positive")
+        return await tx.execute(
+            "INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, created_ms) "
+            "VALUES(?, ?, 'refund', ?, ?, ?, ?) ON CONFLICT(kind, ref) DO NOTHING",
+            (account_id, rail.value, -amount_uusd, ref, rail_ref, self._clock())) > 0
 
     async def reserve(self, tx: Tx, account_id: str, lease_id: str, amount_uusd: int) -> Funding:
         """Check the caps and reserve ``amount_uusd`` for a new lease on one rail.

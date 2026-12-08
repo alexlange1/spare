@@ -27,7 +27,7 @@ def header(period: int, prev: str, salt: int = 0) -> PeriodHeader:
         netuid=2, period=period, period_ms=PERIOD_MS, start_ms=period * PERIOD_MS, end_ms=(period + 1) * PERIOD_MS,
         leaf_count=0, root=EMPTY_ROOT_HEX, prev=prev, up_ms=PERIOD_MS, available_root=EMPTY_ROOT_HEX,
         available_count=0,
-        gamma_spent_cum=salt, gateway_key=GATEWAY_KEY,
+        gamma_spent_cum_uusd=salt, gateway_key=GATEWAY_KEY,
     )
 
 

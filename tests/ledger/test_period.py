@@ -34,7 +34,7 @@ from spare.protocol.ledger import (
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.status import PeriodVerdict
 
-from .factory import PERIOD_MS, T0, body, lease_leaf, phone, sign
+from .factory import MINER, PERIOD_MS, T0, body, lease_leaf, phone, sign
 
 GATEWAY = Keypair.create_from_uri("//Spare/Gateway")
 OTHER = Keypair.create_from_uri("//Bob")
@@ -69,9 +69,9 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
         demand={"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)},
         demand_window={"pixel-8a": DemandStat(served_renters=4, unmet_renters=2)},
         available=[AvailableEntry(lf.device_pub, PERIOD_MS - 7, leases=1) for lf in leaves], up_ms=PERIOD_MS - 7,
-        buybacks=[BuybackRef(block=9, extrinsic_index=1, amount_rao=5), BuybackRef(block=3, extrinsic_index=0,
-                                                                                 amount_rao=7)],
-        gamma_spent_cum=12, gamma_block=40,
+        buybacks=[BuybackRef(block=9, extrinsic_index=1, hotkey=MINER, amount_rao=5),
+                  BuybackRef(block=3, extrinsic_index=0, hotkey=MINER, amount_rao=7)],
+        gamma_spent_cum_uusd=12, gamma_block=40, prev_gamma_revenue_cum_uusd=5,
     )
     h = pf.header
     assert (h.period, h.netuid, h.period_ms) == (P, NETUID, PERIOD_MS)
@@ -83,6 +83,8 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
     assert h.available_count == 3 and h.up_ms == PERIOD_MS - 7
     assert [b.block for b in h.buybacks] == [3, 9]
     assert h.revenue_uusd == revenue_by_rail(leaves)
+    assert (h.gamma_spent_cum_uusd, h.gamma_block) == (12, 40)
+    assert h.gamma_revenue_cum_uusd == 5 + h.revenue_uusd.get("gamma", 0)
     assert h.demand == {"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)}
     assert h.demand_window == {"pixel-8a": DemandStat(served_renters=4, unmet_renters=2)}
     assert h.gateway_key == GATEWAY.ss58_address
@@ -93,6 +95,24 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
                                         expected_period_ms=PERIOD_MS, expected_netuid=NETUID)
     assert verdict is PeriodVerdict.GOOD
     assert check.problems == () and check.revenue_matches_leaves
+
+
+def test_ten_million_dollars_of_gamma_still_build(builder: PeriodBuilder) -> None:
+    """Gamma spend is published in uusd: $10M (10^16 gamma units, above 2^53) is 10^13 uusd and the header builds."""
+    pf = builder.build(P, [], ZERO_HASH, gamma_spent_cum_uusd=10**13, gamma_block=40,
+                       prev_gamma_revenue_cum_uusd=9 * 10**12)
+    assert verify_period_file(pf, GATEWAY.ss58_address, ZERO_HASH, expected_period=P)[0] is PeriodVerdict.GOOD
+    assert pf.header.gamma_spent_cum_uusd == 10**13 and pf.header.gamma_revenue_cum_uusd == 9 * 10**12
+
+
+@pytest.mark.parametrize("field", ["gamma_spent_cum_uusd", "gamma_block", "prev_gamma_revenue_cum_uusd"])
+def test_integers_canonical_json_cannot_encode_fail_the_build(builder: PeriodBuilder, field: str) -> None:
+    """A value above 2^53 - 1 is a PeriodBuildError (the ledger writer alerts on it), never an unhandled error."""
+    with pytest.raises(PeriodBuildError):
+        builder.build(P, [], ZERO_HASH, **{field: 2**53})  # type: ignore[arg-type]
+    with pytest.raises(PeriodBuildError):
+        builder.build(P, [], ZERO_HASH, buybacks=[BuybackRef.model_construct(
+            kind="stake_burn", block=2**53, extrinsic_index=0, hotkey=MINER, amount_rao=1)])
 
 
 def test_input_order_does_not_change_the_file(builder: PeriodBuilder) -> None:
@@ -223,7 +243,7 @@ def test_bad_signature(good: PeriodFile) -> None:
 
 
 def test_header_edited_after_signing(good: PeriodFile) -> None:
-    edited = good.model_copy(update={"header": good.header.model_copy(update={"gamma_spent_cum": 99})})
+    edited = good.model_copy(update={"header": good.header.model_copy(update={"gamma_spent_cum_uusd": 99})})
     verdict, check = verify_period_file(edited, GATEWAY.ss58_address)
     assert verdict is PeriodVerdict.HASH_MISMATCH and check.sig_ok and not check.hash_ok
 

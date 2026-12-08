@@ -15,7 +15,9 @@ from spare.chain.fake import FakeChain
 from spare.chain.keys import KeyBundle, dev_bundle
 from spare.gateway.db import Database
 from spare.gateway.keys import load_keys
-from spare.gateway.ledger_writer import LedgerWriter
+from spare.gateway.ledger_writer import BUILD_FAILURES, LedgerWriter
+from spare.gateway.rails.gamma import META_SPENT_CUM, UNITS_PER_UUSD
+from spare.ledger.errors import PeriodBuildError
 from spare.protocol.common import RAO_PER_TAO
 from spare.protocol.ledger import AvailableEntry, parse_commitment_payload
 
@@ -205,3 +207,22 @@ async def test_space_limit_waits_for_the_next_tempo(harness: HarnessFactory) -> 
     await h.chain.mine(tempo)
     assert await h.writer.commit_pending() == 1
     assert [r.message for r in h.chain.submitted] == ["Success", "SpaceLimitExceeded", "Success"]
+
+
+async def test_a_period_that_cannot_be_built_raises_an_alert(harness: HarnessFactory) -> None:
+    """ECO-9: a value canonical JSON cannot encode never escapes as an unhandled error. The period is not closed (it
+    is retried every tick), and every attempt counts in spare_gateway_period_build_failures_total; with the spend
+    in uusd the gamma reading itself cannot get there."""
+    h = await harness(P * PERIOD_MS)
+    async with h.db.transaction() as tx:
+        await tx.set_meta(META_SPENT_CUM, str(2**53))
+    h.clock.now = (P + 1) * PERIOD_MS + GRACE_MS
+    before = BUILD_FAILURES.value()
+    with pytest.raises(PeriodBuildError):
+        await h.writer.close_due()
+    assert BUILD_FAILURES.value() == before + 1 and await h.writer.period_file(P) is None
+    async with h.db.transaction() as tx:
+        await tx.set_meta(META_SPENT_CUM, str(10**16 // UNITS_PER_UUSD))  # $10M of gamma, in uusd
+    assert await h.writer.close_due() == [P]
+    pf = await h.writer.period_file(P)
+    assert pf is not None and pf.header.gamma_spent_cum_uusd == 10**13

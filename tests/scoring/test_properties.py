@@ -86,8 +86,9 @@ def test_usage_allocation_is_bounded_by_burn_and_emission(inputs: ScoringInputs)
 @PROPS
 @given(scoring_inputs(), st.data())
 def test_any_coalition_gets_less_than_its_burn(inputs: ScoringInputs, data: st.DataObject) -> None:
-    """The owner makes every burn, so a coalition of the owner and any miners 'owns' all of it; its usage
-    reward is at most κ × that burn (κ = 0.95 on every rail) and so below it."""
+    """Card burns name the miner they were made for; the owner makes every pooled burn, so a coalition of the
+    owner and any miners 'owns' those. Its usage reward is at most κ × the card burns naming its own hotkeys plus
+    the pooled burns (κ = 0.95 on every rail), and so below that burn: a coalition nobody burned for gets nothing."""
     result = score(inputs)
     uids = [m.uid for m in result.miners]
     coalition = data.draw(st.sets(st.sampled_from(uids)) if uids else st.just(set()))
@@ -95,10 +96,13 @@ def test_any_coalition_gets_less_than_its_burn(inputs: ScoringInputs, data: st.D
     if inputs.tao_usd_uusd is None:
         assert paid == 0
         return
-    burn_uusd = counted_burn(inputs, "uusd")
+    hotkeys = {m.hotkey for m in result.miners if m.uid in coalition}
+    rails = counted_rails(inputs.economics, inputs.dev_network)
+    own_burn = sum(b.uusd for b in inputs.burns
+                   if b.rail.value in rails and (b.miner_hotkey is None or b.miner_hotkey in hotkeys))
     worth = paid * inputs.tao_usd_uusd / RAO
-    assert worth <= Fraction(19, 20) * burn_uusd
-    assert paid == 0 or worth < burn_uusd
+    assert worth <= Fraction(19, 20) * own_burn
+    assert paid == 0 or worth < own_burn
 
 
 @PROPS
@@ -164,18 +168,20 @@ AMOUNT = st.integers(1, 16_000_000)
     honest=st.lists(AMOUNT, max_size=4),
     honest_burn_share=st.fractions(min_value=0, max_value=2),
     rail=st.sampled_from([Rail.CARD, Rail.FAKE]),
+    coalition_burns=st.booleans(),
     claim_factor=st.fractions(min_value=0, max_value=3),
     unmet=st.integers(0, 50),
     price=st.integers(10_000_000, 2_000_000_000),
     emission=st.integers(10**8, 10**13),
 )
 def test_fabricated_revenue_never_pays_back_its_burn(
-    fake: list[int], honest: list[int], honest_burn_share: Fraction, rail: Rail, claim_factor: Fraction,
-    unmet: int, price: int, emission: int,
+    fake: list[int], honest: list[int], honest_burn_share: Fraction, rail: Rail, coalition_burns: bool,
+    claim_factor: Fraction, unmet: int, price: int, emission: int,
 ) -> None:
     """A miner colludes with the owner: the gateway invents leases worth X on a scarce model (high demand
-    weight), the owner burns exactly β·X for them, and honest miners rent alongside. The miner's usage
-    allocation is always worth less than β·X."""
+    weight), and honest miners rent alongside. Whether the owner burns exactly β·X for the invented leases or
+    (on card, where every burn names its miner) nothing at all, the miner's usage allocation is always worth less
+    than what was burned for it."""
     beta = Fraction(str(ECON.rails[rail.value].beta))
     x = 5 * sum(fake)
     leaves = [lease_leaf(i + 1, period=1, uid=1, pub=1, amount=5 * a, rail=rail, cls="pixel-9")
@@ -184,17 +190,24 @@ def test_fabricated_revenue_never_pays_back_its_burn(
     devices: list[DeviceRecord] = [record(1, uid=1, cls="pixel-9")]
     devices += [record(2 + i, uid=2 + i) for i in range(len(honest))]
     passes = tuple(HiddenJobResult(lease_id(500 + i), device_id(d), True) for i, d in enumerate(range(1, 6)))
-    coalition_burn = beta * x
-    burn_uusd = int(coalition_burn) + int(beta * sum(honest) * honest_burn_share)
+    coalition_burn = beta * x if coalition_burns or rail is Rail.FAKE else Fraction(0)
+    if rail is Rail.CARD:
+        burns = [RailBurn(rail, int(coalition_burn) * RAO // price, int(coalition_burn), miner_hotkey=hotkey(1))]
+        burns += [RailBurn(rail, int(beta * a * honest_burn_share) * RAO // price, int(beta * a * honest_burn_share),
+                           miner_hotkey=hotkey(2 + i)) for i, a in enumerate(honest)]
+    else:
+        burn_uusd = int(coalition_burn) + int(beta * sum(honest) * honest_burn_share)
+        burns = [RailBurn(rail, burn_uusd * RAO // price, burn_uusd)]
     inputs = ScoringInputs(
         economics=ECON, dev_network=True, current_attest_period=CUR, miner_emission_rao=emission,
         tao_usd_uusd=price, devices=tuple(devices), hidden_jobs=passes,
         periods=(PeriodLedger(1, PeriodVerdict.GOOD, tuple(leaves),
                               {rail.value: int((x + sum(honest)) * claim_factor)}),),
-        burns=(RailBurn(rail, burn_uusd * RAO // price, burn_uusd),),
+        burns=tuple(burns),
         demand={"pixel-9": (DemandStat(served_renters=3, unmet_renters=unmet),)},
         owner_hotkey=hotkey(999),
     )
     result = score(inputs)
     paid = {m.uid: m.usage_alloc_rao for m in result.miners}[1]
-    assert paid * price / RAO <= Fraction(19, 20) * coalition_burn < coalition_burn
+    assert paid * price / RAO <= Fraction(19, 20) * coalition_burn
+    assert paid == 0 or paid * price / RAO < coalition_burn

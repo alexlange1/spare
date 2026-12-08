@@ -1,18 +1,25 @@
-"""Buybacks on the fake chain: end to end through closed periods, and the no-double-burn reconciliation."""
+"""Buybacks on the fake chain: one burn per miner end to end through closed periods, gross revenue and carried
+amounts, and reconciliation that never burns twice (also when the node pruned the blocks of the submission)."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from spare.chain.adapter import ChainUnavailable, TxResult
 from spare.chain.fake import FakeChain
 from spare.chain.keys import KeyBundle, dev_bundle
-from spare.gateway.buyback import META_LAST_PERIOD, BuybackService
+from spare.config import Settings
+from spare.gateway.buyback import META_LAST_PERIOD, MIN_BURN_RAO, RESUBMIT_AFTER_BLOCKS, BuybackService
 from spare.gateway.db import Database
-from spare.gateway.keys import load_keys
+from spare.gateway.keys import GatewayKeys, load_keys
+from spare.ledger.leaves import build_adjustment_leaf
 from spare.ledger.period import PeriodBuilder
 from spare.protocol.common import RAO_PER_TAO, ZERO_HASH
 from spare.protocol.ledger import AllocMode, LeafKind, LedgerLeaf, PeriodFile, Rail
@@ -20,6 +27,8 @@ from spare.protocol.ledger import AllocMode, LeafKind, LedgerLeaf, PeriodFile, R
 from .env import DEV, OWNER_URI, EnvFactory, make_settings, phone, until
 
 HEX = "ab" * 32
+PRICE = 500_000_000  # $500 per TAO: 1 uusd = 2 rao
+FIRST = 1_000
 
 
 async def test_buyback_burns_fake_revenue_on_dev_networks(make_env: EnvFactory) -> None:
@@ -32,35 +41,27 @@ async def test_buyback_burns_fake_revenue_on_dev_networks(make_env: EnvFactory) 
     await asyncio.sleep(0.8)
     leaf = (await client.delete(f"/v1/leases/{lid}")).json()["leaf"]
     assert leaf["amount_uusd"] > 0
-    buyback_coldkey = env.gw.keys.buyback_coldkey
+    miner = env.miners[0].hotkey_ss58
+    assert leaf["miner_hotkey"] == miner
 
-    async def burns() -> list[Any]:
-        head = await env.chain.current_block()
-        return [e for e in await env.chain.buyback_events(env.netuid, 0, head)
-                if e.kind == "stake_burn" and e.signer_coldkey == buyback_coldkey]
-
-    async def revenue_burned() -> bool:
+    async def burned() -> Any:
         async with env.gw.db.read() as tx:
-            row = await tx.one("SELECT * FROM buyback_runs WHERE status='done' AND first_period <= ? "
-                               "AND last_period >= ?", (leaf["period"], leaf["period"]))
-        return row is not None
+            return await tx.one("SELECT b.* FROM buyback_burns b JOIN buyback_runs r ON r.last_period = "
+                                "b.run_last_period WHERE b.status='done' AND r.first_period <= ? AND "
+                                "r.last_period >= ?", (leaf["period"], leaf["period"]))
 
-    await until(revenue_burned, within=12)
-    async with env.gw.db.read() as tx:
-        run = await tx.one("SELECT * FROM buyback_runs WHERE status='done' AND last_period >= ?", (leaf["period"],))
-    events = await burns()
+    burn = await until(burned, within=12)
+    events = [e for e in await env.chain.buyback_events(env.netuid, 0, await env.chain.current_block())
+              if e.kind == "stake_burn" and e.signer_coldkey == env.gw.keys.buyback_coldkey]
     assert len(events) == 1
-    burn = events[0]
-    assert burn.hotkey == env.owner.hotkey_ss58 and (burn.block, burn.extrinsic_index) == (run["block"],
-                                                                                            run["extrinsic_index"])
-    assert run["amount_uusd"] == int(Fraction(4, 5) * leaf["amount_uusd"])  # beta(fake) = 0.8
-    assert burn.amount_rao == run["amount_uusd"] * RAO_PER_TAO // 1_000 == run["amount_rao"]
-    # The burn is listed in the header of the period it was recorded in.
-    async with env.gw.db.read() as tx:
-        recorded = await tx.scalar("SELECT period FROM buybacks WHERE block=?", (burn.block,))
-    pf = await until(lambda: _period(client, recorded), within=8)
-    assert [(b.block, b.extrinsic_index, b.amount_rao) for b in pf.header.buybacks] == [
-        (burn.block, burn.extrinsic_index, burn.amount_rao)]
+    event = events[0]
+    assert event.hotkey == miner and (event.block, event.extrinsic_index) == (burn["block"], burn["extrinsic_index"])
+    assert burn["hotkey"] == miner and burn["amount_uusd"] == int(Fraction(4, 5) * leaf["amount_uusd"])  # beta(fake)
+    assert event.amount_rao == burn["amount_uusd"] * RAO_PER_TAO // 1_000 == burn["amount_rao"]
+    # The burn is listed, with the miner it was made for, in the header of the period it was recorded in.
+    pf = await until(lambda: _period(client, burn["period"]), within=8)
+    assert [(b.block, b.extrinsic_index, b.hotkey, b.amount_rao) for b in pf.header.buybacks] == [
+        (event.block, event.extrinsic_index, miner, event.amount_rao)]
 
 
 async def _period(client: Any, period: int) -> PeriodFile | None:
@@ -68,77 +69,241 @@ async def _period(client: Any, period: int) -> PeriodFile | None:
     return PeriodFile.model_validate(response.json()) if response.status_code == 200 else None
 
 
-class LossyChain:
-    """A FakeChain whose stake_burn lands on chain but whose answer is lost (``ChainUnavailable``)."""
-
-    def __init__(self, inner: FakeChain) -> None:
-        self.inner = inner
-        self.lose = False
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.inner, name)
-
-    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
-        result = await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
-        if self.lose:
-            raise ChainUnavailable("connection reset after submission")
-        return result
+# ---------------------------------------------------------------------------------------------- one service
 
 
-def card_leaf(period: int, period_ms: int, miner: str) -> LedgerLeaf:
+def card_leaf(n: int, period: int, period_ms: int, miner: str, amount: int) -> LedgerLeaf:
+    """A one-second card lease of ``miner`` worth ``amount`` uusd that ended in ``period``."""
     start = period * period_ms
-    billed = period_ms - 1
-    price = 60_000_000
-    return LedgerLeaf(kind=LeafKind.LEASE, lease_id="ls_" + "1" * 24, period=period, miner_hotkey=miner,
-                      device_pub=HEX, renter=HEX, rail=Rail.CARD, payment_ref=HEX, price_uusd_per_min=price,
-                      billed_ms=billed, amount_uusd=billed * price // 60_000, demand_class="pixel-8a",
-                      start_ms=start, end_ms=start + billed, receipts_root=HEX, receipt_count=0, gateway_nonce=HEX,
+    return LedgerLeaf(kind=LeafKind.LEASE, lease_id=f"ls_{n:024x}", period=period, miner_hotkey=miner,
+                      device_pub=HEX, renter=HEX, rail=Rail.CARD, payment_ref=HEX, price_uusd_per_min=amount * 60,
+                      billed_ms=1_000, amount_uusd=amount, demand_class="pixel-8a", start_ms=start,
+                      end_ms=start + 1_000, receipts_root=HEX, receipt_count=0, gateway_nonce=HEX,
                       alloc=AllocMode.FILTER, candidate_count=0, candidates_root=HEX)
 
 
-async def test_buyback_skips_without_price_and_never_burns_twice(tmp_path: Path) -> None:
+@dataclass
+class Rig:
+    chain: FakeChain
+    settings: Settings
+    keys: GatewayKeys
+    db: Database
+    netuid: int
+    miners: list[KeyBundle]
+    prev: str = ZERO_HASH
+    next_period: int = FIRST
+
+    def service(self, chain: Any = None) -> BuybackService:
+        return BuybackService(self.settings, self.db, chain or self.chain, self.keys, lambda: 0,
+                              first_period=lambda: FIRST)
+
+    async def close(self, leaves: list[LedgerLeaf]) -> int:
+        """Store the next period's file with ``leaves``; returns the period."""
+        period = self.next_period
+        period_ms = self.settings.timing.ledger_period_ms
+        pf = PeriodBuilder(netuid=self.netuid, period_ms=period_ms, signer=self.keys.signer).build(
+            period, leaves, self.prev)
+        async with self.db.transaction() as tx:
+            await tx.put_period(period, pf.header_hash, pf.model_dump_json(), 0)
+        self.prev, self.next_period = pf.header_hash, period + 1
+        return period
+
+    def leaf(self, n: int, miner: int, amount: int) -> LedgerLeaf:
+        return card_leaf(n, self.next_period, self.settings.timing.ledger_period_ms, self.miners[miner].hotkey_ss58,
+                         amount)
+
+    async def burns(self) -> list[Any]:
+        """Every stake burn on chain (state pruning is switched off to read them all)."""
+        await self.chain.set_state_pruning(None)
+        head = await self.chain.current_block()
+        return [e for e in await self.chain.buyback_events(self.netuid, 0, head) if e.kind == "stake_burn"]
+
+    async def rows(self) -> list[Any]:
+        async with self.db.read() as tx:
+            return [dict(r) for r in await tx.all("SELECT * FROM buyback_burns ORDER BY run_last_period, hotkey")]
+
+
+@pytest.fixture
+async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
     chain = FakeChain()  # instant seal
     owner = dev_bundle(OWNER_URI, OWNER_URI, DEV)
     await chain.fund(owner.coldkey_ss58, 2_000 * RAO_PER_TAO)
     netuid = await chain.ensure_subnet(owner)
+    miners = [dev_bundle(f"//Spare/MinerCold/{i}", f"//Spare/Miner/{i}", DEV) for i in range(3)]
+    for miner in miners:
+        await chain.fund(miner.coldkey_ss58, 10 * RAO_PER_TAO)
+        await chain.register(netuid, miner)
     settings = make_settings(tmp_path / "data", 1)
     keys = load_keys(settings)
-    await chain.fund(keys.buyback_coldkey, 100 * RAO_PER_TAO)
+    await chain.fund(keys.buyback_coldkey or "", 100 * RAO_PER_TAO)
+    await chain.set_tao_usd(PRICE)
     db = Database(tmp_path / "buyback.sqlite3")
     await db.open()
-    period_ms = settings.timing.ledger_period_ms
-    first = 1_000
-    builder = PeriodBuilder(netuid=netuid, period_ms=period_ms, signer=keys.signer)
-    prev = ZERO_HASH
-    async with db.transaction() as tx:
-        for period in (first, first + 1):
-            pf = builder.build(period, [card_leaf(period, period_ms, owner.hotkey_ss58)], prev)
-            await tx.put_period(period, pf.header_hash, pf.model_dump_json(), 0)
-            prev = pf.header_hash
-    lossy = LossyChain(chain)
-    service = BuybackService(settings, db, lossy, keys, lambda: 0, first_period=lambda: first)  # type: ignore[arg-type]
+    try:
+        yield Rig(chain, settings, keys, db, netuid, miners)
+    finally:
+        await db.close()
 
-    await service.step(first + 1)  # no TAO/USD price on chain: skipped, nothing recorded
-    async with db.read() as tx:
+
+async def test_one_burn_per_miner_for_gross_revenue(rig: Rig) -> None:
+    """Every miner's own revenue is burned naming its hotkey. A refund in the run's periods does not lower the burn
+    (buybacks burn gross lease revenue: refunds come out of the owner's margin), and a miner owed less than the
+    chain's minimum stake waits for the next run."""
+    tiny = MIN_BURN_RAO // 2 // 2 * 5 // 4  # β x tiny uusd is worth half the minimum stake at $500 per TAO
+    lease = rig.leaf(1, 0, 10_000_000)
+    await rig.close([lease, rig.leaf(2, 1, 4_000_000), rig.leaf(3, 2, tiny)])
+    refund = build_adjustment_leaf(lease, period=FIRST + 1, adj_seq=1, amount_uusd=-6_000_000)
+    last = await rig.close([refund, rig.leaf(4, 1, 1_000_000)])
+    service = rig.service()
+    await service.plan(last)
+    await service.step()
+    burns = {e.hotkey: e.amount_rao for e in await rig.burns()}
+    assert burns == {rig.miners[0].hotkey_ss58: 8_000_000 * 2, rig.miners[1].hotkey_ss58: 4_000_000 * 2}
+    rows = await rig.rows()
+    assert [(r["hotkey"], r["status"]) for r in rows] == sorted((m.hotkey_ss58, "done") for m in rig.miners[:2])
+    async with rig.db.read() as tx:
+        owed = {r[0]: r[1] for r in await tx.all("SELECT hotkey, amount_uusd FROM buyback_owed")}
+        assert await tx.get_meta(META_LAST_PERIOD) == str(last)
+    assert owed[rig.miners[2].hotkey_ss58] == tiny * 4 // 5 and owed[rig.miners[0].hotkey_ss58] == 0
+
+    # the next run adds the carried amount: now above the minimum
+    nxt = await rig.close([rig.leaf(5, 2, tiny)])
+    nxt = await rig.close([])
+    await service.plan(nxt)
+    await service.step()
+    assert {e.hotkey: e.amount_rao for e in (await rig.burns())[2:]} == {
+        rig.miners[2].hotkey_ss58: 2 * (tiny * 4 // 5) * 2}
+
+
+async def test_no_price_means_no_run(rig: Rig) -> None:
+    await rig.chain.set_tao_usd(None)
+    last = await rig.close([rig.leaf(1, 0, 10_000_000)])
+    last = await rig.close([])
+    service = rig.service()
+    await service.plan(last)
+    await service.step()
+    async with rig.db.read() as tx:
         assert await tx.scalar("SELECT COUNT(*) FROM buyback_runs") == 0
-        assert await tx.get_meta(META_LAST_PERIOD) is None
-    await chain.set_tao_usd(500_000_000)
-    lossy.lose = True
-    await service.step(first + 1)  # the burn lands but the answer is lost
-    async with db.read() as tx:
-        run = await tx.one("SELECT * FROM buyback_runs")
-    assert run["status"] == "pending"
-    revenue = 2 * card_leaf(first, period_ms, owner.hotkey_ss58).amount_uusd
-    assert run["amount_uusd"] == int(Fraction(4, 5) * revenue) and run["amount_rao"] == run["amount_uusd"] * 2
-    lossy.lose = False
-    await service.step(first + 1)  # reconciles from chain events instead of burning again
-    await service.step(first + 2)  # nothing due
-    events = await chain.buyback_events(netuid, 0, await chain.current_block())
-    assert len([e for e in events if e.kind == "stake_burn"]) == 1
-    async with db.read() as tx:
-        run = await tx.one("SELECT * FROM buyback_runs")
-        assert run["status"] == "done" and (run["block"], run["extrinsic_index"]) == (events[0].block,
-                                                                                       events[0].extrinsic_index)
-        assert await tx.get_meta(META_LAST_PERIOD) == str(first + 1)
-        assert await tx.scalar("SELECT COUNT(*) FROM buybacks") == 1
-    await db.close()
+        assert await tx.get_meta(META_LAST_PERIOD) is None  # the revenue keeps accumulating
+
+
+class LossyChain:
+    """A FakeChain whose stake_burn lands on chain but whose answer is lost (``ChainUnavailable``)."""
+
+    def __init__(self, inner: FakeChain, *, lands: bool = True) -> None:
+        self.inner = inner
+        self.lands = lands
+        self.lose = 1  # answers still to lose
+        self.searched: list[tuple[int, int]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def buyback_events(self, netuid: int, from_block: int, to_block: int) -> list[Any]:
+        self.searched.append((from_block, to_block))
+        return await self.inner.buyback_events(netuid, from_block, to_block)
+
+    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
+        if self.lose and not self.lands:
+            self.lose -= 1
+            raise ChainUnavailable("connection reset before the extrinsic reached a node")
+        result = await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
+        if self.lose:
+            self.lose -= 1
+            raise ChainUnavailable("connection reset after submission")
+        return result
+
+
+async def _one_pending_burn(rig: Rig, chain: LossyChain) -> BuybackService:
+    last = await rig.close([rig.leaf(1, 0, 10_000_000)])
+    last = await rig.close([])
+    service = rig.service(chain)
+    await service.plan(last)
+    await service.step()
+    assert [r["status"] for r in await rig.rows()] == ["pending"]
+    return service
+
+
+async def test_an_unknown_outcome_is_found_on_chain_and_never_burned_twice(rig: Rig) -> None:
+    lossy = LossyChain(rig.chain)
+    service = await _one_pending_burn(rig, lossy)
+    await rig.chain.mine(3)
+    await service.step()  # a few blocks later: found among the events, adopted
+    events = await rig.burns()
+    rows = await rig.rows()
+    assert len(events) == 1 and rows[0]["status"] == "done"
+    assert (rows[0]["block"], rows[0]["extrinsic_index"]) == (events[0].block, events[0].extrinsic_index)
+    await rig.chain.mine(RESUBMIT_AFTER_BLOCKS + 5)
+    await service.step()
+    assert len(await rig.burns()) == 1
+
+
+async def test_pruned_blocks_are_settled_by_the_nonce(rig: Rig) -> None:
+    """The node keeps 256 blocks and the gateway reconciles only 300 blocks later: the events are gone, but the
+    buyback coldkey's nonce shows the burn was included, so it is never sent again and later runs proceed."""
+    lossy = LossyChain(rig.chain)
+    service = await _one_pending_burn(rig, lossy)
+    await rig.chain.set_state_pruning(256)
+    await rig.chain.mine(300)
+    await service.step()
+    rows = await rig.rows()
+    assert rows[0]["status"] == "done" and rows[0]["block"] is None  # included, not located
+    assert len(await rig.burns()) == 1
+    nxt = await rig.close([rig.leaf(2, 1, 5_000_000)])
+    nxt = await rig.close([])
+    await service.plan(nxt)
+    await service.step()
+    assert [e.hotkey for e in await rig.burns()] == [rig.miners[0].hotkey_ss58, rig.miners[1].hotkey_ss58]
+
+
+async def test_a_burn_that_never_landed_is_sent_again_after_its_era(rig: Rig) -> None:
+    dropped = LossyChain(rig.chain, lands=False)
+    service = await _one_pending_burn(rig, dropped)
+    for _ in range(3):
+        await rig.chain.mine(5)
+        await service.step()  # not on chain, but it could still be included: wait
+    assert [r["status"] for r in await rig.rows()] == ["pending"] and await rig.burns() == []
+    await rig.chain.mine(RESUBMIT_AFTER_BLOCKS)
+    await service.step()
+    assert [r["status"] for r in await rig.rows()] == ["done"] and len(await rig.burns()) == 1
+    searched = sorted(dropped.searched)  # finalized blocks only, each block once
+    assert all(a[1] < b[0] for a, b in zip(searched, searched[1:], strict=False))
+
+
+async def test_a_never_included_burn_with_pruned_blocks_is_sent_again(rig: Rig) -> None:
+    """The events are pruned, the nonce is unchanged and the era is over: it can never be included, so it is
+    sent again."""
+    dropped = LossyChain(rig.chain, lands=False)
+    service = await _one_pending_burn(rig, dropped)
+    await rig.chain.set_state_pruning(64)
+    await rig.chain.mine(RESUBMIT_AFTER_BLOCKS + 3)  # the era is finalized (finality lags two blocks)
+    await service.step()
+    assert [r["status"] for r in await rig.rows()] == ["done"] and len(await rig.burns()) == 1
+
+
+class RefusingChain(LossyChain):
+    """A FakeChain that refuses the next stake burn (as on a drained buyback coldkey)."""
+
+    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
+        if self.lose:
+            self.lose -= 1
+            return TxResult(False, block=await self.inner.current_block(), extrinsic_index=1,
+                            message="NotEnoughBalanceToStake")
+        return await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
+
+
+async def test_a_refused_burn_is_owed_again(rig: Rig) -> None:
+    last = await rig.close([rig.leaf(1, 0, 10_000_000)])
+    last = await rig.close([])
+    service = rig.service(RefusingChain(rig.chain))
+    await service.plan(last)
+    await service.step()
+    assert [r["status"] for r in await rig.rows()] == ["failed"]
+    async with rig.db.read() as tx:
+        assert await tx.scalar("SELECT amount_uusd FROM buyback_owed WHERE hotkey=?",
+                               (rig.miners[0].hotkey_ss58,)) == 8_000_000
+    nxt = await rig.close([])
+    nxt = await rig.close([])
+    await service.plan(nxt)
+    await service.step()
+    assert [(e.hotkey, e.amount_rao) for e in await rig.burns()] == [(rig.miners[0].hotkey_ss58, 16_000_000)]

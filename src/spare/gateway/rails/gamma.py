@@ -2,14 +2,16 @@
 
 1. The renter links a hotkey to the account by signing a gateway challenge with it (sr25519):
    ``spare-link:v1:<account_id>:<nonce>:<expires_ms>`` (wire models and the message builder in
-   :mod:`spare.protocol.renter`).
+   :mod:`spare.protocol.renter`). An account has at most :data:`MAX_CHALLENGES_PER_ACCOUNT` open challenges and
+   ``GatewayConfig.gamma_max_links_per_account`` linked hotkeys.
 2. The renter spends gamma at the service hotkey (``SpendGamma``).
-3. The gateway polls ``chain.gamma_spent(netuid, service_hotkey, hotkey, block)`` at finalized blocks and
-   credits every increase: 1 gamma unit = 0.001 uusd (10^9 units per USD). Fractions of a uusd carry over.
-   Each credited delta is one balance entry with payment reference ``<hotkey>:<block>``.
+3. The gateway reads every spender's cumulative spend at the service hotkey with one ``chain.gamma_spends`` at the
+   finalized head (one chain read per poll, however many hotkeys are linked) and credits every increase of a linked
+   hotkey: 1 gamma unit = 0.001 uusd (10^9 units per USD). Fractions of a uusd carry over. Each credited delta is
+   one balance entry with payment reference ``<hotkey>:<block>``.
 
-The cumulative spend over all linked hotkeys and the block it was read at go into every period header
-(``gamma_spent_cum`` / ``gamma_block``), so validators can compare gamma revenue with the chain.
+The cumulative spend of the linked hotkeys in uusd (rounded down) and the block it was read at go into every period
+header (``gamma_spent_cum_uusd`` / ``gamma_block``), so validators can bound the gateway's gamma revenue by the chain.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from ...chain.adapter import ChainAdapter, ChainError
@@ -26,7 +29,7 @@ from ...protocol.ledger import Rail
 from ...protocol.renter import ErrorCode, GammaChallenge, GammaLink, GammaLinkRequest, Topup, link_message
 from ..auth import Account
 from ..billing import Billing
-from ..db import Database
+from ..db import Database, Tx
 from ..errors import ApiError
 from ..util import Clock
 
@@ -34,7 +37,9 @@ log = logging.getLogger(__name__)
 
 UNITS_PER_UUSD = 1_000  # 10^9 gamma units per USD, 10^6 uusd per USD
 CHALLENGE_TTL_MS = 10 * 60_000
-META_SPENT_CUM = "gamma_spent_cum"
+MAX_CHALLENGES_PER_ACCOUNT = 5
+MAX_CHALLENGES = 100_000  # open challenges of all accounts together
+META_SPENT_CUM = "gamma_spent_cum_uusd"
 META_SPENT_BLOCK = "gamma_block"
 
 
@@ -58,7 +63,8 @@ class GammaRail:
         self._clock = clock
         self._service_hotkey = service_hotkey
         self._poll_interval_s = poll_interval_s
-        self._pending: dict[str, _Pending] = {}
+        self._pending: OrderedDict[str, _Pending] = OrderedDict()  # in creation order, so in expiry order
+        self._open: dict[str, int] = {}  # account_id -> its open challenges
 
     @property
     def enabled(self) -> bool:
@@ -80,21 +86,48 @@ class GammaRail:
     # ------------------------------------------------------------------ linking
 
     def challenge(self, account: Account) -> GammaChallenge:
-        """A single-use challenge for ``account`` (valid 10 minutes)."""
+        """A single-use challenge for ``account`` (valid 10 minutes).
+
+        Raises:
+            ApiError: RATE_LIMITED when the account (or the gateway) has too many open challenges.
+        """
         self._require_enabled()
         now = self._clock()
-        self._pending = {k: v for k, v in self._pending.items() if v.expires_ms > now}
+        self._expire(now)
+        if self._open.get(account.account_id, 0) >= MAX_CHALLENGES_PER_ACCOUNT:
+            raise ApiError(ErrorCode.RATE_LIMITED, f"at most {MAX_CHALLENGES_PER_ACCOUNT} link challenges may be open; "
+                                                   "use one or let it expire")
+        if len(self._pending) >= MAX_CHALLENGES:
+            raise ApiError(ErrorCode.RATE_LIMITED, "too many open link challenges, try again later")
         expires = now + CHALLENGE_TTL_MS
         text = link_message(account.account_id, secrets.token_hex(16), expires)
         self._pending[text] = _Pending(account.account_id, expires)
+        self._open[account.account_id] = self._open.get(account.account_id, 0) + 1
         return GammaChallenge(challenge=text, expires_ms=expires)
+
+    def _expire(self, now: int) -> None:
+        while self._pending:
+            text, pending = next(iter(self._pending.items()))
+            if pending.expires_ms > now:
+                return
+            self._forget(text)
+
+    def _forget(self, challenge: str) -> None:
+        pending = self._pending.pop(challenge, None)
+        if pending is None:
+            return
+        left = self._open.get(pending.account_id, 0) - 1
+        if left > 0:
+            self._open[pending.account_id] = left
+        else:
+            self._open.pop(pending.account_id, None)
 
     async def link(self, account: Account, request: GammaLinkRequest) -> GammaLink:
         """Link ``request.hotkey`` to ``account`` after checking its signature over the challenge.
 
         Raises:
             ApiError: INVALID_REQUEST (unknown/expired challenge), UNAUTHORIZED (bad signature), FORBIDDEN
-                (hotkey linked to another account).
+                (hotkey linked to another account, or the account has ``gamma_max_links_per_account`` hotkeys).
         """
         service = self._require_enabled()
         pending = self._pending.get(request.challenge)
@@ -102,13 +135,18 @@ class GammaRail:
             raise ApiError(ErrorCode.INVALID_REQUEST, "unknown or expired challenge")
         if not sr25519.verify(request.hotkey, request.challenge.encode("utf-8"), request.signature):
             raise ApiError(ErrorCode.UNAUTHORIZED, "the signature does not verify for this hotkey")
-        self._pending.pop(request.challenge, None)
+        self._forget(request.challenge)
         now = self._clock()
+        cap = self._settings.gateway.gamma_max_links_per_account
         async with self._db.transaction() as tx:
             owner = await tx.scalar("SELECT account_id FROM gamma_links WHERE hotkey=?", (request.hotkey,))
             if owner is not None and owner != account.account_id:
                 raise ApiError(ErrorCode.FORBIDDEN, "this hotkey is linked to another account")
             if owner is None:
+                linked = await tx.scalar("SELECT COUNT(*) FROM gamma_links WHERE account_id=?",
+                                         (account.account_id,), 0)
+                if linked >= cap:
+                    raise ApiError(ErrorCode.FORBIDDEN, f"at most {cap} hotkeys may be linked to one account")
                 await tx.execute("INSERT INTO gamma_links(hotkey, account_id, linked_ms) VALUES(?, ?, ?)",
                                  (request.hotkey, account.account_id, now))
             linked_ms = await tx.scalar("SELECT linked_ms FROM gamma_links WHERE hotkey=?", (request.hotkey,))
@@ -120,45 +158,38 @@ class GammaRail:
     # ------------------------------------------------------------------ crediting
 
     async def poll_once(self) -> int:
-        """Read ``gamma_spent`` for every linked hotkey at the finalized head and credit increases.
+        """Read every hotkey's spend at the service hotkey at the finalized head (one chain read) and credit the
+        increases of the linked hotkeys, in one transaction with the cumulative spend for the period headers.
 
-        Returns the number of credits written. Raises :class:`ChainError` on chain failures (nothing is written
-        for a hotkey whose read failed).
+        Returns the number of credits written. Raises :class:`ChainError` on chain failures (nothing is written).
         """
         service = self._service_hotkey
         if not self.enabled or service is None:
             return 0
         block = await self._chain.finalized_block()
-        async with self._db.read() as tx:
-            links = await tx.all("SELECT hotkey, account_id, spent_units FROM gamma_links ORDER BY hotkey")
+        spends = await self._chain.gamma_spends(self._settings.netuid, service, block)
         credits = 0
         total = 0
-        for link in links:
-            spent = await self._chain.gamma_spent(self._settings.netuid, service, link["hotkey"], block)
-            total += max(spent, int(link["spent_units"]))
-            if await self._apply(link["hotkey"], link["account_id"], int(link["spent_units"]), spent, block):
-                credits += 1
         async with self._db.transaction() as tx:
-            await tx.set_meta(META_SPENT_CUM, str(total))
+            for link in await tx.all("SELECT hotkey, account_id, spent_units FROM gamma_links ORDER BY hotkey"):
+                before, spent = int(link["spent_units"]), spends.get(link["hotkey"], 0)
+                total += max(spent, before)
+                if await self._apply(tx, link["hotkey"], link["account_id"], before, spent, block):
+                    credits += 1
+            await tx.set_meta(META_SPENT_CUM, str(total // UNITS_PER_UUSD))
             await tx.set_meta(META_SPENT_BLOCK, str(block))
         return credits
 
-    async def _apply(self, hotkey: str, account_id: str, before: int, spent: int, block: int) -> bool:
+    async def _apply(self, tx: Tx, hotkey: str, account_id: str, before: int, spent: int, block: int) -> bool:
         if spent < before:
             log.warning("gamma_spent went down; ignoring", extra={"event": "gamma_regressed", "hotkey": hotkey})
             return False
         if spent == before:
             return False
         uusd = spent // UNITS_PER_UUSD - before // UNITS_PER_UUSD
-        async with self._db.transaction() as tx:
-            changed = await tx.execute(
-                "UPDATE gamma_links SET spent_units=?, spent_block=? WHERE hotkey=? AND spent_units=?",
-                (spent, block, hotkey, before))
-            if changed != 1:
-                return False
-            if uusd > 0:
-                await self._billing.credit(tx, account_id, Rail.GAMMA, uusd, f"gamma:{hotkey}:{block}",
-                                           f"{hotkey}:{block}")
+        await tx.execute("UPDATE gamma_links SET spent_units=?, spent_block=? WHERE hotkey=?", (spent, block, hotkey))
+        if uusd > 0:
+            await self._billing.credit(tx, account_id, Rail.GAMMA, uusd, f"gamma:{hotkey}:{block}", f"{hotkey}:{block}")
         return uusd > 0
 
     async def run(self) -> None:

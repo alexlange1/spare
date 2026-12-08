@@ -121,16 +121,19 @@ class PeriodLedger:
 
 @dataclass(frozen=True)
 class RailBurn:
-    """Verified buy-and-burn for one rail over the window.
+    """Verified buy-and-burn for one rail over the window, pooled or for one miner.
 
-    ``rao`` is the TAO actually spent on the burn (``AddStakeBurn`` by the buyback coldkey for card,
-    ``GammaMinted`` for gamma). ``uusd`` is its USD value used for the per-rail scale: card = rao × TAO/USD,
-    gamma = Δ ``gamma_spent`` at the service hotkey.
+    ``rao`` is the TAO spent on the burn and ``uusd`` its USD value used for the scale. Card burns are attributed:
+    one burn per miner hotkey (``miner_hotkey``) = the ``AddStakeBurn`` s by the buyback coldkey naming that
+    hotkey, ``uusd`` = rao × TAO/USD. Gamma (and fake on dev networks) is pooled (``miner_hotkey`` None): the
+    claimed revenue of the window × β once the gateway's cumulative gamma claims are verified against the gamma
+    spent at its service hotkey. A rail's burns are either one pooled burn or per-miner burns, never both.
     """
 
     rail: Rail
     rao: int
     uusd: int
+    miner_hotkey: str | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,9 @@ class MinerBreakdown:
     availability_score: Fraction
     availability_frac: Fraction
     weight: float
+    burn_scales: Mapping[str, Fraction] = field(default_factory=dict)  # rail -> s of the rails it earned on
+    usage_debt_uusd: int = 0  # refunds of its leases beyond its revenue in the window
+    usage_debt_rao: Fraction = Fraction(0)  # that debt as usage pay, deducted from its weight
 
     def to_miner_score(self) -> MinerScore:
         """The public status row (``protocol.status.MinerScore``) for this miner."""
@@ -219,6 +225,8 @@ class MinerBreakdown:
             usage_alloc_rao=int(self.usage_alloc_rao),
             availability_frac=float(self.availability_frac),
             weight=self.weight,
+            burn_scales={rail: float(scale) for rail, scale in sorted(self.burn_scales.items())},
+            usage_debt_uusd=self.usage_debt_uusd,
         )
 
 
@@ -232,7 +240,8 @@ class ScoringResult:
         u_eff: share of miner emission paid as usage (``ΣA / E``).
         usage_pool_rao: the usage pool ``U``.
         usage_alloc_rao: uid → usage allocation in whole rao (rounded down), for miners with any.
-        rail_scales: rail name → verified-burn scale ``s_rail``.
+        rail_scales: rail name → verified-burn scale ``s_rail`` of the pooled rails (per-miner scales are in the
+            miners' ``burn_scales``).
         demand_weights: demand class → demand weight ``dw``.
         notes: human-readable remarks about excluded data, in a deterministic order.
     """
@@ -302,8 +311,12 @@ def validate_inputs(inputs: ScoringInputs) -> None:
     _check_identities(inputs.devices)
     _require_unique((j.lease_id for j in inputs.hidden_jobs), "hidden-job lease_id")
     _require_unique((p.nonce for p in inputs.probes), "probe nonce")
-    _require_unique((b.rail for b in inputs.burns), "burn rail")
+    _require_unique(((b.rail.value, b.miner_hotkey) for b in inputs.burns), "burn rail and miner")
     for burn in inputs.burns:
         if burn.rao < 0 or burn.uusd < 0:
             raise ScoringInputError(f"negative burn on rail {burn.rail.value}")
+    pooled = {b.rail.value for b in inputs.burns if b.miner_hotkey is None}
+    mixed = sorted(pooled & {b.rail.value for b in inputs.burns if b.miner_hotkey is not None})
+    if mixed:
+        raise ScoringInputError(f"rail {mixed[0]} has both a pooled burn and burns for miners")
     _check_periods(inputs.periods)

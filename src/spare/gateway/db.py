@@ -26,7 +26,7 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS balance_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL REFERENCES accounts(account_id),
     rail TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('credit', 'charge')),
+    kind TEXT NOT NULL CHECK (kind IN ('credit', 'charge', 'refund')),
     amount_uusd INTEGER NOT NULL,
     ref TEXT NOT NULL,
     rail_ref TEXT NOT NULL,
@@ -162,23 +162,40 @@ CREATE TABLE IF NOT EXISTS commitments (
 CREATE TABLE IF NOT EXISTS buyback_runs (
     last_period INTEGER PRIMARY KEY,
     first_period INTEGER NOT NULL,
-    revenue_json TEXT NOT NULL,
+    tao_usd_uusd INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS buyback_burns (
+    run_last_period INTEGER NOT NULL,
+    hotkey TEXT NOT NULL,
     amount_uusd INTEGER NOT NULL,
     amount_rao INTEGER NOT NULL,
-    tao_usd_uusd INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    submit_block INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'pending', 'done', 'failed')),
+    submit_block INTEGER,
+    nonce INTEGER,
     block INTEGER,
     extrinsic_index INTEGER,
+    period INTEGER,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_last_period, hotkey)
+);
+CREATE INDEX IF NOT EXISTS buyback_burns_status ON buyback_burns(status);
+CREATE INDEX IF NOT EXISTS buyback_burns_period ON buyback_burns(period);
+CREATE TABLE IF NOT EXISTS buyback_owed (
+    hotkey TEXT PRIMARY KEY,
+    amount_uusd INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS card_refunds (
+    payment_intent TEXT PRIMARY KEY,
+    refunded_uusd INTEGER NOT NULL DEFAULT 0,
+    disputed_uusd INTEGER NOT NULL DEFAULT 0,
+    applied_uusd INTEGER NOT NULL DEFAULT 0,
     updated_ms INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS buybacks (
-    block INTEGER NOT NULL,
-    idx INTEGER NOT NULL,
-    amount_rao INTEGER NOT NULL,
-    period INTEGER NOT NULL,
-    run_last_period INTEGER NOT NULL,
-    PRIMARY KEY (block, idx)
+CREATE TABLE IF NOT EXISTS card_disputes (
+    dispute_id TEXT PRIMARY KEY,
+    payment_intent TEXT NOT NULL,
+    amount_uusd INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS demand_events (
     period INTEGER NOT NULL,
@@ -215,6 +232,23 @@ DROP TABLE IF EXISTS available_snapshots;
 UPDATE meta SET value = '2' WHERE key = 'schema_version';
 COMMIT;
 """
+
+# Schema 2 -> 3: one burn per miner (buyback_runs, buyback_burns, buyback_owed instead of buyback_runs and buybacks),
+# card refunds (card_refunds, card_disputes, balance entries of kind 'refund'). Schema 2 period headers name
+# gamma_spent_cum and buybacks without a hotkey, so a ledger of schema 2 cannot be continued either. One script, so
+# the whole step is one transaction; SCHEMA is a constant.
+_MIGRATE_2_TO_3 = """
+BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS buyback_runs;
+DROP TABLE IF EXISTS buybacks;
+ALTER TABLE balance_entries RENAME TO balance_entries_v2;
+DROP INDEX IF EXISTS balance_entries_account;
+""" + SCHEMA + """
+INSERT INTO balance_entries SELECT * FROM balance_entries_v2;
+DROP TABLE balance_entries_v2;
+UPDATE meta SET value = '3' WHERE key = 'schema_version';
+COMMIT;
+"""  # noqa: S608
 
 
 class DatabaseError(RuntimeError):
@@ -291,8 +325,8 @@ class Database:
                 row = await cur.fetchone()
             if row is None:
                 await conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
-            elif row[0] == "1":
-                await _migrate_from_1(conn)
+            elif row[0] in ("1", "2"):
+                await _migrate(conn, int(row[0]))
             elif int(row[0]) != SCHEMA_VERSION:
                 raise DatabaseError(f"database schema {row[0]} is not {SCHEMA_VERSION}")
         except BaseException:
@@ -532,14 +566,19 @@ class Tx:
             (first_period, last_period))
 
 
-async def _migrate_from_1(conn: aiosqlite.Connection) -> None:
+async def _migrate(conn: aiosqlite.Connection, version: int) -> None:
+    """Migrate a schema 1 or 2 database. Their period headers cannot be chained to (schema 1 headers have no up_ms,
+    schema 2 headers the old gamma and buyback fields), so only a database without a closed period moves on."""
     async with conn.execute("SELECT COUNT(*) FROM period_headers") as cur:
         row = await cur.fetchone()
     if row is not None and row[0]:
-        raise DatabaseError("the database holds ledger periods of schema 1, whose headers have no up_ms: "
-                            "start the gateway on a new state directory (scripts.local_stack --reset)")
-    await conn.executescript(_MIGRATE_1_TO_2)
-    log.info("gateway database migrated to schema 2", extra={"event": "db_migrated"})
+        raise DatabaseError(f"the database holds ledger periods of schema {version}, whose headers the current "
+                            "ledger cannot chain to: start the gateway on a new state directory "
+                            "(scripts.local_stack --reset)")
+    if version == 1:
+        await conn.executescript(_MIGRATE_1_TO_2)
+    await conn.executescript(_MIGRATE_2_TO_3)
+    log.info("gateway database migrated to schema %d", SCHEMA_VERSION, extra={"event": "db_migrated"})
 
 
 def _lease(row: aiosqlite.Row) -> LeaseRecord:

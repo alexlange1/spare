@@ -19,7 +19,21 @@ from spare.scoring import (
     score,
 )
 
-from .builders import CUR, ECON, HOUR_MS, RAO, admitted, device_id, device_pub, hotkey, jobs, lease_leaf, probes, record
+from .builders import (
+    CUR,
+    ECON,
+    HOUR_MS,
+    RAO,
+    adjustment_leaf,
+    admitted,
+    device_id,
+    device_pub,
+    hotkey,
+    jobs,
+    lease_leaf,
+    probes,
+    record,
+)
 
 OK, BAD, TIMEOUT, UNKNOWN = ProbeOutcome.OK, ProbeOutcome.BAD_SIG, ProbeOutcome.TIMEOUT, ProbeOutcome.UNKNOWN
 PRICE = 400_000_000  # $400 per TAO
@@ -216,6 +230,8 @@ def test_bad_period_zeroes_only_itself() -> None:
         (lambda i: replace(i, hidden_jobs=(*i.hidden_jobs, i.hidden_jobs[0])), "hidden-job lease_id"),
         (lambda i: replace(i, probes=(*i.probes, i.probes[0])), "probe nonce"),
         (lambda i: replace(i, burns=(*i.burns, i.burns[0])), "burn rail"),
+        (lambda i: replace(i, burns=(*i.burns, RailBurn(Rail.CARD, 1, 1, miner_hotkey=hotkey(1)))),
+         "both a pooled burn and burns for miners"),
         (lambda i: replace(i, burns=(RailBurn(Rail.CARD, -1, 0),)), "negative burn"),
         (lambda i: replace(i, miner_emission_rao=-1), "emission"),
         (lambda i: replace(i, tao_usd_uusd=-5), "TAO/USD"),
@@ -252,3 +268,46 @@ def test_hidden_jobs_follow_the_phone_across_hotkeys() -> None:
     ), hidden_jobs=(*base.hidden_jobs, HiddenJobResult("ls_" + "e" * 24, device_id(3), True)))
     rows = {m.uid: m for m in score(moved).miners}
     assert rows[8].reliability == Fraction(10, 11) and rows[8].tests_passed == 1
+
+
+# --- refunds -------------------------------------------------------------------------------------------------
+
+
+def refund_window(*, refund: bool, honest_burn_uusd: int = 80_000_000) -> ScoringInputs:
+    """Honest miner 1 earns $100 by card and the owner burns $80 naming it. Miner 2 earns nothing in the window;
+    with ``refund`` a $50 chargeback of one of its earlier leases lands here. Both phones are admitted all period."""
+    leaves = [lease_leaf(1, period=1, uid=1, pub=1, amount=50_000_000),
+              lease_leaf(2, period=1, uid=1, pub=1, amount=50_000_000)]
+    if refund:
+        leaves.append(adjustment_leaf(7, period=1, uid=2, pub=2, amount=-50_000_000))
+    return ScoringInputs(
+        economics=ECON, dev_network=False, current_attest_period=CUR, miner_emission_rao=10**15, tao_usd_uusd=PRICE,
+        devices=(record(1, uid=1), record(2, uid=2)), hidden_jobs=tuple(jobs(1, [True]) + jobs(2, [True])),
+        probes=tuple(probes(1, [OK], period=1) + probes(2, [OK], period=1)),
+        periods=(PeriodLedger(1, PeriodVerdict.GOOD, tuple(leaves), {"card": sum(x.amount_uusd for x in leaves)},
+                              HOUR_MS, (admitted(1), admitted(2))),),
+        burns=(RailBurn(Rail.CARD, honest_burn_uusd * RAO // PRICE, honest_burn_uusd, miner_hotkey=hotkey(1)),),
+    )
+
+
+def test_a_refund_of_one_miner_never_costs_another() -> None:
+    """Buybacks burn gross revenue per miner, so another miner's chargeback in the window neither lowers the honest
+    miner's burn nor its usage pay: it keeps $76 (it fell to $38 when the refund diluted one pooled scale)."""
+    clean, refunded = score(refund_window(refund=False)), score(refund_window(refund=True))
+    paid = {m.uid: m.usage_alloc_rao * PRICE / RAO for m in refunded.miners}
+    assert paid[1] == 76_000_000 and paid[2] == 0
+    assert refunded.usage_alloc_rao == clean.usage_alloc_rao
+    assert {m.uid: m.burn_scales for m in refunded.miners}[1] == {"card": 1}
+
+
+def test_a_refunded_miner_pays_it_back_from_its_weight() -> None:
+    """Miner 2 has no revenue in the refund window: the refund is a debt of 0.95 × 0.8 × $50 = $38 (as usage pay at
+    $400 per TAO) taken from its weight; miner 1 gets what miner 2 loses."""
+    clean, refunded = score(refund_window(refund=False)), score(refund_window(refund=True))
+    assert clean.weights is not None and refunded.weights is not None
+    two = {m.uid: m for m in refunded.miners}[2]
+    assert (two.usage_debt_uusd, two.usage_debt_rao) == (50_000_000, Fraction(38_000_000) * RAO / PRICE)
+    lost = float(two.usage_debt_rao / 10**15)
+    assert refunded.weights[2] == pytest.approx(clean.weights[2] - lost, rel=1e-9)
+    assert refunded.weights[1] == pytest.approx(clean.weights[1] + lost, rel=1e-9)
+    assert two.to_miner_score().usage_debt_uusd == 50_000_000

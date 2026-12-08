@@ -1,30 +1,39 @@
-"""Buybacks of card revenue (D3, ARCHITECTURE §7 "Periods").
+"""Buybacks of card revenue, one burn per miner (D3, ARCHITECTURE §7 "Periods").
 
-Every ``buyback_interval_periods`` closed periods the gateway buys back ``β_rail x revenue_rail`` for the card
-rail (plus the fake rail on dev networks) since the last buyback: the micro-USD amount is converted to TAO at
-the chain oracle price (``chain.tao_usd_uusd``; no price means skip and retry at the next close, revenue keeps
-accumulating) and burned with ``chain.stake_burn`` signed by the buyback coldkey, ``hotkey_ss58`` = the owner
-hotkey. The resulting ``(block, extrinsic_index)`` is listed in the header of the period it was recorded in.
+Every ``buyback_interval_periods`` closed periods a run turns each miner's GROSS positive card lease revenue (plus
+the fake rail's on dev networks) in those periods into ``β_rail x revenue`` micro-USD owed to that miner's hotkey,
+on top of what it was owed before. Refunds never lower a burn: they come out of the owner's margin. A miner whose
+owed amount reaches the chain's minimum stake at the run's TAO/USD price (``chain.tao_usd_uusd``; no price means
+skip and retry at the next close, revenue keeps accumulating) gets one ``StakeBurn`` signed by the buyback coldkey
+with ``hotkey_ss58`` = its hotkey, so validators can attribute every burn to the miner it was made for; smaller
+amounts carry over to the next run. A located burn is listed, with its hotkey, in the header of the period it was
+recorded in.
 
-Nothing burns twice: each run is persisted as ``pending`` with the head block before it is submitted. When a
-submission fails with :class:`~spare.chain.adapter.ChainUnavailable` (the burn may or may not have landed),
-the next attempt first scans ``chain.buyback_events`` from that block for a matching ``AddStakeBurn`` by the
-buyback coldkey and adopts it; only if none appears within ``RESUBMIT_AFTER_BLOCKS`` is it submitted again.
+Burns are sent one at a time by a supervised loop (:meth:`BuybackService.run`), never from the ledger's close hook.
+Nothing burns twice: before it is submitted, a burn is persisted as ``pending`` with the head block and the buyback
+coldkey's account nonce. When a submission's outcome is unknown (:class:`~spare.chain.adapter.ChainUnavailable`),
+the loop looks for its ``AddStakeBurn`` in the finalized blocks since, within seconds and so well inside the node's
+state window, and submits it again only once its mortal era (``ERA_BLOCKS``) is finalized without it. If those blocks
+are already pruned, the nonce decides: a nonce past the persisted one means the extrinsic was included (recorded
+without a location, with an alert: it is never sent twice), an unchanged one after the era that it never can be. The
+buyback coldkey must sign nothing else.
 """
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Callable
 from fractions import Fraction
+from typing import Any
 
-from ..chain.adapter import ChainAdapter, ChainError, ChainUnavailable
+from ..chain.adapter import ChainAdapter, ChainError, ChainUnavailable, StateUnavailable
 from ..config import Settings
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO
-from ..protocol.ledger import PeriodFile, Rail
-from .db import Database
+from ..protocol.ledger import LeafKind, PeriodFile, Rail
+from .db import Database, Tx
 from .keys import GatewayKeys
 from .util import Clock
 
@@ -32,146 +41,218 @@ log = logging.getLogger(__name__)
 
 META_LAST_PERIOD = "buyback_last_period"
 MIN_BURN_RAO = 2_000_000  # the chain's minimum stake (0.002 TAO)
-RESUBMIT_AFTER_BLOCKS = 10
+ERA_BLOCKS = 128  # the SDK's mortal era for extrinsics: an extrinsic not included within it never will be
+RESUBMIT_AFTER_BLOCKS = ERA_BLOCKS + 8  # the era counts from the signing block, a little after submit_block
 
-BUYBACKS = METRICS.counter("spare_gateway_buybacks_total", "Buyback runs.", ("outcome",))
+BUYBACKS = METRICS.counter("spare_gateway_buybacks_total", "Buyback burns by outcome.", ("outcome",))
 
 
 class BuybackService:
-    """Turns closed periods' card revenue into on-chain burns."""
+    """Turns closed periods' card revenue into on-chain burns, one per miner hotkey."""
 
     def __init__(self, settings: Settings, db: Database, chain: ChainAdapter, keys: GatewayKeys, clock: Clock,
-                 *, first_period: Callable[[], int]) -> None:
+                 *, first_period: Callable[[], int], interval_s: float = 6.0) -> None:
         self._settings = settings
         self._db = db
         self._chain = chain
         self._keys = keys
         self._clock = clock
         self._first_period = first_period
-        self._interval = settings.timing.buyback_interval_periods
+        self._interval_s = interval_s
+        self._every = settings.timing.buyback_interval_periods
+        self._searched: dict[tuple[int, str], int] = {}  # pending burn -> last block searched for its event
         self._period_ms = settings.timing.ledger_period_ms
         rails = [Rail.CARD] + ([Rail.FAKE] if settings.is_dev_network else [])
-        self._betas = {rail: Fraction(str(settings.economics.rails[rail.value].beta)) for rail in rails
+        self._betas = {rail.value: Fraction(str(settings.economics.rails[rail.value].beta)) for rail in rails
                        if rail.value in settings.economics.rails}
 
     @property
     def enabled(self) -> bool:
         return self._keys.buyback is not None
 
+    @property
+    def _coldkey(self) -> str:
+        assert self._keys.buyback is not None
+        return self._keys.buyback.coldkey_ss58
+
+    # ------------------------------------------------------------------ runs
+
     async def after_close(self, closed_period: int) -> None:
-        """Hook for the ledger writer: run a buyback when it is due. Chain errors are logged, not raised."""
+        """Hook for the ledger writer: plan a run when one is due. Chain errors are logged, not raised."""
         if not self.enabled:
             return
         try:
-            await self.step(closed_period)
+            await self.plan(closed_period)
         except ChainError as exc:
             log.warning("buyback deferred: %s", type(exc).__name__, extra={"event": "buyback_deferred"})
 
-    async def step(self, closed_period: int) -> None:
-        """Finish a pending run, or start one if ``buyback_interval_periods`` periods closed since the last."""
+    async def plan(self, closed_period: int) -> None:
+        """If ``buyback_interval_periods`` periods closed since the last run, queue one burn per miner owed enough."""
         async with self._db.read() as tx:
-            pending = await tx.one("SELECT * FROM buyback_runs WHERE status='pending' ORDER BY last_period LIMIT 1")
             last = int(await tx.get_meta(META_LAST_PERIOD) or self._first_period() - 1)
-        if pending is not None:
-            await self._finish(pending)
-            return
-        if closed_period - last >= self._interval:
-            await self._start(last + 1, closed_period)
-
-    async def _start(self, first: int, last: int) -> None:
-        revenue = await self._revenue(first, last)
-        amount_uusd = int(sum((beta * revenue.get(rail.value, 0) for rail, beta in self._betas.items()), Fraction(0)))
-        if amount_uusd <= 0:
-            await self._advance(last)
+        if closed_period - last < self._every:
             return
         price = await self._chain.tao_usd_uusd()
         if price is None or price <= 0:
             BUYBACKS.inc(outcome="no_price")
             log.warning("no TAO/USD price on chain; buyback skipped", extra={"event": "buyback_skipped",
-                                                                             "period": last})
+                                                                             "period": closed_period})
             return
-        amount_rao = amount_uusd * RAO_PER_TAO // price
-        if amount_rao < MIN_BURN_RAO:
-            log.info("buyback below the minimum stake; accumulating", extra={"event": "buyback_small", "period": last})
-            return
-        head = await self._chain.current_block()
-        async with self._db.transaction() as tx:
-            await tx.execute(
-                "INSERT INTO buyback_runs(last_period, first_period, revenue_json, amount_uusd, amount_rao, "
-                "tao_usd_uusd, status, submit_block, updated_ms) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?) "
-                "ON CONFLICT DO NOTHING",
-                (last, first, json.dumps(revenue, sort_keys=True), amount_uusd, amount_rao, price, head,
-                 self._clock()))
-            row = await tx.one("SELECT * FROM buyback_runs WHERE last_period=?", (last,))
-        await self._submit(row)
+        await self._queue(last + 1, closed_period, price)
 
-    async def _submit(self, run: object) -> None:
+    async def _queue(self, first: int, last: int, price: int) -> None:
+        """One transaction: the revenue of ``[first, last]`` moves into queued burns and carried amounts."""
+        async with self._db.transaction() as tx:
+            owed = await self._owed(tx, first, last)
+            await tx.execute("INSERT INTO buyback_runs(last_period, first_period, tao_usd_uusd, created_ms) "
+                             "VALUES(?, ?, ?, ?)", (last, first, price, self._clock()))
+            queued = 0
+            for hotkey, amount_uusd in sorted(owed.items()):
+                amount_rao = amount_uusd * RAO_PER_TAO // price
+                if amount_rao >= MIN_BURN_RAO:
+                    queued += 1
+                    await tx.execute(
+                        "INSERT INTO buyback_burns(run_last_period, hotkey, amount_uusd, amount_rao, status, "
+                        "updated_ms) VALUES(?, ?, ?, ?, 'queued', ?)",
+                        (last, hotkey, amount_uusd, amount_rao, self._clock()))
+                await _set_owed(tx, hotkey, 0 if amount_rao >= MIN_BURN_RAO else amount_uusd)
+            await tx.set_meta(META_LAST_PERIOD, str(last))
+        log.info("buyback run planned", extra={"event": "buyback_planned", "period": last, "count": queued})
+
+    async def _owed(self, tx: Tx, first: int, last: int) -> dict[str, int]:
+        """Per miner hotkey: what it was owed before plus β x its gross lease revenue in ``[first, last]``."""
+        revenue: dict[str, Fraction] = defaultdict(Fraction)
+        for row in await tx.all("SELECT file_json FROM period_headers WHERE period BETWEEN ? AND ?", (first, last)):
+            for leaf in PeriodFile.model_validate_json(row[0]).leaves:
+                beta = self._betas.get(leaf.rail.value)
+                if beta is not None and leaf.kind is LeafKind.LEASE and leaf.amount_uusd > 0:
+                    revenue[leaf.miner_hotkey] += beta * leaf.amount_uusd
+        owed = {str(r[0]): int(r[1]) for r in await tx.all("SELECT hotkey, amount_uusd FROM buyback_owed")}
+        for hotkey, amount in revenue.items():
+            owed[hotkey] = owed.get(hotkey, 0) + int(amount)
+        return {hotkey: amount for hotkey, amount in owed.items() if amount > 0}
+
+    # ------------------------------------------------------------------ burns
+
+    async def run(self) -> None:
+        """Send and reconcile burns forever (chain failures are logged and retried)."""
+        while True:
+            try:
+                await self.step()
+            except ChainError as exc:
+                log.warning("buyback step deferred: %s", type(exc).__name__, extra={"event": "buyback_deferred"})
+            await asyncio.sleep(self._interval_s)
+
+    async def step(self) -> None:
+        """Settle the burn whose outcome is unknown, if any; else send the queued burns, oldest first, one at a
+        time, until one's outcome is unknown or one is refused."""
+        if not self.enabled:
+            return
+        while True:
+            async with self._db.read() as tx:
+                pending = await tx.one("SELECT * FROM buyback_burns WHERE status='pending' "
+                                       "ORDER BY run_last_period, hotkey LIMIT 1")
+                queued = None if pending is not None else await tx.one(
+                    "SELECT * FROM buyback_burns WHERE status='queued' ORDER BY run_last_period, hotkey LIMIT 1")
+            if pending is not None:
+                if not await self._reconcile(dict(pending)):
+                    return
+            elif queued is None or not await self._submit(dict(queued)):
+                return
+
+    async def _submit(self, burn: dict[str, Any]) -> bool:
+        """Send one burn. Returns True if it landed (the next one may follow at once)."""
         assert self._keys.buyback is not None
-        row = dict(run)  # type: ignore[call-overload]
+        head = await self._chain.current_block()
+        nonce = await self._chain.account_nonce(self._coldkey)
+        async with self._db.transaction() as tx:
+            await tx.execute("UPDATE buyback_burns SET status='pending', submit_block=?, nonce=?, updated_ms=? "
+                             "WHERE run_last_period=? AND hotkey=?",
+                             (head, nonce, self._clock(), burn["run_last_period"], burn["hotkey"]))
+        self._searched.pop((burn["run_last_period"], burn["hotkey"]), None)
         try:
-            result = await self._chain.stake_burn(self._settings.netuid, row["amount_rao"], self._keys.buyback,
-                                                  hotkey_ss58=self._keys.owner_hotkey)
+            result = await self._chain.stake_burn(self._settings.netuid, burn["amount_rao"], self._keys.buyback,
+                                                  hotkey_ss58=burn["hotkey"])
         except ChainUnavailable:
             BUYBACKS.inc(outcome="unknown")
-            log.warning("buyback submission outcome unknown; will reconcile", extra={"event": "buyback_unknown",
-                                                                                    "period": row["last_period"]})
-            return
+            log.warning("buyback submission outcome unknown; will reconcile", extra={
+                "event": "buyback_unknown", "period": burn["run_last_period"], "miner_hotkey": burn["hotkey"]})
+            return False
         if not result.success or result.block is None or result.extrinsic_index is None:
-            BUYBACKS.inc(outcome="failed")
-            log.error("buyback refused: %s", result.message, extra={"event": "buyback_failed",
-                                                                     "period": row["last_period"],
-                                                                     "reason": result.message})
-            async with self._db.transaction() as tx:
-                await tx.execute("UPDATE buyback_runs SET status='failed', updated_ms=? WHERE last_period=?",
-                                 (self._clock(), row["last_period"]))
-            return
-        await self._record(row, result.block, result.extrinsic_index)
+            await self._refused(burn, result.message)
+            return False
+        await self._record(burn, result.block, result.extrinsic_index)
+        return True
 
-    async def _finish(self, run: object) -> None:
-        """Adopt the burn of a pending run if it landed, else resubmit once enough blocks passed."""
-        row = dict(run)  # type: ignore[call-overload]
-        head = await self._chain.current_block()
-        events = await self._chain.buyback_events(self._settings.netuid, row["submit_block"], head)
+    async def _reconcile(self, burn: dict[str, Any]) -> bool:
+        """Settle a burn whose submission outcome is unknown. Returns True once it is known to have landed.
+
+        Only finalized blocks are searched (a reorg cannot hide the burn in a block searched before), each once."""
+        key = (burn["run_last_period"], burn["hotkey"])
+        submitted = burn["submit_block"]
+        finalized = await self._chain.finalized_block()
+        expired = finalized >= submitted + RESUBMIT_AFTER_BLOCKS
+        start = self._searched.get(key, submitted - 1) + 1
+        end = min(finalized, submitted + RESUBMIT_AFTER_BLOCKS)
+        try:
+            events = await self._chain.buyback_events(self._settings.netuid, start, end) if start <= end else []
+        except StateUnavailable:
+            return await self._settle_by_nonce(burn, expired)
+        self._searched[key] = max(start - 1, end)
         async with self._db.read() as tx:
-            known = {(r[0], r[1]) for r in await tx.all("SELECT block, idx FROM buybacks")}
+            known = {(r[0], r[1]) for r in await tx.all(
+                "SELECT block, extrinsic_index FROM buyback_burns WHERE block IS NOT NULL")}
         for event in events:
-            if (event.kind == "stake_burn" and event.signer_coldkey == self._keys.buyback_coldkey
-                    and event.hotkey == self._keys.owner_hotkey and event.amount_rao == row["amount_rao"]
+            if (event.kind == "stake_burn" and event.signer_coldkey == self._coldkey
+                    and event.hotkey == burn["hotkey"] and event.amount_rao == burn["amount_rao"]
                     and (event.block, event.extrinsic_index) not in known):
                 log.info("pending buyback found on chain", extra={"event": "buyback_reconciled",
-                                                                  "period": row["last_period"]})
-                await self._record(row, event.block, event.extrinsic_index)
-                return
-        if head >= row["submit_block"] + RESUBMIT_AFTER_BLOCKS:
-            async with self._db.transaction() as tx:
-                await tx.execute("UPDATE buyback_runs SET submit_block=?, updated_ms=? WHERE last_period=?",
-                                 (head, self._clock(), row["last_period"]))
-            row["submit_block"] = head
-            await self._submit(row)
+                                                                  "period": burn["run_last_period"]})
+                await self._record(burn, event.block, event.extrinsic_index)
+                return True
+        if expired:  # the era is over and it is not on chain: it never will be
+            return await self._submit(burn)
+        return False
 
-    async def _record(self, row: dict, block: int, index: int) -> None:
+    async def _settle_by_nonce(self, burn: dict[str, Any], expired: bool) -> bool:
+        """The blocks since the submission are pruned on this node: the buyback coldkey's nonce tells whether the
+        extrinsic was included. Included means it is never sent again, even though its block is unknown."""
+        if await self._chain.account_nonce(self._coldkey) > burn["nonce"]:
+            BUYBACKS.inc(outcome="unlocated")
+            log.error("buyback included but not located (its blocks are pruned on this node); not resubmitted",
+                      extra={"event": "buyback_unlocated", "period": burn["run_last_period"],
+                             "miner_hotkey": burn["hotkey"], "amount_rao": burn["amount_rao"]})
+            await self._record(burn, None, None)
+            return True
+        if expired:
+            return await self._submit(burn)
+        return False
+
+    async def _record(self, burn: dict[str, Any], block: int | None, index: int | None) -> None:
+        self._searched.pop((burn["run_last_period"], burn["hotkey"]), None)
         period = self._clock() // self._period_ms
         async with self._db.transaction() as tx:
-            await tx.execute("UPDATE buyback_runs SET status='done', block=?, extrinsic_index=?, updated_ms=? "
-                             "WHERE last_period=?", (block, index, self._clock(), row["last_period"]))
-            await tx.execute("INSERT INTO buybacks(block, idx, amount_rao, period, run_last_period) "
-                             "VALUES(?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                             (block, index, row["amount_rao"], period, row["last_period"]))
-            await tx.set_meta(META_LAST_PERIOD, str(row["last_period"]))
-        BUYBACKS.inc(outcome="done")
-        log.info("buyback burned", extra={"event": "buyback_done", "block": block, "amount_rao": row["amount_rao"],
-                                          "period": row["last_period"]})
+            await tx.execute("UPDATE buyback_burns SET status='done', block=?, extrinsic_index=?, period=?, "
+                             "updated_ms=? WHERE run_last_period=? AND hotkey=?",
+                             (block, index, period, self._clock(), burn["run_last_period"], burn["hotkey"]))
+        if block is not None:
+            BUYBACKS.inc(outcome="done")
+        log.info("buyback burned", extra={"event": "buyback_done", "block": block, "amount_rao": burn["amount_rao"],
+                                          "period": burn["run_last_period"], "miner_hotkey": burn["hotkey"]})
 
-    async def _advance(self, last: int) -> None:
+    async def _refused(self, burn: dict[str, Any], reason: str) -> None:
+        """A definite refusal: the amount goes back to what the miner is owed, for the next run."""
+        BUYBACKS.inc(outcome="failed")
+        log.error("buyback refused: %s", reason, extra={"event": "buyback_failed", "reason": reason,
+                                                         "period": burn["run_last_period"],
+                                                         "miner_hotkey": burn["hotkey"]})
         async with self._db.transaction() as tx:
-            await tx.set_meta(META_LAST_PERIOD, str(last))
+            await tx.execute("UPDATE buyback_burns SET status='failed', updated_ms=? WHERE run_last_period=? "
+                             "AND hotkey=?", (self._clock(), burn["run_last_period"], burn["hotkey"]))
+            owed = await tx.scalar("SELECT amount_uusd FROM buyback_owed WHERE hotkey=?", (burn["hotkey"],), 0)
+            await _set_owed(tx, burn["hotkey"], int(owed) + burn["amount_uusd"])
 
-    async def _revenue(self, first: int, last: int) -> dict[str, int]:
-        totals: dict[str, int] = {}
-        async with self._db.read() as tx:
-            rows = await tx.all("SELECT file_json FROM period_headers WHERE period BETWEEN ? AND ?", (first, last))
-        for row in rows:
-            header = PeriodFile.model_validate_json(row[0]).header
-            for rail, amount in header.revenue_uusd.items():
-                totals[rail] = totals.get(rail, 0) + amount
-        return totals
+
+async def _set_owed(tx: Tx, hotkey: str, amount_uusd: int) -> None:
+    await tx.execute("INSERT INTO buyback_owed(hotkey, amount_uusd) VALUES(?, ?) ON CONFLICT(hotkey) DO UPDATE SET "
+                     "amount_uusd=excluded.amount_uusd", (hotkey, amount_uusd))
