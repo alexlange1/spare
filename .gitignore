@@ -1,0 +1,23 @@
+# local secrets, wallets and environments
+.env
+.env.*
+!.env.example
+.localnet/
+wallets/
+*.key
+*.pem
+!tests/fixtures/**/*.pem
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+.next/
+dist/
+build/
+*.egg-info/
+.DS_Store
+# large binary assets kept out of the repo
+docs/*.docx

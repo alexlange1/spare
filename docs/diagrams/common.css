@@ -1,0 +1,10 @@
+@font-face { font-family: "Inter Tight"; src: url("../../src/spare/phones/sim/assets/InterTight-Variable.ttf"); font-weight: 100 900; }
+html, body { margin: 0; padding: 0; background: #ffffff; }
+svg { display: block; font-family: "Inter Tight", "Helvetica Neue", Arial, sans-serif; }
+.t { font-size: 30px; font-weight: 700; fill: #161616; letter-spacing: -0.4px; }
+.bt { font-size: 26px; font-weight: 650; fill: #161616; }
+.bx { font-size: 21px; font-weight: 450; fill: #45454a; }
+.lb { font-size: 20px; font-weight: 500; fill: #6b6b70; }
+.dt { font-size: 22px; font-weight: 700; fill: #161616; }
+.ev { font-size: 20px; font-weight: 450; fill: #45454a; }
+.blue { fill: #1a73e8; }

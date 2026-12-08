@@ -1,0 +1,84 @@
+"""Key loading with safety rails (docs/ARCHITECTURE.md §12).
+
+A :class:`KeyBundle` holds an optional coldkey keypair, the coldkey SS58 and an optional hotkey keypair.
+It satisfies the duck-typed ``bt.KeyedWallet`` shape (``coldkey``, ``coldkeypub``, ``hotkey``).
+
+Dev URIs such as ``//Alice`` or ``//Spare/Miner/1`` are accepted only on dev networks (mock, local).
+Any coldkey in ``Settings.forbidden_coldkey_set()`` is refused. Nothing here ever prints a mnemonic.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..config import Settings
+
+
+class KeyPolicyError(RuntimeError):
+    """Raised when a key would violate a safety rule."""
+
+
+@dataclass(frozen=True)
+class KeyBundle:
+    coldkey: Any | None  # bittensor Keypair with private key, or None if only the hotkey signs
+    coldkeypub: Any  # bittensor Keypair (public only) or an object with .ss58_address
+    hotkey: Any | None  # bittensor Keypair with private key
+
+    @property
+    def coldkey_ss58(self) -> str:
+        return str(self.coldkeypub.ss58_address)
+
+    @property
+    def hotkey_ss58(self) -> str:
+        if self.hotkey is None:
+            raise KeyPolicyError("this key bundle has no hotkey")
+        return str(self.hotkey.ss58_address)
+
+
+def _keypair_cls() -> Any:
+    from bittensor.keyfiles import Keypair  # imported lazily: tests that never sign stay fast
+
+    return Keypair
+
+
+def keypair_from_dev_uri(uri: str, settings: Settings) -> Any:
+    """In-memory sr25519 keypair from a dev URI. Refused outside dev networks."""
+    if not settings.is_dev_network:
+        raise KeyPolicyError(f"dev key URIs are only allowed on mock/local networks, not {settings.network.value}")
+    if not uri.startswith("//"):
+        raise KeyPolicyError("dev URIs must start with //")
+    return _keypair_cls().create_from_uri(uri)
+
+
+def dev_bundle(coldkey_uri: str, hotkey_uri: str | None, settings: Settings) -> KeyBundle:
+    """Key bundle from dev URIs (mock and local networks only)."""
+    cold = keypair_from_dev_uri(coldkey_uri, settings)
+    hot = keypair_from_dev_uri(hotkey_uri, settings) if hotkey_uri else None
+    bundle = KeyBundle(coldkey=cold, coldkeypub=cold.public_only(), hotkey=hot)
+    check_not_forbidden(bundle, settings)
+    return bundle
+
+
+def wallet_bundle(name: str, hotkey: str, path: str | None, settings: Settings, *, need_coldkey: bool) -> KeyBundle:
+    """Key bundle from an on-disk bittensor wallet. The coldkey is unlocked only if ``need_coldkey``."""
+    import bittensor as bt
+
+    kwargs: dict[str, Any] = {"name": name, "hotkey": hotkey}
+    if path:
+        kwargs["path"] = path
+    wallet = bt.Wallet(**kwargs)
+    cold_pub = wallet.coldkeypub
+    bundle = KeyBundle(
+        coldkey=wallet.coldkey if need_coldkey else None,
+        coldkeypub=cold_pub,
+        hotkey=wallet.hotkey,
+    )
+    check_not_forbidden(bundle, settings)
+    return bundle
+
+
+def check_not_forbidden(bundle: KeyBundle, settings: Settings) -> None:
+    forbidden = settings.forbidden_coldkey_set()
+    if bundle.coldkey_ss58 in forbidden:
+        raise KeyPolicyError("this coldkey is on the forbidden list and must never be used by Spare")
