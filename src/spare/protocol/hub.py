@@ -27,8 +27,9 @@ Rules the receiving side enforces (violations close the socket and are logged as
 * Every announcement, bundle and receipt on the socket names that same miner hotkey.
 * Every ``device_pub`` a message names was announced on this socket; at most :data:`MAX_DEVICES_PER_HOST` are
   announced on one socket at a time.
-* ``Hello``, ``DeviceUpdate`` and ``BundlePush`` fit :data:`MAX_HELLO_BYTES`, :data:`MAX_DEVICE_UPDATE_BYTES` and
-  :data:`MAX_BUNDLE_PUSH_BYTES`.
+* ``Hello`` fits :data:`MAX_HELLO_BYTES`; every later message, text or binary, fits :data:`MAX_HOST_MESSAGE_BYTES`
+  (checked before it is parsed), and ``DeviceUpdate`` and ``BundlePush`` also :data:`MAX_DEVICE_UPDATE_BYTES` and
+  :data:`MAX_BUNDLE_PUSH_BYTES`. Messages are never compressed (no permessage-deflate).
 * ``LeaseReady``, ``LeaseFailed``, ``ReceiptPush``, ``LeaseEnded`` and ``ActionDone`` refer to leases the gateway
   gave to this miner hotkey, so after a reconnect the gateway accepts ``LeaseEnded`` and ``ReceiptPush`` on the
   new socket for the leases in ``Welcome.open_leases``.
@@ -37,7 +38,15 @@ Ownership: an announcement claims its ``device_pub`` only if it proves it: the `
 socket's miner hotkey (the enrollment challenge binds ``K_id`` to one hotkey) and its leaf key is that
 ``device_pub``. An announcement that proves nothing is logged as a host fault and ignored, without closing the
 socket: it never takes, blocks or redirects a ``device_pub``, and nonces for a phone go only to the socket that
-proved it. Its bundles are still taken, and rejected.
+proved it. Its bundles are still taken, and rejected. A ``DeviceGone`` for a phone that another socket holds changes
+nothing (host fault ``foreign_device_gone``).
+
+Liveness: the gateway sends ``Welcome`` before anything else on a socket. It pings every ``hub_ping_s`` and drops a
+socket whose host answers no ``Pong`` for three pings, or does not take a message within ten seconds (it stopped
+reading). It proves that phones are alive with ``SignNonce`` of its own (``validator_hotkey`` = the gateway signing
+key named in the trust message) every ``Timing.liveness_interval_s``, within the host's per-requester budget of
+:data:`NONCES_PER_PROBE_INTERVAL`: a phone that does not answer, or was announced again without answering, is not
+admitted. A leased phone's receipts prove it, so it is asked only while no receipt does.
 
 Delivery: the host stores ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` in an outbox before sending them,
 each with its ``outbox_id``. The gateway answers :class:`Ack` with that id once it has committed what the message
@@ -84,14 +93,18 @@ FRAME_MAGIC = b"SPF1"
 TAG_PROBE_WELCOME = b"spare/probe-welcome/v1"
 MAX_DEVICES_PER_HOST = 512  # phones announced on one socket at a time
 MAX_HELLO_BYTES = 4 * 1024 * 1024
+MAX_HOST_MESSAGE_BYTES = 4 * 1024 * 1024
+"""Every hub message after ``Hello``, text or binary: an ``ActionDone`` carries a full-screen JPEG in base64 (a photo
+at quality 95 on a 1440x3200 screen is about 2.2 MiB)."""
 MAX_DEVICE_UPDATE_BYTES = 64 * 1024
 MAX_BUNDLE_PUSH_BYTES = 128 * 1024  # real bundles are 10 to 30 KiB
 MAX_ACK_IDS = 1024
 NONCES_PER_PROBE_INTERVAL = 4
-"""Nonce signatures one validator may ask of one phone per probe interval (the bucket's burst and refill), one at a
-time: a probe tries at most three paths (probe link, gateway relay, public endpoint). Hosts answer more with
+"""Nonce signatures one requester (a validator, or the gateway's liveness check with its signing key) may ask of one
+phone per probe interval (the bucket's burst and refill), one at a time: a probe tries at most three paths (probe
+link, gateway relay, public endpoint), and the gateway asks twice per probe interval. Hosts answer more with
 ``NonceSigned.error`` ``rate_limited`` or ``busy`` without asking the phone, and the gateway relay with
-``RATE_LIMITED``, so one validator cannot crowd a phone's signer."""
+``RATE_LIMITED``, so one requester cannot crowd a phone's signer."""
 _LEASE_ID_LEN = 27  # "ls_" + 24 hex
 
 OutboxId = Annotated[int, Field(ge=1, le=MAX_SAFE_INT)]

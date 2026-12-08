@@ -24,6 +24,7 @@ from spare.config import (
     check_chain_matches_network,
     load_settings,
 )
+from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL
 from spare.protocol.ledger import Rail
 
 CARD = GatewayConfig(rails=[Rail.CARD])  # off dev networks the default fake rail is refused
@@ -55,6 +56,19 @@ def test_test_profile_is_self_consistent() -> None:
     t = PROFILES[Profile.TEST]
     assert (t.ledger_grace_s, t.end_receipt_timeout_s, t.commit_deadline_s) == (0.5, 0.5, 1.4)
     assert t.commit_deadline_s > t.ledger_grace_s
+
+
+@pytest.mark.parametrize("profile", list(Profile))
+def test_the_gateway_checks_liveness_twice_per_probe_interval(profile: Profile) -> None:
+    """K.1: the gateway's own nonces (2 per probe interval and phone) must fit a host's budget per requester."""
+    t = PROFILES[profile]
+    assert t.liveness_interval_s == t.probe_interval_s / 2
+    assert t.probe_interval_s / t.liveness_interval_s <= NONCES_PER_PROBE_INTERVAL
+    overrides = {"probe_interval_s": 4 * t.liveness_interval_s, "probe_timeout_s": t.liveness_interval_s}
+    assert Settings(network=Network.MOCK, profile=profile, timing_overrides=overrides).timing  # at the budget: fine
+    too_often = {**overrides, "probe_interval_s": 4.5 * t.liveness_interval_s}
+    with pytest.raises(ValidationError, match="liveness_interval_s"):
+        _ = Settings(network=Network.MOCK, profile=profile, timing_overrides=too_often).timing
 
 
 @pytest.mark.parametrize(("network", "profile"), [

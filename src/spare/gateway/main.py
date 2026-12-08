@@ -12,6 +12,7 @@ import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
@@ -19,10 +20,19 @@ from ..attestation.simca import SimCA, SimCAError
 from ..chain import chain_from_settings
 from ..config import Network, Profile, Settings, load_settings
 from ..obs import setup_logging
+from ..protocol.hub import MAX_HELLO_BYTES, MAX_HOST_MESSAGE_BYTES
 from .app import create_app
 from .keys import GatewayConfigError
 
 log = logging.getLogger(__name__)
+
+WS_SETTINGS: dict[str, Any] = {
+    "ws_max_size": max(MAX_HELLO_BYTES, MAX_HOST_MESSAGE_BYTES) + 64 * 1024,
+    "ws_per_message_deflate": False,
+}
+"""uvicorn's WebSocket settings: no message larger than the hub protocol's largest (a little slack, so the hub's own
+check names the violation), and no permessage-deflate: a compressed message is inflated up to the size limit before
+anyone can look at it, a thousand times what crossed the wire."""
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -97,7 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.error("gateway cannot start: %s", exc, extra={"event": "startup_failed"})
         return 2
     config = uvicorn.Config(app, host=host, port=port, proxy_headers=True, log_config=None, lifespan="on",
-                            ws_max_size=8 * 1024 * 1024)
+                            **WS_SETTINGS)
     uvicorn.Server(config).run()
     return 0
 

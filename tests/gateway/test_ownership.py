@@ -7,14 +7,20 @@ floods of junk must never lock an honest host out, crash the gateway or grow its
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import threading
+import time
 from typing import Any
 
 import httpx
 import pytest
 
-from spare.attestation.bundle import verify_nonce_signature
+from spare.attestation import cache as cache_module
+from spare.attestation.bundle import IdentityVerdict, verify_nonce_signature
 from spare.attestation.status import StatusListClient
 from spare.gateway import app as gateway_app
+from spare.gateway.hub import HOST_FAULTS
 from spare.protocol.attest import AttestationBundle
 from spare.protocol.common import b64d, b64e, new_nonce_hex
 from spare.protocol.devices import DeviceAnnouncement, SecurityLevel
@@ -23,7 +29,7 @@ from spare.protocol.status import RejectReason
 
 from .env import ATTEST_PERIOD_BLOCKS, Env, EnvFactory, phone, until
 from .host import _GATEWAY_MESSAGE, TestHost
-from .test_hub import close_code
+from .test_hub import close_code, closed_lease
 
 JUNK_CHAIN = [b64e(b"junk certificate 0"), b64e(b"junk certificate 1")]
 EC_PUBLIC_KEY = bytes.fromhex("06072a8648ce3d0201")
@@ -36,15 +42,28 @@ def junk(announcement: DeviceAnnouncement, device_pub: str | None = None) -> Dev
                                            "device_pub": device_pub or announcement.device_pub})
 
 
+async def raw_hello(env: Env, miner: int, announcements: list[DeviceAnnouncement]) -> Any:
+    """A raw hub socket of ``env.miners[miner]`` that sent a Hello announcing ``announcements``."""
+    sender = TestHost(ws_url=env.hub_url, miner=env.miners[miner], owner_hotkey=env.owner.hotkey_ss58, phones=[],
+                      chain=env.chain, attest_period_blocks=ATTEST_PERIOD_BLOCKS, receipt_interval_s=0.5)
+    ws = await sender.open_socket()
+    await ws.send(Hello(miner_hotkey=sender.hotkey, host_version="raw", boot_ms=0,
+                        devices=announcements).model_dump_json())
+    return ws
+
+
 async def squatter(env: Env, miner: int, announcements: list[DeviceAnnouncement]) -> Any:
     """A raw hub socket of ``env.miners[miner]`` whose Hello announces ``announcements``, once welcomed."""
-    thief = TestHost(ws_url=env.hub_url, miner=env.miners[miner], owner_hotkey=env.owner.hotkey_ss58, phones=[],
-                     chain=env.chain, attest_period_blocks=ATTEST_PERIOD_BLOCKS, receipt_interval_s=0.5)
-    ws = await thief.open_socket()
-    await ws.send(Hello(miner_hotkey=thief.hotkey, host_version="squatter", boot_ms=0,
-                        devices=announcements).model_dump_json())
+    ws = await raw_hello(env, miner, announcements)
     assert isinstance(_GATEWAY_MESSAGE.validate_json(await asyncio.wait_for(ws.recv(), 5)), Welcome)
     return ws
+
+
+def flood(template: DeviceAnnouncement, tag: int, count: int) -> list[DeviceAnnouncement]:
+    """``count`` announcements of new device_pubs, each with a junk chain of its own (every one a cache miss)."""
+    return [template.model_copy(update={"device_pub": f"{tag:02x}{i:062x}",
+                                        "identity_chain": [b64e(b"junk %d %d" % (tag, i)), b64e(b"junk root")]})
+            for i in range(count)]
 
 
 def poisoned(bundle: AttestationBundle) -> AttestationBundle:
@@ -262,3 +281,187 @@ async def test_an_oversized_bundle_closes_the_socket(env: Env) -> None:
     huge = good.model_copy(update={"identity_chain": [b64e(b"\x30" * 16_000)] * 8})  # schema-valid, over 128 KiB
     await ws.send(BundlePush(bundle=huge).model_dump_json())
     assert await close_code(ws) == 1008
+
+
+# ---------------------------------------------------------------------------------------------- round 3
+
+
+@pytest.mark.parametrize("chain", ["junk", "copied"])
+async def test_another_miners_device_gone_never_touches_a_lease(env: Env, chain: str) -> None:
+    """INC-SEC-1, INC-DT-2: a squatter announced another miner's leased phone and sent DeviceGone: the lease was marked
+    lost, refused every renter action and ended device_lost, while its own host stayed connected."""
+    victim = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    pub = victim.device_pubs[0]
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 2})).json()["lease_id"]
+    assert env.gw.leases.is_active(lid)
+    real = await victim.announcement(victim.phones[0])
+    faults = HOST_FAULTS.value(reason="foreign_device_gone")
+    thief = await squatter(env, 1, [real if chain == "copied" else junk(real)])
+    await thief.send(DeviceGone(device_pub=pub).model_dump_json())
+    await until(lambda: HOST_FAULTS.value(reason="foreign_device_gone") == faults + 1)
+    await asyncio.sleep(2 * env.settings.timing.lease_reconnect_grace_s)
+    assert env.gw.leases.is_active(lid) and env.gw.leases._live[lid].lost_since_ms is None  # noqa: SLF001
+    assert (await client.post(f"/v1/leases/{lid}/actions", json={"action": "list_apps"})).status_code == 200
+    conn = env.gw.hub.connection(victim.hotkey)
+    device = env.gw.registry.get(pub)
+    assert conn is not None and device is not None and device.conn_id == conn.conn_id
+    await thief.send(DeviceGone(device_pub=pub).model_dump_json())  # no longer announced on its socket
+    assert await close_code(thief) == 1008
+
+
+async def test_the_owners_device_gone_still_ends_its_lease(env: Env) -> None:
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 2})).json()["lease_id"]
+    await host.send(DeviceGone(device_pub=host.device_pubs[0]))
+    closed = await until(lambda: closed_lease(client, lid), within=5)
+    assert closed.lease.end_reason.value == "device_lost"
+
+
+async def test_a_socket_replaced_during_its_hello_binds_and_reconciles_nothing(env: Env,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """DT2-1: the host reconnected while the gateway still verified its previous Hello. The old socket's loop went on:
+    it bound phones to the dead socket and its stale Hello ended the lease the host had started on the new one."""
+    host = await env.add_host(0, [phone(0), phone(1, "Pixel 9")])
+    await env.admitted(2)
+    a, b = host.device_pubs
+    registry = env.gw.registry
+    stale = await host.hello()  # announces both phones and no open lease
+    b_leaf = b64d(stale.devices[1].identity_chain[0])
+    await host.drop()
+    await until(lambda: not registry.online())
+    identities = registry._identities  # noqa: SLF001
+    verdict = identities.verdict
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held_for_b(chain_der: list[bytes], **kwargs: Any) -> IdentityVerdict:
+        if chain_der[0] == b_leaf:
+            entered.set()
+            await release.wait()
+        return await verdict(chain_der, **kwargs)
+
+    monkeypatch.setattr(identities, "verdict", held_for_b)
+    old = await host.open_socket()
+    await old.send(stale.model_dump_json())
+    await asyncio.wait_for(entered.wait(), 5)  # phone A is bound to the old socket, B's chain is being verified
+    host.phones, (gone_phone,) = host.phones[:1], host.phones[1:]  # the host comes back with phone A only
+    await gone_phone.close()
+    await host.connect()
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"device_pub": a, "max_minutes": 2})).json()["lease_id"]
+    assert env.gw.leases.is_active(lid)
+    release.set()
+    await asyncio.sleep(0.5)
+    assert env.gw.leases.is_active(lid)  # the old socket's Hello reconciled nothing
+    conn = env.gw.hub.connection(host.hotkey)
+    device_a, device_b = registry.get(a), registry.get(b)
+    assert conn is not None and device_a is not None and device_a.conn_id == conn.conn_id
+    assert device_b is None or device_b.conn_id is None  # nothing is bound to the dead socket
+    answer = await env.gw.hub.request_nonce(a, new_nonce_hex(), env.validator.hotkey_ss58, 5)
+    assert answer.signature is not None
+    await client.delete(f"/v1/leases/{lid}")
+    await host.drop()
+    await until(lambda: registry.available_set() == [])
+    with contextlib.suppress(Exception):
+        await old.close()
+
+
+async def test_replaced_sockets_leave_no_records_behind(env: Env) -> None:
+    """devicetrust NEW-1: a replaced socket's Hello loop went on binding unproven records to the dead socket, and
+    nothing removed them: one hotkey grew the gateway's memory without bound by reconnecting."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    template = await host.announcement(host.phones[0])
+    sockets = []
+    for tag in range(10):
+        sockets.append(await raw_hello(env, 1, flood(template, tag, 500)))
+        await asyncio.sleep(0.02)
+    for ws in sockets:
+        with contextlib.suppress(Exception):
+            await ws.close()
+    registry = env.gw.registry
+    await until(lambda: [d for d in registry.devices() if not d.owned] == [], within=20)
+    assert [d.device_pub for d in registry.devices()] == [template.device_pub]
+
+
+async def test_reconnecting_with_new_chains_verifies_one_at_a_time(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """INC-DT-8: every replaced socket kept verifying its whole Hello, all of them at once on the shared executor, so
+    one hotkey reconnecting with fresh chains queued work without bound ahead of every honest host."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    template = await host.announcement(host.phones[0])
+    lock = threading.Lock()
+    calls: list[str] = []
+    running, most = [0], [0]
+    real = cache_module.verify_identity_chain
+
+    def slow(chain_der: list[bytes], *, miner_hotkey: str, config: Any) -> IdentityVerdict:
+        with lock:
+            calls.append(miner_hotkey)
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.02)  # a costly chain
+        with lock:
+            running[0] -= 1
+        return real(chain_der, miner_hotkey=miner_hotkey, config=config)
+
+    monkeypatch.setattr(cache_module, "verify_identity_chain", slow)
+    sockets = []
+    for tag in range(8):
+        sockets.append(await raw_hello(env, 1, flood(template, tag, 40)))
+        await asyncio.sleep(0.01)
+    last = sockets[-1]
+    assert isinstance(_GATEWAY_MESSAGE.validate_json(await asyncio.wait_for(last.recv(), 10)), Welcome)
+    await asyncio.sleep(0.3)
+    assert len(calls) <= 40 + len(sockets) and most[0] == 1
+    for ws in sockets:
+        with contextlib.suppress(Exception):
+            await ws.close()
+
+
+async def test_copied_chains_prove_nothing_with_the_challenge_rule_relaxed(make_env: EnvFactory) -> None:
+    """SEC2-2: where the challenge rule was relaxed, a copied chain proved the victim's device_pub for the thief's
+    hotkey: dialing in first after a gateway restart, the thief locked the owner out of its own phones."""
+    env = await make_env(settings_kwargs={"attestation_policy": {"challenge": "off"}})
+    host = await env.add_host(0, [phone(0), phone(1, "Pixel 9")])
+    await env.admitted(2)
+    copied = [await host.announcement(p) for p in host.phones]
+    await env.stop_gateway()
+    await host.drop()
+    await env.start_gateway()
+    thief = await squatter(env, 2, copied)
+    assert not any(d.owned for d in env.gw.registry.devices())
+    await host.connect()
+    await env.admitted(2)
+    owners = {d.miner_hotkey for d in env.gw.registry.devices() if d.owned}
+    assert owners == {host.hotkey}
+    await thief.close()
+
+
+async def test_a_revoked_certificate_withdraws_an_admitted_phone(make_env: EnvFactory) -> None:
+    """DT2-2: a new status list never touched ok verdicts, so the gateway rented out a phone whose attestation key
+    Google had revoked (validators already excluded it), for up to two attestation periods."""
+    listing: dict[str, dict[str, Any]] = {"entries": {"5ca1ab1e": {"status": "REVOKED"}}}
+
+    def google(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json.dumps(listing).encode())
+
+    env = await make_env(app_kwargs={"status_lists": StatusListClient(transport=httpx.MockTransport(google))})
+    host = await env.add_host(0, [phone(0), phone(1, "Pixel 9")])
+    await env.admitted(2)
+    registry = env.gw.registry
+    revoked, kept = host.device_pubs
+    device = registry.get(revoked)
+    assert device is not None
+    verdict = device.best_verdict(registry.attest_period)
+    assert verdict is not None
+    listing["entries"][verdict.cert_serials[1]] = {"status": "REVOKED"}  # its K_id attestation certificate
+    assert env.gw.status_lists is not None and await env.gw.status_lists.refresh() is not None
+    await registry.reverify(stale_status_list=True)  # what the status-list loop does with every new list
+    assert not device.admitted and device.best_verdict(registry.attest_period) is None
+    _key, client = await env.renter()
+    assert [o["device_pub"] for o in (await client.get("/v1/devices")).json()] == [kept]
