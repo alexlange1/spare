@@ -102,6 +102,7 @@ class MinerHost:
             self.fleet, self.store, miner_hotkey=hotkey, clock=self.clock,
             receipt_interval_s=timing.receipt_interval_s,
             expiry_grace_ms=int(timing.lease_reconnect_grace_s * 1000),
+            skew_tolerance_ms=timing.clock_skew_tolerance_ms,
             start_timeout_s=max(1.0, timing.provision_timeout_s - START_MARGIN_S),
             end_timeout_s=max(5.0, timing.end_receipt_timeout_s * 4), metrics=self.metrics,
         )

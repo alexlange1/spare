@@ -1,5 +1,6 @@
 """The real miner host against the real gateway: what reaches the bill when the gateway dies mid-message, when one
-tick fails, and when a phone takes longer to start a session than the gateway waits for it.
+tick fails, when the host restarts during a lease, and when a phone takes longer to start a session than the gateway
+waits for it.
 
 Only dev URIs on an in-memory chain; the gateway runs on a random localhost port (``tests.gateway.env``).
 """
@@ -21,6 +22,8 @@ from spare.phones.sim import SimPhone, build_sim_phones
 from spare.phones.transport import PhoneError
 from spare.protocol.devices import HostInfo
 from spare.protocol.hub import ReceiptPush
+from spare.protocol.leases import EndReason
+from spare.protocol.ledger import AvailableEntry
 from spare.protocol.receipts import Receipt, ReceiptKind
 from spare.protocol.renter import LeaseClosed
 from tests.gateway.env import CA, Env, phone, until
@@ -89,9 +92,9 @@ def assert_billed_in_full(closed: LeaseClosed) -> None:
     assert closed.leaf.billed_ms >= 0.8 * (closed.lease.ended_ms - closed.lease.started_ms)
 
 
-async def rent(env: Env) -> tuple[Any, str]:
+async def rent(env: Env, *, minutes: int = 1) -> tuple[Any, str]:
     _key, client = await env.renter()
-    lease = (await client.post("/v1/leases", json={"max_minutes": 1})).json()
+    lease = (await client.post("/v1/leases", json={"max_minutes": minutes})).json()
     assert lease["status"] == "active", lease
     return client, lease["lease_id"]
 
@@ -136,6 +139,87 @@ async def test_one_bad_tick_costs_no_billing(env: Env, host: tuple[MinerHost, Fa
     closed = LeaseClosed.model_validate((await client.delete(f"/v1/leases/{lid}")).json())
     assert faulty.ticks > 3
     assert_billed_in_full(closed)
+
+
+class HangingPhone(FaultyPhone):
+    """A FaultyPhone whose tick, once ``hang_next`` is set, never returns after the phone signed it: the host dies
+    before it stores the receipt."""
+
+    def __init__(self, inner: SimPhone) -> None:
+        super().__init__(inner)
+        self.hang_next = False
+        self.hung = asyncio.Event()
+
+    async def tick(self, lease_id: str, seq: int) -> Receipt:
+        receipt = await super().tick(lease_id, seq)
+        if self.hang_next:
+            self.hang_next = False
+            self.hung.set()
+            await asyncio.Event().wait()
+        return receipt
+
+
+RESTART_INTERVAL_S = 1.0
+
+
+@pytest.mark.parametrize("restart", ["mid_interval", "after_an_unstored_tick"])
+async def test_a_host_restart_that_adopts_the_session_keeps_the_receipts_in_time(tmp_path: Path, restart: str
+                                                                                 ) -> None:
+    """INC-PB-2: the host restarts within the reconnect grace and adopts the session still open on the phone. Its
+    ticks follow the last receipt before the restart, not the restart: a restart 0.8 intervals after a tick, and
+    one after the phone signed a tick the host never stored (the phone sends it again, and the next one follows it
+    in time). The receipts stay contiguous, the lease is billed in full and its phone books no failure."""
+    env = await Env.create(tmp_path, settings_kwargs={"timing": {"receipt_interval_s": RESTART_INTERVAL_S,
+                                                                 "lease_reconnect_grace_s": 4.0}})
+    phone_ = HangingPhone(build_sim_phones([phone(0)], None, ca=CA)[0])
+    options = HostOptions(
+        signer=env.miners[0], network=Network.MOCK, netuid=env.netuid, timing=env.settings.timing,
+        gateway_url=env.url, host=HostInfo(country="DE", network="wifi"), state_dir=tmp_path / "miner",
+        gateway_hotkey=env.owner.hotkey_ss58, discover_validators=False, backoff_base_s=0.05, backoff_cap_s=0.3,
+        health_interval_s=0.1)
+    miner = MinerHost(options, env.chain, [phone_], metrics=MinerMetrics())  # type: ignore[list-item]
+    await miner.start()
+    try:
+        await env.admitted(1, within=15)
+        client, lid = await rent(env, minutes=5)
+        live = env.gw.leases._live[lid]
+        await until(lambda: len(live.receipts) >= 3, within=10)
+        if restart == "mid_interval":
+            count = len(live.receipts)
+            await until(lambda: len(live.receipts) > count, within=5)  # a tick was just accepted
+            await asyncio.sleep(0.8 * RESTART_INTERVAL_S)
+        else:
+            phone_.hang_next = True
+            await asyncio.wait_for(phone_.hung.wait(), 3 * RESTART_INTERVAL_S)
+        await miner.stop()  # the phone keeps its session, the store the lease
+        await asyncio.sleep(0.1)
+        miner = MinerHost(options, env.chain, [phone_], metrics=MinerMetrics())  # type: ignore[list-item]
+        await miner.start()
+        assert [v.lease_id for v in miner.sessions.views()] == [lid]
+        restarted_ms = time.time_ns() // 1_000_000
+        await asyncio.sleep(4 * RESTART_INTERVAL_S)
+        closed = LeaseClosed.model_validate((await client.delete(f"/v1/leases/{lid}")).json())
+        assert closed.lease.end_reason is EndReason.RELEASED, closed.lease
+        assert closed.lease.ended_ms is not None and closed.lease.ended_ms - restarted_ms >= 3_000
+        assert_billed_in_full(closed)
+        entry = await available_entry(env, closed)
+        assert entry.leases == 1 and entry.failures == 0, entry
+    finally:
+        await miner.stop()
+        await env.close()
+
+
+async def available_entry(env: Env, closed: LeaseClosed) -> AvailableEntry:
+    """The available-set entry of the lease's phone in the period the lease ended in (once that period closed)."""
+    assert closed.leaf is not None
+    period = closed.leaf.period
+
+    async def closed_set() -> list[str] | None:
+        async with env.gw.db.read() as tx:
+            return await tx.available_set(period)
+
+    entries = await until(closed_set, within=10)
+    return next(e for e in map(AvailableEntry.parse, entries) if e.device_pub == closed.leaf.device_pub)
 
 
 async def test_a_start_slower_than_the_gateway_waits_leaves_the_phone_free(env: Env,
