@@ -233,3 +233,32 @@ async def test_one_validator_cannot_flood_a_phones_signer() -> None:
         assert other.signature is not None  # another validator's probe still gets through
     finally:
         await fleet.close()
+
+
+async def test_nonce_admission_holds_the_signing_slot_until_released() -> None:
+    """INC-SEC-6: a link admits or refuses a request inline, without waiting; an admitted request holds the
+    validator's signing slot for the phone (the next one is busy, another validator's is not) until it is given
+    back, and an unknown or offline phone is refused before any budget is spent."""
+    (inner,) = sim_phones(None, 1)
+    fleet = Fleet([inner], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, probe_interval_s=600)
+    await fleet.start()
+    try:
+        phone = fleet.phones[0]
+        assert phone.device_pub is not None
+
+        def req(validator: str, device_pub: str = phone.device_pub or "") -> SignNonce:
+            return SignNonce(req_id="x", device_pub=device_pub, nonce=new_nonce_hex(), validator_hotkey=validator)
+
+        first = req(VALIDATOR_A.hotkey_ss58)
+        assert fleet.admit_nonce(first) is None
+        assert fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58)) == "busy"
+        assert fleet.admit_nonce(req(VALIDATOR_B.hotkey_ss58)) is None
+        signed = await fleet.sign_nonce(first, 2.0)
+        assert signed.signature is not None and fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58)) == "busy"
+        fleet.release_nonce(first)
+        assert fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58)) is None  # its second token of four
+        assert fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58, "ef" * 32)) == "unknown_device"
+        phone.state = PhoneState.LOST
+        assert fleet.admit_nonce(req(VALIDATOR_B.hotkey_ss58)) == "device_offline"
+    finally:
+        await fleet.close()

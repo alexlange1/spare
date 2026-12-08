@@ -9,13 +9,20 @@ bundles, and ``SignNonce`` -> ``NonceSigned`` and ``Ping`` -> ``Pong`` until the
 backoff. Axons have no TLS: a ``ws://`` link gets bundles only with ``MinerConfig.plaintext_bundles``.
 
 A validator may only ask for nonce signatures bound to its own hotkey on its link, within its nonce budget
-(:meth:`~spare.miner.fleet.Fleet.answer_nonce`).
+(:meth:`~spare.miner.fleet.Fleet.admit_nonce`). Every request is admitted or refused inline as it is read: a refusal is
+answered at once (a validator that stops reading stops being read), and only an admitted request gets a signing task,
+at most one per phone at a time, so the tasks a link holds are bounded by the phones. Refusals are counted
+(``spare_miner_nonce_refusals_total``) and logged at debug level with one summary a minute; a validator whose
+requests or messages the host refuses more than :data:`FLOOD_FACTOR` x
+:data:`~spare.protocol.hub.NONCES_PER_PROBE_INTERVAL` times per phone within one probe interval floods the link, which
+is closed without the reset of its reconnect backoff (:class:`~spare.miner.link.LinkFlooded`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -29,10 +36,10 @@ from ..crypto import sr25519
 from ..protocol.attest import AttestationBundle
 from ..protocol.common import WireModel
 from ..protocol.hub import (
+    NONCES_PER_PROBE_INTERVAL,
     PROBE_PATH,
     BundlePush,
     Hello,
-    NonceSigned,
     Ping,
     Pong,
     ProbeWelcome,
@@ -41,13 +48,37 @@ from ..protocol.hub import (
     probe_welcome_preimage,
 )
 from .clock import wall_ms
-from .fleet import Fleet
-from .link import Backoff, LinkError, LinkStatus, TaskSet, WsLink
+from .fleet import Fleet, nonce_refused
+from .link import Backoff, LinkError, LinkFlooded, LinkStatus, TaskSet, WsLink
 from .metrics import MinerMetrics
 
 log = logging.getLogger(__name__)
 
 _VALIDATOR_MESSAGE: TypeAdapter[ValidatorMessage] = TypeAdapter(ValidatorMessage)
+#: Refusals per phone and probe interval, in units of the nonce budget, beyond which a validator floods its link.
+FLOOD_FACTOR = 10
+SUMMARY_EVERY_S = 60.0  # refusals and bad messages are logged in at most one line per link this often
+WRONG_HOTKEY = "wrong_hotkey"
+BAD_MESSAGE = "bad_message"
+
+
+class _Every:
+    """Counts occurrences and says when to log them: at once, then at most once per ``period_s``."""
+
+    def __init__(self, period_s: float = SUMMARY_EVERY_S) -> None:
+        self._period_s = period_s
+        self._count = 0
+        self._logged_at: float | None = None
+
+    def hit(self) -> int:
+        """Count one occurrence: the occurrences since the last log line when one is due now, else 0."""
+        self._count += 1
+        now = time.monotonic()
+        if self._logged_at is not None and now - self._logged_at < self._period_s:
+            return 0
+        self._logged_at = now
+        count, self._count = self._count, 0
+        return count
 
 
 def probe_url(endpoint: str) -> str:
@@ -81,7 +112,7 @@ class ProbeLink(WsLink):
 
     def __init__(self, target: ValidatorTarget, *, signer: KeyBundle, fleet: Fleet,
                  bundles: Callable[[], list[AttestationBundle]], host_version: str, boot_ms: int,
-                 nonce_timeout_s: float = 5.0, backoff: Backoff | None = None,
+                 nonce_timeout_s: float = 5.0, probe_interval_s: float = 1.0, backoff: Backoff | None = None,
                  metrics: MinerMetrics | None = None, plaintext_bundles: bool = True) -> None:
         super().__init__(f"probe:{target.hotkey[:10]}", target.url, signer=signer, receiver=target.hotkey,
                          backoff=backoff, plaintext_bundles=plaintext_bundles)
@@ -92,8 +123,13 @@ class ProbeLink(WsLink):
         self._host_version = host_version
         self._boot_ms = boot_ms
         self._nonce_timeout_s = nonce_timeout_s
+        self._probe_interval_s = probe_interval_s
         self._metrics = metrics or MinerMetrics()
-        self._handlers = TaskSet(self.name)
+        self._handlers = TaskSet(self.name)  # signing tasks: at most one per phone (the fleet's signing slot)
+        self._window_start = 0.0  # the current probe interval's refusals, against the flood limit
+        self._window_refusals = 0
+        self._refusals_log = _Every()
+        self._bad_messages_log = _Every()
 
     async def _session(self, ws: ClientConnection) -> None:
         welcome = await self._recv_json(ws, _VALIDATOR_MESSAGE, timeout_s=self._handshake_timeout_s)
@@ -109,6 +145,7 @@ class ProbeLink(WsLink):
         await self._send_text(ws, hello)
         self._mark_up()
         self._metrics.link_up.set(1, link=self.name)
+        self._window_start, self._window_refusals = time.monotonic(), 0
         try:
             if self.carries_bundles:
                 for bundle in self._bundles():
@@ -125,20 +162,58 @@ class ProbeLink(WsLink):
             try:
                 msg = _VALIDATOR_MESSAGE.validate_json(raw)
             except ValidationError:
-                log.warning("bad message from a validator", extra={"event": "probe_bad_message", "link": self.name})
+                if count := self._bad_messages_log.hit():
+                    log.warning("%d bad messages from a validator", count,
+                                extra={"event": "probe_bad_message", "link": self.name})
+                self._refused(BAD_MESSAGE)
                 continue
             if isinstance(msg, Ping):
                 await self._send_text(ws, Pong(t_ms=wall_ms(), echo_t_ms=msg.t_ms))
             elif isinstance(msg, SignNonce):
-                self._handlers.spawn(self._sign(msg), name=f"nonce-{msg.req_id}")
+                await self._on_sign_nonce(ws, msg)
         raise LinkError("the validator closed the probe link")
 
-    async def _sign(self, req: SignNonce) -> None:
+    async def _on_sign_nonce(self, ws: ClientConnection, req: SignNonce) -> None:
+        """Admit or refuse a request as it is read. An admitted one is signed in its own task, which holds the
+        validator's signing slot for the phone until it ends; a refusal is answered here, so a validator that does
+        not read its answers is not read either."""
         if req.validator_hotkey != self.target.hotkey:
-            answer = NonceSigned(req_id=req.req_id, device_pub=req.device_pub, nonce=req.nonce,
-                                 error="validator_hotkey must be the link's own hotkey")
+            reason, error = WRONG_HOTKEY, "validator_hotkey must be the link's own hotkey"
         else:
-            answer = await self._fleet.answer_nonce(req, self._nonce_timeout_s)
+            refusal = self._fleet.admit_nonce(req)
+            if refusal is None:
+                task = self._handlers.spawn(self._sign(req), name=f"nonce-{req.req_id}")
+                task.add_done_callback(lambda _: self._fleet.release_nonce(req))
+                return
+            reason = error = refusal
+        self._refused(reason)
+        self._metrics.nonces.inc(link="probe", ok="false")
+        if count := self._refusals_log.hit():
+            log.info("refused %d nonce requests (the last one: %s)", count, reason,
+                     extra={"event": "nonce_refused", "link": self.name, "reason": reason})
+        else:
+            log.debug("nonce request refused: %s", reason, extra={"event": "nonce_refused", "reason": reason})
+        await self._send_text(ws, nonce_refused(req, error))
+
+    def _refused(self, reason: str) -> None:
+        """Count a refused request or message against the flood limit.
+
+        Raises:
+            LinkFlooded: more than FLOOD_FACTOR x the nonce budget per phone within one probe interval.
+        """
+        self._metrics.nonce_refusals.inc(reason=reason)
+        now = time.monotonic()
+        if now - self._window_start >= self._probe_interval_s:
+            self._window_start, self._window_refusals = now, 0
+        self._window_refusals += 1
+        limit = FLOOD_FACTOR * NONCES_PER_PROBE_INTERVAL * max(1, len(self._fleet.phones))
+        if self._window_refusals > limit:
+            log.warning("a validator floods its probe link, closing it", extra={"event": "probe_link_flooded",
+                                                                               "link": self.name})
+            raise LinkFlooded(f"more than {limit} refused messages within one probe interval")
+
+    async def _sign(self, req: SignNonce) -> None:
+        answer = await self._fleet.sign_nonce(req, self._nonce_timeout_s)
         self._metrics.nonces.inc(link="probe", ok=str(answer.error is None).lower())
         await self.send(answer)
 
@@ -149,8 +224,9 @@ class ProbeManager:
     def __init__(self, chain: ChainAdapter, *, netuid: int, signer: KeyBundle, fleet: Fleet,
                  bundles: Callable[[], list[AttestationBundle]], host_version: str, boot_ms: int,
                  static: Mapping[str, str] | None = None, discover: bool = True, refresh_s: float = 60.0,
-                 nonce_timeout_s: float = 5.0, backoff_factory: Callable[[], Backoff] | None = None,
-                 metrics: MinerMetrics | None = None, plaintext_bundles: bool = True) -> None:
+                 nonce_timeout_s: float = 5.0, probe_interval_s: float = 1.0,
+                 backoff_factory: Callable[[], Backoff] | None = None, metrics: MinerMetrics | None = None,
+                 plaintext_bundles: bool = True) -> None:
         self._chain = chain
         self._netuid = netuid
         self._signer = signer
@@ -163,6 +239,7 @@ class ProbeManager:
         self._discover = discover
         self._refresh_s = refresh_s
         self._nonce_timeout_s = nonce_timeout_s
+        self._probe_interval_s = probe_interval_s
         self._backoff_factory = backoff_factory or Backoff
         self._metrics = metrics or MinerMetrics()
         self._plaintext_bundles = plaintext_bundles
@@ -211,8 +288,9 @@ class ProbeManager:
     def _start(self, target: ValidatorTarget) -> None:
         link = ProbeLink(target, signer=self._signer, fleet=self._fleet, bundles=self._bundles,
                          host_version=self._host_version, boot_ms=self._boot_ms,
-                         nonce_timeout_s=self._nonce_timeout_s, backoff=self._backoff_factory(),
-                         metrics=self._metrics, plaintext_bundles=self._plaintext_bundles)
+                         nonce_timeout_s=self._nonce_timeout_s, probe_interval_s=self._probe_interval_s,
+                         backoff=self._backoff_factory(), metrics=self._metrics,
+                         plaintext_bundles=self._plaintext_bundles)
         task = asyncio.create_task(link.run(), name=link.name)
         self._links[target.hotkey] = (link, task)
         log.info("probe link added", extra={"event": "probe_link_added", "validator": target.hotkey})

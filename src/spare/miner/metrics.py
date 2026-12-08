@@ -17,6 +17,9 @@ class MinerMetrics:
         self.receipts = r.counter("spare_miner_receipts_total", "Phone-signed receipts recorded.", ("kind",))
         self.actions = r.counter("spare_miner_actions_total", "Renter actions run.", ("action", "ok"))
         self.nonces = r.counter("spare_miner_nonces_total", "Liveness nonces answered.", ("link", "ok"))
+        self.nonce_refusals = r.counter("spare_miner_nonce_refusals_total",
+                                        "Probe-link requests and messages refused without asking a phone.",
+                                        ("reason",))
         self.frames = r.counter("spare_miner_frames_total", "Live frames sent to the gateway.")
         self.bundles = r.counter("spare_miner_bundles_total", "Attestation bundles built.", ("ok",))
         self.commits = r.counter("spare_miner_device_set_commits_total", "sd1 device-set commitments.", ("ok",))

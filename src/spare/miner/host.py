@@ -120,8 +120,9 @@ class MinerHost:
                                    bundles=self.attestor.bundles, host_version=options.host_version,
                                    boot_ms=self.boot_ms, static=options.static_validators,
                                    discover=options.discover_validators, refresh_s=options.probe_refresh_s,
-                                   nonce_timeout_s=nonce_timeout_s, backoff_factory=self._backoff,
-                                   metrics=self.metrics, plaintext_bundles=options.plaintext_bundles)
+                                   nonce_timeout_s=nonce_timeout_s, probe_interval_s=timing.probe_interval_s,
+                                   backoff_factory=self._backoff, metrics=self.metrics,
+                                   plaintext_bundles=options.plaintext_bundles)
         self.permits = PermitCache(chain, options.netuid, extra=options.static_validators.keys())
         self._nonce_store = nonce_store
         self._nonce_timeout_s = nonce_timeout_s
