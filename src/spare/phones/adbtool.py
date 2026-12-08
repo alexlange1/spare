@@ -40,7 +40,7 @@ class AdbDeviceGoneError(AdbError):
     """adb cannot reach the device (missing, offline or unauthorized)."""
 
 
-class DeviceState(str, Enum):
+class DeviceState(str, Enum):  # noqa: UP042 - keeps str() and format() of the members unchanged
     """``adb get-state`` values, plus MISSING when adb does not know the serial."""
 
     DEVICE = "device"

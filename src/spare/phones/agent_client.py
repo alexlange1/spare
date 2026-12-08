@@ -27,7 +27,7 @@ from ..protocol.agent import ERR_INTERNAL, MAX_LINE_BYTES, OPS, AgentRequest, Ag
 from ..protocol.common import b64d
 from ..protocol.devices import ScreenInfo
 from ..protocol.receipts import Receipt, ReceiptKind
-from .transport import SerialAttestation
+from .transport import PhoneError, SerialAttestation
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +38,10 @@ _PATCH_LEVEL = re.compile(r"^(\d{4})-?(\d{2})(?:-?\d{2})?$")
 
 
 class AgentClientError(Exception):
-    """Base class for everything :class:`AgentClient` raises."""
+    """Base class for everything :class:`AgentClient` raises.
+
+    Transport failures (timeouts, lost connections, protocol violations) are also
+    :class:`~spare.phones.transport.PhoneError`; an agent's own error answer (:class:`AgentError`) is not."""
 
 
 class AgentError(AgentClientError):
@@ -50,15 +53,15 @@ class AgentError(AgentClientError):
         self.code = code
 
 
-class AgentTimeoutError(AgentClientError, TimeoutError):
+class AgentTimeoutError(AgentClientError, TimeoutError, PhoneError):
     """No response arrived before the request's deadline."""
 
 
-class AgentConnectionError(AgentClientError, ConnectionError):
+class AgentConnectionError(AgentClientError, ConnectionError, PhoneError):
     """The connection is closed or was lost before the response arrived."""
 
 
-class AgentProtocolError(AgentClientError):
+class AgentProtocolError(AgentClientError, PhoneError):
     """The agent sent something that violates the protocol (bad framing, JSON or result shape)."""
 
 
@@ -182,12 +185,12 @@ class AgentClient:
 
     # ------------------------------------------------------------------ generic request
 
-    async def request(self, op: str, args: Mapping[str, Any] | None = None, *, timeout: float | None = None
+    async def request(self, op: str, args: Mapping[str, Any] | None = None, *, timeout_s: float | None = None
                       ) -> dict[str, Any]:
         """Send one request and return its ``result`` object.
 
         Raises :class:`AgentError` for an error response, :class:`AgentTimeoutError` when no response arrives
-        within ``timeout`` (default: the client's), :class:`AgentConnectionError` when the connection is gone
+        within ``timeout_s`` (default: the client's), :class:`AgentConnectionError` when the connection is gone
         and :class:`AgentProtocolError` for malformed traffic.
         """
         if op not in OPS:
@@ -204,7 +207,7 @@ class AgentClient:
         self._pending[req_id] = future
         try:
             await self._send(line)
-            response = await asyncio.wait_for(future, timeout if timeout is not None else self._default_timeout_s)
+            response = await asyncio.wait_for(future, timeout_s if timeout_s is not None else self._default_timeout_s)
         except TimeoutError as exc:
             raise AgentTimeoutError(f"{self._name}: {op} (id {req_id}) timed out") from exc
         finally:
@@ -271,9 +274,9 @@ class AgentClient:
 
     # ------------------------------------------------------------------ typed ops
 
-    async def hello(self, *, timeout: float | None = None) -> AgentHello:
+    async def hello(self, *, timeout_s: float | None = None) -> AgentHello:
         """Device facts reported by the agent."""
-        r = await self.request("hello", timeout=timeout)
+        r = await self.request("hello", timeout_s=timeout_s)
         screen = _obj(r, "screen")
         try:
             screen_info = ScreenInfo(width=_int(screen, "width"), height=_int(screen, "height"),
@@ -297,36 +300,36 @@ class AgentClient:
             screen=screen_info,
         )
 
-    async def enroll(self, miner_hotkey: str, *, force: bool = False, timeout: float | None = None) -> AgentIdentity:
+    async def enroll(self, miner_hotkey: str, *, force: bool = False, timeout_s: float | None = None) -> AgentIdentity:
         """Create K_id for ``miner_hotkey``. Raises ``AgentError('already_enrolled')`` unless ``force``."""
-        r = await self.request("enroll", {"miner_hotkey": miner_hotkey, "force": force}, timeout=timeout)
+        r = await self.request("enroll", {"miner_hotkey": miner_hotkey, "force": force}, timeout_s=timeout_s)
         return _identity(r)
 
-    async def identity(self, *, timeout: float | None = None) -> AgentIdentity:
+    async def identity(self, *, timeout_s: float | None = None) -> AgentIdentity:
         """The existing K_id chain. Raises ``AgentError('not_enrolled')`` before enrollment."""
-        return _identity(await self.request("identity", timeout=timeout))
+        return _identity(await self.request("identity", timeout_s=timeout_s))
 
-    async def serial_attest(self, anchor_block_hash_hex: str, miner_hotkey: str, *, timeout: float | None = None
+    async def serial_attest(self, anchor_block_hash_hex: str, miner_hotkey: str, *, timeout_s: float | None = None
                             ) -> SerialAttestation:
         """Phone-built bundle proof: the K_ser chain and K_id's signature over the bundle preimage."""
         r = await self.request(
             "serial_attest", {"anchor_block_hash_hex": anchor_block_hash_hex, "miner_hotkey": miner_hotkey},
-            timeout=timeout,
+            timeout_s=timeout_s,
         )
         return SerialAttestation(serial_chain=_chain(r, "serial_chain_b64"), identity_sig=_b64(r, "identity_sig_b64"))
 
-    async def sign_nonce(self, nonce_hex: str, validator_hotkey: str, *, timeout: float | None = None) -> bytes:
+    async def sign_nonce(self, nonce_hex: str, validator_hotkey: str, *, timeout_s: float | None = None) -> bytes:
         """K_id signature over the nonce preimage built by the phone."""
         r = await self.request("sign_nonce", {"nonce_hex": nonce_hex, "validator_hotkey": validator_hotkey},
-                               timeout=timeout)
+                               timeout_s=timeout_s)
         return _b64(r, "sig_b64")
 
     async def session_start(self, lease_id: str, gateway_nonce: str, miner_hotkey: str, *,
-                            timeout: float | None = None) -> SessionStarted:
+                            timeout_s: float | None = None) -> SessionStarted:
         """Create and switch to a throwaway user; returns its id and the START receipt."""
         r = await self.request(
             "session_start", {"lease_id": lease_id, "gateway_nonce": gateway_nonce, "miner_hotkey": miner_hotkey},
-            timeout=timeout,
+            timeout_s=timeout_s,
         )
         receipt = _receipt(r, lease_id, ReceiptKind.START)
         if receipt.body.seq != 0:
@@ -336,21 +339,21 @@ class AgentClient:
             raise AgentProtocolError(f"session_start: user_id {user_id} is not a secondary user")
         return SessionStarted(user_id=user_id, receipt=receipt)
 
-    async def session_tick(self, lease_id: str, *, timeout: float | None = None) -> Receipt:
+    async def session_tick(self, lease_id: str, *, timeout_s: float | None = None) -> Receipt:
         """Next TICK receipt of the open session."""
-        r = await self.request("session_tick", {"lease_id": lease_id}, timeout=timeout)
+        r = await self.request("session_tick", {"lease_id": lease_id}, timeout_s=timeout_s)
         return _receipt(r, lease_id, ReceiptKind.TICK)
 
-    async def session_end(self, lease_id: str, *, timeout: float | None = None) -> Receipt:
+    async def session_end(self, lease_id: str, *, timeout_s: float | None = None) -> Receipt:
         """END receipt; the phone switches back to user 0 and removes the throwaway user.
 
         Raises ``AgentError('no_session')`` when no session is open."""
-        r = await self.request("session_end", {"lease_id": lease_id}, timeout=timeout)
+        r = await self.request("session_end", {"lease_id": lease_id}, timeout_s=timeout_s)
         return _receipt(r, lease_id, ReceiptKind.END)
 
-    async def status(self, *, timeout: float | None = None) -> AgentStatus:
+    async def status(self, *, timeout_s: float | None = None) -> AgentStatus:
         """Battery, thermal state, users and boot id."""
-        r = await self.request("status", timeout=timeout)
+        r = await self.request("status", timeout_s=timeout_s)
         users = r.get("users")
         if not isinstance(users, list) or not all(_is_int(u) for u in users):
             raise AgentProtocolError("status: users must be a list of integers")
@@ -368,9 +371,9 @@ class AgentClient:
             open_lease_id=open_lease,
         )
 
-    async def policy_apply(self, *, timeout: float | None = None) -> list[str]:
+    async def policy_apply(self, *, timeout_s: float | None = None) -> list[str]:
         """Re-apply the device-owner policy set; returns the names of the applied policies."""
-        r = await self.request("policy_apply", timeout=timeout)
+        r = await self.request("policy_apply", timeout_s=timeout_s)
         applied = r.get("applied")
         if not isinstance(applied, list) or not all(isinstance(a, str) for a in applied):
             raise AgentProtocolError("policy_apply: applied must be a list of strings")

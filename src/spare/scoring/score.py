@@ -34,6 +34,7 @@ class _Window:
 
     econ: Economics
     verdicts: DedupeResult
+    reasons: Mapping[str, tuple[RejectReason, ...]]  # device_pub -> reasons, owner devices included
     rel: Mapping[str, Reliability]
     uptimes: Mapping[str, Uptime]
     usage: UsageResult
@@ -52,7 +53,7 @@ def score(inputs: ScoringInputs) -> ScoringResult:
     econ = inputs.economics
     notes: list[str] = []
 
-    devices = _scored_devices(inputs, notes)
+    devices, owned = _split_owner_devices(inputs, notes)
     verdicts = dedupe(devices, inputs.device_set_commits, inputs.current_attest_period, inputs.kid_bindings)
     eligible = tuple(d for d in devices if d.device_pub in verdicts.eligible)
     reliabilities = reliability_by_device_id(inputs.hidden_jobs, econ)
@@ -97,9 +98,10 @@ def score(inputs: ScoringInputs) -> ScoringResult:
         notes.append("no eligible device: no weights")
     float_weights = None if combined.weights is None else to_float_weights(combined.weights)
 
-    window = _Window(econ, verdicts, rel, uptimes, usage, availability, combined, float_weights)
+    reasons = {**verdicts.reasons, **{d.device_pub: _owner_reasons(d) for d in owned}}
+    window = _Window(econ, verdicts, reasons, rel, uptimes, usage, availability, combined, float_weights)
     by_uid: dict[int, list[DeviceRecord]] = defaultdict(list)
-    for d in devices:
+    for d in (*devices, *owned):
         by_uid[d.uid].append(d)
     for note in notes:
         logger.debug("scoring: %s", note)
@@ -115,20 +117,31 @@ def score(inputs: ScoringInputs) -> ScoringResult:
     )
 
 
-def _scored_devices(inputs: ScoringInputs, notes: list[str]) -> tuple[DeviceRecord, ...]:
-    """Devices sorted by ``device_pub``, without any on the owner hotkey (never pay the owner UID)."""
+def _split_owner_devices(
+    inputs: ScoringInputs, notes: list[str]
+) -> tuple[tuple[DeviceRecord, ...], tuple[DeviceRecord, ...]]:
+    """``(scored, owned)`` devices, each sorted by ``device_pub``.
+
+    Devices on the owner hotkey are never scored (never pay the owner UID): they take no part in dedupe,
+    usage or availability and are only reported, rejected with ``OWNER_HOTKEY``.
+    """
     devices = tuple(sorted(inputs.devices, key=lambda d: d.device_pub))
     if inputs.owner_hotkey is None:
-        return devices
-    owned = sum(1 for d in devices if d.miner_hotkey == inputs.owner_hotkey)
+        return devices, ()
+    owned = tuple(d for d in devices if d.miner_hotkey == inputs.owner_hotkey)
     if owned:
-        notes.append(f"{owned} device(s) on the owner hotkey are never scored")
-    return tuple(d for d in devices if d.miner_hotkey != inputs.owner_hotkey)
+        notes.append(f"{len(owned)} device(s) on the owner hotkey are never scored")
+    return tuple(d for d in devices if d.miner_hotkey != inputs.owner_hotkey), owned
+
+
+def _owner_reasons(device: DeviceRecord) -> tuple[RejectReason, ...]:
+    """``OWNER_HOTKEY`` plus the device's own standing reasons, sorted like dedupe's reasons."""
+    return tuple(sorted({RejectReason.OWNER_HOTKEY, *device.reasons}, key=lambda r: r.value))
 
 
 def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown:
     ok = [d for d in mine if d.device_pub in w.verdicts.eligible]
-    duplicates = sum(1 for d in mine if RejectReason.DUPLICATE in w.verdicts.reasons[d.device_pub])
+    duplicates = sum(1 for d in mine if RejectReason.DUPLICATE in w.reasons[d.device_pub])
     by_device_id = {d.device_id: w.rel[d.device_pub] for d in ok}
     pooled = pooled_reliability((by_device_id[i] for i in sorted(by_device_id)), w.econ)
     probes_ok = sum(w.uptimes.get(d.device_pub, NO_PROBES).ok for d in ok)
@@ -139,7 +152,7 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
         verified_devices=len(ok),
         duplicate_devices=duplicates,
         rejected_devices=len(mine) - len(ok) - duplicates,
-        devices=tuple(_device_verdict(d, w.verdicts) for d in mine),
+        devices=tuple(_device_verdict(d, w) for d in sorted(mine, key=lambda d: d.device_pub)),
         reliability=pooled.r,
         tests_passed=pooled.passed,
         tests_total=pooled.total,
@@ -157,10 +170,10 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
     )
 
 
-def _device_verdict(device: DeviceRecord, verdicts: DedupeResult) -> DeviceVerdict:
+def _device_verdict(device: DeviceRecord, w: _Window) -> DeviceVerdict:
     return DeviceVerdict(
         device_pub=device.device_pub,
-        ok=device.device_pub in verdicts.eligible,
-        reasons=list(verdicts.reasons[device.device_pub]),
+        ok=device.device_pub in w.verdicts.eligible,
+        reasons=list(w.reasons[device.device_pub]),
         shadow_reasons=sorted(set(device.shadow_reasons), key=lambda r: r.value),
     )

@@ -75,6 +75,8 @@ class Timing(BaseModel):
             problems.append("probe_timeout_s must be <= probe_interval_s")
         if self.ledger_grace_s < self.end_receipt_timeout_s:
             problems.append("ledger_grace_s must be >= end_receipt_timeout_s")
+        if self.commit_deadline_s <= self.ledger_grace_s:
+            problems.append("commit_deadline_s must be > ledger_grace_s (periods close at end + grace)")
         if self.settlement_periods * self.ledger_period_s <= self.ledger_grace_s + self.commit_deadline_s:
             problems.append("settlement must outlast grace + commit deadline")
         if self.hidden_job_interval_s < 4 * self.action_timeout_s:
@@ -105,7 +107,7 @@ PROFILES: dict[Profile, Timing] = {
         hub_ping_s=10, lease_reconnect_grace_s=10, clock_skew_tolerance_ms=2000, status_list_max_age_s=72 * 3600,
     ),
     Profile.TEST: Timing(
-        ledger_period_s=2, ledger_grace_s=1.0, end_receipt_timeout_s=1.0, commit_deadline_s=0.5,
+        ledger_period_s=2, ledger_grace_s=0.5, end_receipt_timeout_s=0.5, commit_deadline_s=1.4,
         commit_min_interval_blocks=1, settlement_periods=1, window_periods=5, attest_period_blocks=40,
         receipt_interval_s=0.5, probe_interval_s=1.0, probe_timeout_s=0.5, hidden_job_interval_s=20,
         action_timeout_s=5, weights_interval_blocks=8, buyback_interval_periods=2, demand_window_periods=10,

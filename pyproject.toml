@@ -57,4 +57,5 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC"]
-ignore = ["S101"]
+# UP042: the wire enums stay (str, Enum) on purpose; StrEnum would change str()/format() of members in logs.
+ignore = ["S101", "UP042"]

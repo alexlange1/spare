@@ -1,0 +1,137 @@
+"""``spare-miner``: run a miner host from :class:`~spare.config.Settings` until SIGTERM / SIGINT.
+
+Settings come from ``SPARE_*`` environment variables (and ``.env``), e.g.::
+
+    SPARE_NETWORK=mock SPARE_CHAIN_ENDPOINT=http://127.0.0.1:8790 SPARE_PROFILE=demo \\
+    SPARE_MINER__KEY__DEV_URI=//Spare/Miner/1 \\
+    SPARE_MINER__SIM_PHONES='[{"index": 0}, {"index": 1}]' spare-miner
+
+Extra validators to dial besides those found on the metagraph: ``--validator <hotkey>=<ws url or ip:port>``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import logging
+import signal
+from collections.abc import Sequence
+from pathlib import Path
+
+from ..chain import chain_from_settings
+from ..chain.keys import KeyBundle, check_not_forbidden, dev_bundle, wallet_bundle
+from ..config import KeySpec, Settings, load_settings
+from ..obs import setup_logging
+from ..phones.adb import AdbPhone, AdbPhoneTimeouts
+from ..phones.sim import SimPhoneTimeouts, build_sim_phones
+from ..phones.transport import PhoneTransport
+from ..protocol.devices import HostInfo
+from .host import HostOptions, MinerHost
+
+log = logging.getLogger(__name__)
+
+ADB_PREFIX = "adb:"
+PHONES_DIR = "phones"
+
+
+class ConfigError(ValueError):
+    """The settings cannot run a miner host (the message names the setting)."""
+
+
+def load_signer(spec: KeySpec | None, settings: Settings) -> KeyBundle:
+    """The miner hotkey bundle from ``MinerConfig.key``: a dev URI (mock/local only) or an on-disk wallet whose
+    coldkey stays locked. Never prints key material."""
+    if spec is None:
+        raise ConfigError("miner.key is required (dev_uri on mock/local, or wallet + hotkey)")
+    if spec.dev_uri is not None:
+        # dev_bundle needs a coldkey URI; the hotkey URI stands in for it (the coldkey never signs here).
+        full = dev_bundle(spec.dev_uri, spec.dev_uri, settings)
+        bundle = KeyBundle(coldkey=None, coldkeypub=full.coldkeypub, hotkey=full.hotkey)
+    else:
+        assert spec.wallet is not None
+        bundle = wallet_bundle(spec.wallet, spec.hotkey or "default", spec.path, settings, need_coldkey=False)
+    check_not_forbidden(bundle, settings)
+    return bundle
+
+
+def build_transports(settings: Settings, state_dir: Path) -> list[PhoneTransport]:
+    """``adb:<serial>`` phones and, on dev networks, simulated phones (keys under ``state_dir/phones``)."""
+    timing = settings.timing
+    miner = settings.miner
+    transports: list[PhoneTransport] = []
+    for entry in miner.phones:
+        if not entry.startswith(ADB_PREFIX) or len(entry) == len(ADB_PREFIX):
+            raise ConfigError("miner.phones entries must look like adb:<serial>")
+        transports.append(AdbPhone(entry[len(ADB_PREFIX):], adb_path=miner.adb_path,
+                                   timeouts=AdbPhoneTimeouts(action_s=timing.action_timeout_s)))
+    if miner.sim_phones:
+        if not settings.is_dev_network:
+            raise ConfigError("simulated phones are only allowed on mock/local networks")
+        transports.extend(build_sim_phones(miner.sim_phones, state_dir / PHONES_DIR,
+                                           timeouts=SimPhoneTimeouts(action_s=timing.action_timeout_s)))
+    if not transports:
+        raise ConfigError("no phones configured (miner.phones or miner.sim_phones)")
+    return transports
+
+
+def parse_validators(items: Sequence[str]) -> dict[str, str]:
+    """``hotkey=url`` pairs from ``--validator``."""
+    validators: dict[str, str] = {}
+    for item in items:
+        hotkey, sep, url = item.partition("=")
+        if not sep or not hotkey or not url:
+            raise ConfigError(f"--validator expects <hotkey>=<url>, got {item!r}")
+        validators[hotkey.strip()] = url.strip()
+    return validators
+
+
+def host_options(settings: Settings, signer: KeyBundle, *, static_validators: dict[str, str],
+                 discover: bool = True) -> HostOptions:
+    miner = settings.miner
+    return HostOptions(
+        signer=signer, netuid=settings.netuid, timing=settings.timing, gateway_url=settings.gateway_url,
+        host=HostInfo(country=miner.country, network=miner.network), state_dir=settings.state_dir("miner"),
+        gateway_hotkey=settings.owner_hotkey, status_listen=miner.status_listen, public_listen=miner.public_listen,
+        public_url=miner.public_url, static_validators=static_validators, discover_validators=discover,
+    )
+
+
+async def run(settings: Settings, *, static_validators: dict[str, str], discover: bool = True) -> None:
+    """Run one host until SIGTERM or SIGINT."""
+    signer = load_signer(settings.miner.key, settings)
+    options = host_options(settings, signer, static_validators=static_validators, discover=discover)
+    transports = build_transports(settings, options.state_dir)
+    chain = chain_from_settings(settings)
+    await chain.connect()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
+    host = MinerHost(options, chain, transports)
+    try:
+        await host.run_until(stop)
+    finally:
+        await chain.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="spare-miner", description="Spare miner host")
+    parser.add_argument("--validator", action="append", default=[], metavar="HOTKEY=URL",
+                        help="extra validator probe link (repeatable)")
+    parser.add_argument("--no-discover", action="store_true", help="do not dial validators from the metagraph")
+    parser.add_argument("--text-logs", action="store_true", help="human-readable logs instead of JSON lines")
+    args = parser.parse_args(argv)
+    settings = load_settings()
+    setup_logging("miner", settings.instance, json=not args.text_logs)
+    try:
+        asyncio.run(run(settings, static_validators=parse_validators(args.validator), discover=not args.no_discover))
+    except ConfigError as exc:
+        log.error("configuration error: %s", exc, extra={"event": "config_error"})
+        return 2
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -671,7 +671,7 @@ class FakeChain:
 
         try:
             return await asyncio.wait_for(reach(), timeout_s)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise TimeoutError(f"block {block} not reached within {timeout_s} s (head {self._head})") from exc
 
     async def block_time_s(self) -> float:

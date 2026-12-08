@@ -1,0 +1,168 @@
+"""Bundle admission: the honest path, every rejection the validator surfaces, deferral, caching and revocation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from spare.attestation.status import StatusListClient
+from spare.config import SimPhoneSpec
+from spare.protocol.attest import AttestationBundle
+from spare.protocol.common import b64e
+from spare.protocol.status import RejectReason
+from spare.scoring.dedupe import dedupe
+from spare.scoring.inputs import KidBinding
+from spare.validator.runner import device_records
+from spare.validator.service import ValidatorService
+
+from .helpers import World, announcement, make_bundle, validator_service
+
+
+async def _admit(world: World, service: ValidatorService, bundle: AttestationBundle, miner_index: int = 0,
+                 phone_index: int = 0, *, spec_override: dict | None = None) -> None:
+    miner = world.miners[miner_index]
+    ann = await announcement(miner, miner.phones[phone_index])
+    if spec_override:
+        ann = ann.model_copy(update={"spec": ann.spec.model_copy(update=spec_override)})
+    await service.bundles.submit(bundle, ann, "probe")
+    await service.bundles.verify_pending()
+
+
+async def _verdict(service: ValidatorService, device_pub: str, period: int):
+    rows = [r for r in await service.store.verdicts() if r.device_pub == device_pub and r.attest_period == period]
+    assert len(rows) == 1
+    return rows[0]
+
+
+async def test_honest_bundle_is_admitted_and_bound(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    bundle = await make_bundle(world, miner, miner.phones[0], period)
+    await _admit(world, service, bundle)
+    row = await _verdict(service, bundle.device_pub, period)
+    assert row.ok and row.reasons == () and row.device_id
+    assert row.model == "Pixel 8a" and row.model_slug == "pixel-8a" and row.android_release == "16"
+    assert (bundle.device_pub, row.device_id) in await service.store.kid_bindings()
+    # re-sending the identical bundle neither re-verifies nor duplicates anything
+    await _admit(world, service, bundle)
+    assert len(await service.store.verdicts()) == 1
+
+
+async def test_identity_verdicts_are_cached_across_periods(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    await _admit(world, service, await make_bundle(world, miner, miner.phones[0], period))
+    await world.enter_attest_period(period + 1)
+    bundle = await make_bundle(world, miner, miner.phones[0], period + 1)
+    await _admit(world, service, bundle)
+    assert (await _verdict(service, bundle.device_pub, period + 1)).ok
+    assert service.bundles.identity_cache_size == 1
+
+
+async def test_rejections_are_surfaced(world: World, service: ValidatorService) -> None:
+    untrusted = await world.add_miner(1, [SimPhoneSpec(index=0, seed=2, root="untrusted")])
+    unlocked = await world.add_miner(2, [SimPhoneSpec(index=0, seed=3, locked=False)])
+    honest = await world.add_miner(3, [SimPhoneSpec(index=0, seed=4), SimPhoneSpec(index=1, seed=5)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+
+    b_untrusted = await make_bundle(world, untrusted, untrusted.phones[0], period)
+    await _admit(world, service, b_untrusted, 0)
+    assert RejectReason.UNTRUSTED_ROOT.value in (await _verdict(service, b_untrusted.device_pub, period)).reasons
+
+    b_unlocked = await make_bundle(world, unlocked, unlocked.phones[0], period)
+    await _admit(world, service, b_unlocked, 1)
+    assert RejectReason.NOT_LOCKED.value in (await _verdict(service, b_unlocked.device_pub, period)).reasons
+
+    b_spec = await make_bundle(world, honest, honest.phones[0], period)
+    await _admit(world, service, b_spec, 2, 0, spec_override={"model": "Pixel 9 Pro"})
+    row = await _verdict(service, b_spec.device_pub, period)
+    assert not row.ok and RejectReason.MODEL_MISMATCH.value in row.reasons and row.device_id is None
+
+    # a signature by another phone's K_id over this bundle
+    good = await make_bundle(world, honest, honest.phones[1], period)
+    other = await make_bundle(world, honest, honest.phones[0], period)
+    forged = good.model_copy(update={"identity_sig": other.identity_sig})
+    await _admit(world, service, forged, 2, 1)
+    assert RejectReason.BUNDLE_SIG.value in (await _verdict(service, forged.device_pub, period)).reasons
+
+    # a corrected bundle for the same period replaces the rejection
+    await _admit(world, service, good, 2, 1)
+    assert (await _verdict(service, good.device_pub, period)).ok
+
+
+async def test_anchor_and_freshness_rules(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=6), SimPhoneSpec(index=1, seed=7)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    wrong_hash = await world.chain.block_hash(period * world.apb + 1)
+    identity = await miner.phones[0].identity_chain(miner.hotkey)
+    proof = await miner.phones[0].serial_attestation(wrong_hash, miner.hotkey)
+    honest = await make_bundle(world, miner, miner.phones[0], period)
+    lying = honest.model_copy(update={"anchor_block_hash": wrong_hash,
+                                      "serial_chain": [b64e(c) for c in proof.serial_chain],
+                                      "identity_sig": b64e(proof.identity_sig)})
+    assert identity
+    await _admit(world, service, lying)
+    assert RejectReason.ANCHOR.value in (await _verdict(service, lying.device_pub, period)).reasons
+
+    # a bundle for a period two behind the head is stale
+    old = await make_bundle(world, miner, miner.phones[1], period)
+    await world.enter_attest_period(period + 2)
+    await _admit(world, service, old, 0, 1)
+    assert RejectReason.STALE_BUNDLE.value in (await _verdict(service, old.device_pub, period)).reasons
+
+
+async def test_unfinalized_anchor_waits(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=8)])
+    period = await world.current_attest_period() + 1
+    await world.mine_to(period * world.apb)  # the anchor exists but is not final yet (lag 2)
+    bundle = await make_bundle(world, miner, miner.phones[0], period)
+    await _admit(world, service, bundle)
+    assert await service.store.verdicts() == []
+    await world.chain.mine(3)
+    assert await service.bundles.verify_pending() == 1
+    assert (await _verdict(service, bundle.device_pub, period)).ok
+
+
+async def test_status_list_refresh_revokes_stored_devices(world: World, tmp_path: Path) -> None:
+    status_file = tmp_path / "status.json"
+    status_file.write_text(json.dumps({"entries": {}}))
+    svc = validator_service(world, tmp_path / "v", status_client=StatusListClient(status_file.as_uri()))
+    await svc.start()
+    try:
+        miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=9)])
+        period = await world.current_attest_period()
+        await world.enter_attest_period(period)
+        bundle = await make_bundle(world, miner, miner.phones[0], period)
+        await _admit(world, svc, bundle)
+        row = await _verdict(svc, bundle.device_pub, period)
+        assert row.ok and not row.revoked
+        assert await svc.bundles.refresh_status_list() == 0
+        status_file.write_text(json.dumps({"entries": {row.cert_serials[1]: {"status": "SUSPENDED"}}}))
+        assert await svc.bundles.refresh_status_list() == 1
+        row = await _verdict(svc, bundle.device_pub, period)
+        assert row.revoked
+        metagraph = await world.chain.metagraph(world.netuid)
+        (record,) = device_records(await svc.store.verdicts(), metagraph, period)
+        assert RejectReason.REVOKED in record.reasons
+        assert dedupe([record], (), period).eligible == frozenset()
+    finally:
+        await svc.close()
+
+
+async def test_kid_conflict_rejects_both_identities(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=10)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    bundle = await make_bundle(world, miner, miner.phones[0], period)
+    await _admit(world, service, bundle)
+    await service.store.put_kid_binding(bundle.device_pub, "f" * 64, 0)
+    metagraph = await world.chain.metagraph(world.netuid)
+    records = device_records(await service.store.verdicts(), metagraph, period)
+    bindings = [KidBinding(p, i) for p, i in await service.store.kid_bindings()]
+    result = dedupe(records, (), period, bindings)
+    assert result.eligible == frozenset()
+    assert RejectReason.KID_CONFLICT in result.reasons[bundle.device_pub]

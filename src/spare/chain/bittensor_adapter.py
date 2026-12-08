@@ -77,6 +77,7 @@ from .events import (
     fetch_block_events,
     fetch_block_extrinsics,
     fetch_block_hash,
+    fetch_block_timestamp_ms,
     needs_signers,
     timestamp_ms_from_extrinsics,
 )
@@ -306,6 +307,14 @@ class BittensorChain:
         return normalize_block_hash(str(value))
 
     async def block_timestamp_ms(self, block: int) -> int:
+        """The block's ``Timestamp.set`` inherent, read from the raw body (no historic state needed, so this works
+        on pruning nodes too). The genesis block carries no inherent; its ``Timestamp.Now`` is 0."""
+        block_hash = await self.block_hash(block)
+        stamp = await self._read(lambda: fetch_block_timestamp_ms(self._client, "0x" + block_hash))
+        if stamp is not None:
+            return stamp
+        if block == 0:
+            return 0
         extrinsics = await self._read(lambda: fetch_block_extrinsics(self._client, block))
         stamp = timestamp_ms_from_extrinsics(extrinsics)
         if stamp is None:
@@ -325,7 +334,7 @@ class BittensorChain:
 
         try:
             return await asyncio.wait_for(reach(), timeout_s)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise TimeoutError(f"block {block} not reached within {timeout_s} s") from exc
 
     async def block_time_s(self) -> float:

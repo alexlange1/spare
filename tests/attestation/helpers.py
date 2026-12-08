@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from cryptography import x509
@@ -36,7 +36,7 @@ OTHER_HOTKEY = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
 VALIDATOR_HOTKEY = "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
 DEV_GENESIS = "11" * 32
 ANCHOR_HASH = "ab" * 32
-NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
 PERIOD = 5
 SIM_SEED = b"spare-attestation-tests"
 

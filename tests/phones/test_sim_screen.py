@@ -23,6 +23,7 @@ from spare.phones.sim.screen import (
     apk_package,
     normalize_address,
 )
+from spare.protocol import jobs
 from spare.protocol.agent import AGENT_PACKAGE
 from spare.protocol.devices import ScreenInfo
 from spare.protocol.leases import Action, ActionError, ActionResult, UiElement
@@ -144,6 +145,26 @@ def test_check_page_shows_token_and_device_facts() -> None:
     for text in expected:
         assert text in page
     assert find(screen, rid=f"{BROWSER_PACKAGE}:id/url_bar").text == "spare.test/c/Tok_en-123"
+
+
+def test_check_page_is_the_shared_protocol_definition() -> None:
+    assert check_page_texts is jobs.check_page_texts
+    spec = SimPhoneSpec(index=0, model="Pixel 8a", android_release="16")
+    screen = make_screen(spec)
+    job_ref = "hidden-job_0042"
+    ok(screen, action="open_url", url=jobs.check_url("https://validator.example/c/", job_ref))
+    expected = jobs.check_page_texts(job_ref, model="Pixel 8a", android_release="16", width=spec.screen.width,
+                                     height=spec.screen.height)
+    page = texts(screen)
+    positions = [page.index(text) for text in expected]
+    assert positions == sorted(positions)  # one element each, in the defined order
+    assert find(screen, rid=f"{BROWSER_PACKAGE}:id/check_token").text == expected[0]
+
+
+def test_check_page_needs_the_check_path() -> None:
+    screen = make_screen()
+    ok(screen, action="open_url", url="https://spare.test/x/c/abcdefgh")
+    assert not any(text.startswith("Spare check") for text in texts(screen))
 
 
 def test_check_page_works_on_any_host() -> None:

@@ -221,6 +221,57 @@ async def fetch_block_events(client: Any, block_hash: str) -> list[EventRecord]:
     return parse_event_records(await client._substrate.events(block_hash))
 
 
+def scale_compact(data: bytes, offset: int = 0) -> tuple[int, int]:
+    """A SCALE compact integer at ``offset``: ``(value, offset after it)``. Raises ValueError when truncated."""
+    if offset >= len(data):
+        raise ValueError("truncated compact integer")
+    first = data[offset]
+    mode = first & 0b11
+    if mode == 0:
+        return first >> 2, offset + 1
+    width = {1: 2, 2: 4}.get(mode)
+    if width is not None:
+        if offset + width > len(data):
+            raise ValueError("truncated compact integer")
+        return int.from_bytes(data[offset:offset + width], "little") >> 2, offset + width
+    length = (first >> 2) + 4
+    if offset + 1 + length > len(data):
+        raise ValueError("truncated compact integer")
+    return int.from_bytes(data[offset + 1:offset + 1 + length], "little"), offset + 1 + length
+
+
+def unsigned_call(extrinsic: bytes) -> bytes | None:
+    """The encoded call of an unsigned extrinsic (v4 unsigned ``0x04`` or v5 bare ``0x05``, i.e. an inherent),
+    or None for signed, general or malformed ones."""
+    try:
+        length, start = scale_compact(extrinsic)
+    except ValueError:
+        return None
+    body = extrinsic[start:start + length]
+    if len(body) < 3 or body[0] not in (0x04, 0x05):
+        return None
+    return body[1:]
+
+
+async def fetch_block_timestamp_ms(client: Any, block_hash: str) -> int | None:
+    """The ``Timestamp.set`` value of a block read from its raw body (``chain_getBlock``), with only the inherents
+    decoded against the connected runtime. Unlike :func:`fetch_block_extrinsics` this needs no state at that block,
+    so it works for blocks a pruning node no longer keeps state for. None if the block has no timestamp inherent
+    (the genesis block)."""
+    substrate = client._substrate
+    response = await substrate._read(lambda raw: raw.rpc_request("chain_getBlock", [block_hash]))
+    body = response.get("result", response) if isinstance(response, Mapping) else None
+    block = body.get("block") if isinstance(body, Mapping) else None
+    for item in (block or {}).get("extrinsics") or []:
+        call = unsigned_call(bytes.fromhex(str(item).removeprefix("0x")))
+        if call is None:
+            continue
+        stamp = timestamp_ms_from_extrinsics([{"call": await substrate.decode_scale("Call", "0x" + call.hex())}])
+        if stamp is not None:
+            return stamp
+    return None
+
+
 async def fetch_block_extrinsics(client: Any, block: int) -> list[Any]:
     """Decoded extrinsics of one block (undecodable entries are None). Block bodies survive state pruning."""
     raw = await client._substrate.get_block(block_number=block)

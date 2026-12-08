@@ -43,13 +43,13 @@ MAX_CHAIN_LENGTH = 8
 MAX_CERT_BYTES = 16 * 1024
 
 
-class ChainKind(str, Enum):
+class ChainKind(str, Enum):  # noqa: UP042 - keeps str() and format() of the members unchanged
     RKP = "rkp"  # leaf <- O=TEE|StrongBox <- Droid CA3 <- Droid CA2 <- root
     FACTORY = "factory"  # keybox: intermediates carry a SERIALNUMBER RDN
     OTHER = "other"
 
 
-class ExpiryPolicy(str, Enum):
+class ExpiryPolicy(str, Enum):  # noqa: UP042 - keeps str() and format() of the members unchanged
     IGNORE = "ignore"
     RKP_ONLY = "rkp_only"
 

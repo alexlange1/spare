@@ -23,7 +23,7 @@ import hashlib
 import logging
 import os
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from cryptography import x509
@@ -57,11 +57,11 @@ _CA2_NAME = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Droid CA2"),
 _CA3_NAME = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Droid CA3"),
                        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Google LLC")])
 _LEAF_NAME = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Android Keystore Key")])
-_CA_START = datetime(2025, 1, 1, tzinfo=timezone.utc)
-_ROOT_END = datetime(2055, 1, 1, tzinfo=timezone.utc)
-_INTERMEDIATE_END = datetime(2050, 1, 1, tzinfo=timezone.utc)
-_LEAF_START = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_LEAF_END = datetime(2048, 1, 1, tzinfo=timezone.utc)
+_CA_START = datetime(2025, 1, 1, tzinfo=UTC)
+_ROOT_END = datetime(2055, 1, 1, tzinfo=UTC)
+_INTERMEDIATE_END = datetime(2050, 1, 1, tzinfo=UTC)
+_LEAF_START = datetime(1970, 1, 1, tzinfo=UTC)
+_LEAF_END = datetime(2048, 1, 1, tzinfo=UTC)
 _P384_ORDER = int("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf"
                   "581a0db248b0a77aecec196accc52973", 16)
 _FILES = ("root.key.pem", "root.crt.pem", "intermediate.key.pem", "intermediate.crt.pem")

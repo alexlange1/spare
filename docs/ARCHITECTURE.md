@@ -224,9 +224,9 @@ bad periods zero only themselves; same inputs → identical weights.
 
 | Setting | prod | demo (localnet, 0.25 s blocks) | test (fake chain) |
 |---|---|---|---|
-| ledger period / grace | 3600 s / 120 s | 60 s / 8 s | 2 s / 1 s |
-| end receipt timeout | 15 s | 5 s | 1 s |
-| commit deadline | 600 s | 20 s | 0.5 s |
+| ledger period / grace | 3600 s / 120 s | 60 s / 8 s | 2 s / 0.5 s |
+| end receipt timeout | 15 s | 5 s | 0.5 s |
+| commit deadline | 600 s | 20 s | 1.4 s |
 | settlement / window | 2 / 24 periods | 1 / 10 | 1 / 5 |
 | attestation period | 7200 blocks | 1200 blocks | 40 blocks |
 | receipt interval | 60 s | 5 s | 0.5 s |
@@ -236,8 +236,8 @@ bad periods zero only themselves; same inputs → identical weights.
 | buyback interval | 24 periods | 5 | 2 |
 | reconnect grace / skew tol. | 30 s / 5 s | 10 s / 2 s | 1 s / 0.5 s |
 
-`Timing` validates itself (probe timeout ≤ interval, grace ≥ end-receipt timeout, settlement outlasts grace
-+ deadline, hidden-job interval ≥ 4 × action timeout). Localnet bootstrap sets `weights_set_rate_limit=0`,
+`Timing` validates itself (probe timeout ≤ interval, grace ≥ end-receipt timeout, commit deadline > grace,
+settlement outlasts grace + deadline, hidden-job interval ≥ 4 × action timeout). Localnet bootstrap sets `weights_set_rate_limit=0`,
 raises the commitment space and turns commit-reveal off except in one test.
 
 ## 12. Safety rails

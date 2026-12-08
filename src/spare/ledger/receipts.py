@@ -9,7 +9,7 @@ The same walk serves two callers:
 
 Checks, in order, for receipt ``i`` (the walk stops at the first failure):
 
-1. the body names the lease, phone, miner and gateway nonce under check (``RECEIPT_SIG``: it is not a
+1. the body names the lease, phone, miner and gateway nonce under check (``RECEIPT_BINDING``: it is not a
    receipt for this lease);
 2. ``seq == i``; START first, no START after it, nothing after END (``RECEIPT_SEQ``);
 3. ``t_ms`` within ``[start_ms - tol, end_ms + tol]``, non-decreasing, consecutive receipts at most
@@ -17,8 +17,11 @@ Checks, in order, for receipt ``i`` (the walk stops at the first failure):
    (``RECEIPT_TIME``);
 4. the ``K_id`` signature over :func:`spare.protocol.receipts.receipt_preimage` (``RECEIPT_SIG``).
 
-Leaf-level checks: ``receipt_count`` and ``receipts_root`` recompute (``RECEIPT_SEQ``) and
-``billed_ms <= last valid served_ms`` (``RECEIPT_TIME``).
+Before the walk, the identity key must be a P-256 SPKI (``RECEIPT_SIG``) whose ``device_pub`` is the
+lease's (``RECEIPT_BINDING``).
+
+Leaf-level checks: ``receipt_count`` and ``receipts_root`` recompute (``RECEIPT_ROOT``) and
+``billed_ms <= last valid served_ms`` (``RECEIPT_BILLED``).
 """
 
 from __future__ import annotations
@@ -160,7 +163,7 @@ def _failure(
     prev = accepted[-1] if accepted else None
     start = accepted[0] if accepted else receipt
     if not _binding_ok(receipt, ctx):
-        return RejectReason.RECEIPT_SIG
+        return RejectReason.RECEIPT_BINDING
     if not _sequence_ok(index, receipt, prev):
         return RejectReason.RECEIPT_SEQ
     if not _timing_ok(receipt, prev, start, ctx, interval_ms, tol_ms):
@@ -188,7 +191,7 @@ def valid_prefix(
         logger.debug("receipt check: identity key is not a P-256 SPKI", extra={"lease_id": ctx.lease_id})
         return PrefixResult((), (RejectReason.RECEIPT_SIG,))
     if device_pub_from_spki(identity_spki_der) != ctx.device_pub:
-        return PrefixResult((), (RejectReason.RECEIPT_SIG,))
+        return PrefixResult((), (RejectReason.RECEIPT_BINDING,))
 
     accepted: list[Receipt] = []
     for index, receipt in enumerate(receipts):
@@ -216,11 +219,11 @@ def verify_receipts(
     found = list(reasons)
     last_served = prefix[-1].body.served_ms if prefix else 0
     if ctx.receipt_count is not None and ctx.receipt_count != len(receipts):
-        found.append(RejectReason.RECEIPT_SEQ)
+        found.append(RejectReason.RECEIPT_ROOT)
     if ctx.receipts_root is not None and receipts_root(receipts) != ctx.receipts_root:
-        found.append(RejectReason.RECEIPT_SEQ)
+        found.append(RejectReason.RECEIPT_ROOT)
     if ctx.billed_ms is not None and ctx.billed_ms > last_served:
-        found.append(RejectReason.RECEIPT_TIME)
+        found.append(RejectReason.RECEIPT_BILLED)
     unique = tuple(dict.fromkeys(found))
     return ReceiptVerdict(not unique, unique, last_served)
 

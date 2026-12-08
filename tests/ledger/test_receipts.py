@@ -77,13 +77,14 @@ def test_open_stream_without_end_is_valid() -> None:
     assert check(rs).ok
 
 
-@pytest.mark.parametrize("field", ["lease_id", "miner_hotkey", "gateway_nonce"])
+@pytest.mark.parametrize("field", ["lease_id", "miner_hotkey", "gateway_nonce", "device_pub"])
 def test_binding_mismatch_is_rejected(field: str) -> None:
-    value = {"lease_id": "ls_" + "cd" * 12, "miner_hotkey": OTHER_MINER, "gateway_nonce": "22" * 32}[field]
+    value = {"lease_id": "ls_" + "cd" * 12, "miner_hotkey": OTHER_MINER, "gateway_nonce": "22" * 32,
+             "device_pub": "33" * 32}[field]
     rs = stream(PH, 2)
     rs[1] = replace(rs[1], **{field: value})
     verdict = check(rs)
-    assert not verdict.ok and RejectReason.RECEIPT_SIG in verdict.reasons
+    assert not verdict.ok and verdict.reasons[0] is RejectReason.RECEIPT_BINDING
     assert verdict.last_valid_served_ms == 0
 
 
@@ -104,7 +105,7 @@ def test_signature_by_other_phone_fails() -> None:
 
 def test_identity_key_must_match_device_pub() -> None:
     other = phone(b"phone-2")
-    assert check(stream(PH, 1), spki=other.spki).reasons == (RejectReason.RECEIPT_SIG,)
+    assert check(stream(PH, 1), spki=other.spki).reasons == (RejectReason.RECEIPT_BINDING,)
 
 
 def test_non_p256_identity_key_is_rejected() -> None:
@@ -195,11 +196,13 @@ def test_leaf_level_checks() -> None:
     assert verify_receipts(rs, PH.spki, leaf, INTERVAL_MS, TOL_MS).ok
 
     count_off = leaf.model_copy(update={"receipt_count": leaf.receipt_count + 1})
-    assert RejectReason.RECEIPT_SEQ in verify_receipts(rs, PH.spki, count_off, INTERVAL_MS, TOL_MS).reasons
+    assert verify_receipts(rs, PH.spki, count_off, INTERVAL_MS, TOL_MS).reasons == (RejectReason.RECEIPT_ROOT,)
     root_off = leaf.model_copy(update={"receipts_root": "00" * 32})
-    assert verify_receipts(rs, PH.spki, root_off, INTERVAL_MS, TOL_MS).reasons == (RejectReason.RECEIPT_SEQ,)
-    # Served subset with a matching count but a missing receipt: the root catches it.
-    assert not verify_receipts(rs[:-1], PH.spki, leaf, INTERVAL_MS, TOL_MS).ok
+    assert verify_receipts(rs, PH.spki, root_off, INTERVAL_MS, TOL_MS).reasons == (RejectReason.RECEIPT_ROOT,)
+    # Served subset with a missing receipt: count and root both catch it (reported once), and the billed
+    # time now exceeds what the shorter prefix proves.
+    short = verify_receipts(rs[:-1], PH.spki, leaf, INTERVAL_MS, TOL_MS)
+    assert short.reasons == (RejectReason.RECEIPT_ROOT, RejectReason.RECEIPT_BILLED)
 
 
 def test_billed_beyond_last_served_is_rejected() -> None:
@@ -207,7 +210,7 @@ def test_billed_beyond_last_served_is_rejected() -> None:
     last = rs[-1].body.served_ms
     c = ctx(billed_ms=last + 1, receipts_root=receipts_root(rs), receipt_count=len(rs))
     verdict = check(rs, c)
-    assert verdict.reasons == (RejectReason.RECEIPT_TIME,)
+    assert verdict.reasons == (RejectReason.RECEIPT_BILLED,)
     assert check(rs, ctx(billed_ms=last, receipts_root=receipts_root(rs), receipt_count=len(rs))).ok
 
 

@@ -1,0 +1,109 @@
+"""Process-level behaviour: startup refusals, the run loop with clean shutdown, the CLI, and store idempotency."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from spare.attestation.simca import SimCA
+from spare.chain.fake import FakeChain
+from spare.config import FINNEY_GENESIS, TESTNET_GENESIS, Network, Settings, ValidatorConfig
+from spare.validator.main import parse_args, run_validator, sim_root_from_args
+from spare.validator.service import ServiceOptions, ValidatorStartupError
+from spare.validator.status_api import parse_listen
+from spare.validator.store import ProbeRow, ValidatorStore, VerdictRow
+
+from .helpers import SIM_CA, World, validator_service
+
+
+class _PublicGenesisChain(FakeChain):
+    def __init__(self, genesis: str) -> None:
+        super().__init__()
+        self._public = genesis
+
+    async def genesis_hash(self) -> str:
+        return self._public
+
+
+@pytest.mark.parametrize("genesis", [FINNEY_GENESIS, "0x" + TESTNET_GENESIS])
+async def test_sim_anchors_are_refused_on_a_public_genesis(world: World, tmp_path: Path, genesis: str) -> None:
+    svc = validator_service(world, tmp_path / "v", chain=_PublicGenesisChain(genesis))
+    with pytest.raises(ValidatorStartupError, match="simulation trust root"):
+        await svc.start()
+    assert not (tmp_path / "v" / "validator.sqlite3").exists()
+
+
+def test_sim_anchors_are_refused_off_dev_networks() -> None:
+    with pytest.raises(ValidationError, match="simulation trust anchors"):
+        Settings(network=Network.FINNEY, validator=ValidatorConfig(trust_anchors="sim"))
+
+
+async def test_run_loop_serves_advertises_and_stops_cleanly(world: World, tmp_path: Path) -> None:
+    stop = asyncio.Event()
+    options = ServiceOptions(chain=world.chain, signer=world.validator, sim_root_spki_sha256=SIM_CA.root_spki_sha256,
+                             gateway_transport=httpx.ASGITransport(app=world.gateway.app),
+                             state_dir=tmp_path / "v", serve_http=True, clock_ms=world.clock)
+    task = asyncio.create_task(run_validator(world.settings, options, stop))
+    try:
+        async def advertised() -> bool:
+            neuron = (await world.chain.metagraph(world.netuid)).by_hotkey(world.validator.hotkey_ss58)
+            return neuron is not None and neuron.axon == "127.0.0.1:18720"
+
+        for _ in range(200):
+            if await advertised():
+                break
+            await asyncio.sleep(0.02)
+        assert await advertised()
+        await asyncio.sleep(0.5)  # let every loop run at least once
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=10)
+    store = ValidatorStore(tmp_path / "v" / "validator.sqlite3")
+    await store.open()
+    try:
+        assert await store.chain_cursor() is not None
+    finally:
+        await store.close()
+
+
+def test_cli_arguments(tmp_path: Path) -> None:
+    args = parse_args(["--sim-root-spki", "AB" * 32, "--text-logs"])
+    assert sim_root_from_args(args) == "ab" * 32 and args.text_logs
+    ca_dir = tmp_path / "simca"
+    ca = SimCA.load_or_create(ca_dir)
+    assert sim_root_from_args(parse_args(["--sim-ca-dir", str(ca_dir)])) == ca.root_spki_sha256
+    assert sim_root_from_args(parse_args([])) is None
+    assert parse_listen("127.0.0.1:8720") == ("127.0.0.1", 8720)
+    assert parse_listen("[::1]:9") == ("::1", 9)
+    with pytest.raises(ValueError, match="host:port"):
+        parse_listen("nowhere")
+
+
+async def test_store_upserts_are_idempotent(tmp_path: Path) -> None:
+    store = ValidatorStore(tmp_path / "s.sqlite3")
+    await store.open()
+    try:
+        ok = VerdictRow("aa" * 32, 3, "hk", True, (), (), "id", b"k", "Pixel", "pixel", "16", ("1",), False)
+        await store.put_verdict(ok, 1)
+        await store.put_verdict(replace(ok, ok=False, reasons=("challenge",), device_id=None), 2)
+        (row,) = await store.verdicts()
+        assert row.ok and row.device_id == "id"
+        probe = ProbeRow("bb" * 32, "aa" * 32, "hk", "ok", "link", 7, 1)
+        await store.put_probe(probe)
+        await store.put_probe(replace(probe, outcome="timeout"))
+        assert [p.outcome for p in await store.probes(0, 10)] == ["ok"]
+        await store.put_weight_set(end_block=5, window=(1, 2), weights={1: 1.0}, success=True, message="ok",
+                                   tx_block=6, now_ms=1)
+        await store.put_weight_set(end_block=5, window=(1, 2), weights={1: 1.0}, success=False, message="again",
+                                   tx_block=None, now_ms=2)
+        ((end, _, _, weights, success, _, tx_block),) = await store.weight_sets()
+        assert (end, weights, success, tx_block) == (5, {1: 1.0}, True, 6)
+        assert await store.last_successful_weight_block() == 6
+        assert await store.put_fraud("k", "r", 1, "d", 1) and not await store.put_fraud("k", "r", 1, "d", 2)
+    finally:
+        await store.close()

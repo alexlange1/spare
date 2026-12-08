@@ -6,7 +6,7 @@ import asyncio
 import io
 import time
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,7 @@ from spare.crypto import p256
 from spare.phones.agent_client import AgentError, AgentTimeoutError
 from spare.phones.sim import SimPhone, SimPhoneError, SimPhoneTimeouts, build_sim_phones
 from spare.phones.sim.phone import SIM_CA_DIR
-from spare.phones.transport import PhoneTransport
+from spare.phones.transport import PhoneError, PhoneTransport
 from spare.protocol.agent import ERR_INTERNAL
 from spare.protocol.attest import AttestationBundle
 from spare.protocol.common import b64e
@@ -117,7 +117,7 @@ async def test_announced_spec_and_bundle_verify(phones: Phones, ca: SimCA) -> No
         anchor_block_hash=ANCHOR_HASH, identity_chain=[b64e(c) for c in identity_chain],
         serial_chain=[b64e(c) for c in proof.serial_chain], identity_sig=b64e(proof.identity_sig),
         host=HostInfo(country="DE"), created_ms=0)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     verdict = verify_bundle(bundle, config=config, anchor=AnchorBlock(block, ANCHOR_HASH, now), current_attest_period=3,
                             status_list=StatusList.disabled_list(now=now), announced_spec=await phone.spec())
     assert verdict.ok, verdict.reasons
@@ -133,9 +133,15 @@ async def test_actions_need_a_session(phones: Phones) -> None:
     phone = phones.one()
     result = await phone.perform(ListElementsAction())
     assert result.error_code is ActionError.NOT_IN_SESSION
-    with pytest.raises(SimPhoneError):
+    assert issubclass(SimPhoneError, PhoneError)
+    with pytest.raises(PhoneError, match="no open session"):
         await phone.frame()
     assert await phone.end_session(LEASE) is None
+    await in_session(phone)
+    assert await phone.frame()
+    await phone.end_session(LEASE)
+    with pytest.raises(PhoneError):
+        await phone.frame()
 
 
 async def test_full_session(phones: Phones) -> None:
@@ -187,6 +193,17 @@ async def test_action_deadline(phones: Phones) -> None:
     await in_session(phone)
     result = await phone.perform(TapAction(x=1, y=1))
     assert result.error_code is ActionError.TIMEOUT
+
+
+async def test_caller_deadline_overrides_the_default(phones: Phones) -> None:
+    phone = phones.one(SimPhoneSpec(index=0, action_latency_ms=300), timeouts=SimPhoneTimeouts(action_s=0.05))
+    await in_session(phone)
+    assert (await phone.perform(TapAction(x=1, y=1), timeout_s=2.0)).ok  # longer than the default
+    started = time.monotonic()
+    result = await phone.perform(TapAction(x=1, y=1), timeout_s=0.1)
+    assert result.error_code is ActionError.TIMEOUT and "0.1 s" in (result.error or "")
+    assert time.monotonic() - started < 0.25
+    assert (await phone.perform(TapAction(x=1, y=1), timeout_s=0)).error_code is ActionError.TIMEOUT
 
 
 async def test_frames_and_nonces_do_not_wait_behind_actions(phones: Phones) -> None:

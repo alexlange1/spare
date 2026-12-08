@@ -53,6 +53,12 @@ def revenue_by_rail(leaves: Iterable[LedgerLeaf]) -> dict[str, int]:
     return totals
 
 
+def revenue_matches(claimed: Mapping[str, int], leaves: Iterable[LedgerLeaf]) -> bool:
+    """True if ``claimed`` equals :func:`revenue_by_rail` over ``leaves``, a missing rail counting as 0."""
+    actual = revenue_by_rail(leaves)
+    return all(claimed.get(rail, 0) == actual.get(rail, 0) for rail in set(claimed) | set(actual))
+
+
 def period_bounds(period: int, period_ms: int) -> tuple[int, int]:
     """``(start_ms, end_ms)`` of a ledger period on the gateway clock."""
     return period * period_ms, (period + 1) * period_ms
@@ -101,14 +107,24 @@ class PeriodBuilder:
         *,
         revenue_uusd: Mapping[Rail, int] | None = None,
         demand: Mapping[str, DemandStat] | None = None,
+        demand_window: Mapping[str, DemandStat] | None = None,
         available: Iterable[str] = (),
         buybacks: Iterable[BuybackRef] = (),
         gamma_spent_cum: int = 0,
         gamma_block: int = 0,
         commit_block: int | None = None,
     ) -> PeriodFile:
-        """Header, hash and signature for ``period``. ``prev`` is the previous header's hash (64 zeros for the
-        gateway's first period). ``revenue_uusd`` defaults to :func:`revenue_by_rail` over ``leaves``."""
+        """Header, hash and signature for ``period``.
+
+        ``prev`` is the previous header's hash (64 zeros for the gateway's first period). ``revenue_uusd``
+        defaults to :func:`revenue_by_rail` over ``leaves``; an explicit value must equal it (a missing rail
+        counts as 0), since validators reject any other header as ``BAD_HEADER``. ``demand`` holds this
+        period's distinct renters per demand class, ``demand_window`` the distinct renters over the demand
+        window ending with this period (``Timing.demand_window_periods``).
+
+        Raises:
+            PeriodBuildError: the leaves or the header fields cannot form a valid period file.
+        """
         ordered = order_leaves(leaves)
         problems = _leaf_problems(ordered, period, self._period_ms)
         if problems:
@@ -118,6 +134,8 @@ class PeriodBuilder:
             if revenue_uusd is None
             else {Rail(rail).value: amount for rail, amount in revenue_uusd.items()}
         )
+        if not revenue_matches(revenue, ordered):
+            raise PeriodBuildError(f"period {period}: revenue_uusd differs from the net leaf amounts per rail")
         available_set = list(available)
         start_ms, end_ms = period_bounds(period, self._period_ms)
         try:
@@ -132,6 +150,7 @@ class PeriodBuilder:
                 prev=prev,
                 revenue_uusd=revenue,
                 demand=dict(demand or {}),
+                demand_window=dict(demand_window or {}),
                 available_root=available_root(available_set),
                 available_count=len(available_set),
                 buybacks=sorted(buybacks, key=lambda b: (b.block, b.extrinsic_index)),
@@ -155,7 +174,11 @@ class PeriodBuilder:
 
 @dataclass(frozen=True)
 class PeriodCheck:
-    """Details behind a :func:`verify_period_file` verdict."""
+    """Details behind a :func:`verify_period_file` verdict.
+
+    ``header_ok`` covers the header's own fields (period, ``period_ms``, netuid, bounds, ``leaf_count``) and
+    ``revenue_matches_leaves``; ``leaves_ok``, ``order_ok`` and ``root_ok`` cover the served leaves.
+    """
 
     sig_ok: bool
     hash_ok: bool
@@ -168,8 +191,9 @@ class PeriodCheck:
     problems: tuple[str, ...]
 
 
-def _header_problems(header: PeriodHeader, n_leaves: int, expected_period: int | None,
-                     expected_period_ms: int | None, expected_netuid: int | None) -> list[str]:
+def _header_problems(header: PeriodHeader, expected_period: int | None, expected_period_ms: int | None,
+                     expected_netuid: int | None) -> list[str]:
+    """Problems of the header's own fields, independent of the served leaves."""
     problems: list[str] = []
     if expected_period is not None and header.period != expected_period:
         problems.append(f"header is for period {header.period}, not {expected_period}")
@@ -179,8 +203,16 @@ def _header_problems(header: PeriodHeader, n_leaves: int, expected_period: int |
         problems.append(f"netuid {header.netuid} differs from {expected_netuid}")
     if (header.start_ms, header.end_ms) != period_bounds(header.period, header.period_ms):
         problems.append("start_ms/end_ms do not match period * period_ms")
-    if header.leaf_count != n_leaves:
-        problems.append(f"leaf_count {header.leaf_count} but {n_leaves} leaves served")
+    return problems
+
+
+def _summary_problems(header: PeriodHeader, leaves: Sequence[LedgerLeaf], revenue_ok: bool) -> list[str]:
+    """Problems of the header's summary of the leaves (count and revenue)."""
+    problems: list[str] = []
+    if header.leaf_count != len(leaves):
+        problems.append(f"leaf_count {header.leaf_count} but {len(leaves)} leaves served")
+    if not revenue_ok:
+        problems.append("revenue_uusd differs from the net leaf amounts per rail")
     return problems
 
 
@@ -195,10 +227,17 @@ def verify_period_file(
 ) -> tuple[PeriodVerdict, PeriodCheck]:
     """Check a served period file on its own.
 
-    Verdict precedence: ``BAD_SIG`` (wrong gateway key or signature), ``HASH_MISMATCH`` (``header_hash``
-    is not the hash of the header), ``UNCHAINED`` (``prev`` differs from ``expected_prev``), ``BAD_LEAF``
-    (header fields, leaf order, leaf validity or the root), else ``GOOD``. ``revenue_matches_leaves`` is
-    informational: the header's revenue equals the net leaf amounts per rail.
+    Verdict precedence:
+
+    1. ``BAD_SIG``: wrong gateway key or signature;
+    2. ``HASH_MISMATCH``: ``header_hash`` is not the hash of the header;
+    3. ``UNCHAINED``: ``prev`` differs from ``expected_prev``;
+    4. ``BAD_HEADER``: a field of the header is wrong on its own (period, ``period_ms`` or netuid other than
+       expected, start/end not the period's bounds);
+    5. ``BAD_LEAF``: the served leaves are not the signed ones (order, leaf validity, root);
+    6. ``BAD_HEADER``: the served leaves are the signed ones, but the header summarises them wrongly
+       (``leaf_count``, or ``revenue_uusd`` not the net leaf amounts per rail, a missing rail counting as 0);
+    7. else ``GOOD``.
     """
     header = pf.header
     problems: list[str] = []
@@ -216,7 +255,9 @@ def verify_period_file(
     if not prev_ok:
         problems.append("prev does not match the previous header hash")
 
-    header_problems = _header_problems(header, len(pf.leaves), expected_period, expected_period_ms, expected_netuid)
+    header_problems = _header_problems(header, expected_period, expected_period_ms, expected_netuid)
+    revenue_ok = revenue_matches(header.revenue_uusd, pf.leaves)
+    summary_problems = _summary_problems(header, pf.leaves, revenue_ok)
     order_ok = all(leaf_sort_key(a) < leaf_sort_key(b) for a, b in zip(pf.leaves, pf.leaves[1:], strict=False))
     if not order_ok:
         problems.append("leaves are not strictly ordered by leaf_sort_key")
@@ -224,7 +265,8 @@ def verify_period_file(
     root_ok = leaves_root(pf.leaves) == header.root
     if not root_ok:
         problems.append("root does not recompute")
-    problems.extend(header_problems + leaf_problems)
+    problems.extend(header_problems + leaf_problems + summary_problems)
+    leaves_bad = bool(leaf_problems) or not order_ok or not root_ok
 
     if not sig_ok:
         verdict = PeriodVerdict.BAD_SIG
@@ -232,19 +274,23 @@ def verify_period_file(
         verdict = PeriodVerdict.HASH_MISMATCH
     elif not prev_ok:
         verdict = PeriodVerdict.UNCHAINED
-    elif header_problems or leaf_problems or not order_ok or not root_ok:
+    elif header_problems:
+        verdict = PeriodVerdict.BAD_HEADER
+    elif leaves_bad:
         verdict = PeriodVerdict.BAD_LEAF
+    elif summary_problems:
+        verdict = PeriodVerdict.BAD_HEADER
     else:
         verdict = PeriodVerdict.GOOD
     check = PeriodCheck(
         sig_ok=sig_ok,
         hash_ok=hash_ok,
         prev_ok=prev_ok,
-        header_ok=not header_problems,
+        header_ok=not header_problems and not summary_problems,
         order_ok=order_ok,
         leaves_ok=not leaf_problems,
         root_ok=root_ok,
-        revenue_matches_leaves=dict(header.revenue_uusd) == revenue_by_rail(pf.leaves),
+        revenue_matches_leaves=revenue_ok,
         problems=tuple(problems),
     )
     if verdict is not PeriodVerdict.GOOD:
@@ -262,5 +308,6 @@ __all__ = [
     "order_leaves",
     "period_bounds",
     "revenue_by_rail",
+    "revenue_matches",
     "verify_period_file",
 ]

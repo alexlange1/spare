@@ -19,7 +19,7 @@ import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote, urlparse
@@ -107,7 +107,7 @@ class StatusList:
     @classmethod
     def disabled_list(cls, *, now: datetime | None = None) -> StatusList:
         """An empty list for dev networks (``status_list = "none"``). It never goes stale."""
-        return cls(MappingProxyType({}), _aware(now or datetime.now(timezone.utc)), DISABLED_SOURCE, disabled=True)
+        return cls(MappingProxyType({}), _aware(now or datetime.now(UTC)), DISABLED_SOURCE, disabled=True)
 
     def is_revoked(self, serial: str | int) -> bool:
         """True if the certificate serial (an int, or a hex string in any case/padding) is listed."""
@@ -124,7 +124,7 @@ class StatusList:
         return tuple(hits)
 
     def age(self, now: datetime | None = None) -> timedelta:
-        return _aware(now or datetime.now(timezone.utc)) - self.fetched_at
+        return _aware(now or datetime.now(UTC)) - self.fetched_at
 
     def is_stale(self, max_age: timedelta, now: datetime | None = None) -> bool:
         """True if this snapshot is older than ``max_age`` (a disabled list is never stale)."""
@@ -173,7 +173,7 @@ class StatusListClient:
 
     async def fetch(self) -> StatusList:
         """Fetch and parse the list now. Raises :class:`StatusListError`; the last good copy is unchanged."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if self._source == DISABLED_SOURCE:
             snapshot = StatusList.disabled_list(now=now)
         else:

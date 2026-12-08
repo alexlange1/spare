@@ -1,0 +1,126 @@
+"""Validator relay (btauth + permit), public stats, the trust statement, ops routes and the live screen."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+
+import httpx
+import pytest
+import websockets
+
+from spare.attestation.bundle import verify_nonce_signature
+from spare.chain.keys import KeyBundle, dev_bundle
+from spare.crypto import sr25519
+from spare.gateway.trust import parse_trust_message
+from spare.net.btauth import BtAuth
+from spare.protocol.attest import AttestationBundle, NonceResponse
+from spare.protocol.common import RAO_PER_TAO, b64d
+from spare.protocol.status import NetworkStats
+
+from .env import DEV, Env, EnvFactory, phone, standard_hosts, until
+
+
+def signed(env: Env, who: KeyBundle) -> httpx.AsyncClient:
+    client = httpx.AsyncClient(base_url=env.url, auth=BtAuth(who, env.owner.hotkey_ss58), timeout=10)
+    env.clients.append(client)
+    return client
+
+
+async def test_relay_needs_btauth_and_a_permit(make_env: EnvFactory) -> None:
+    listed = dev_bundle("//Spare/MinerCold/2", "//Spare/Miner/2", DEV)  # env.miners[2]
+    env = await make_env(settings_kwargs={"validator_hotkeys": [listed.hotkey_ss58]})
+    a, b = await standard_hosts(env)
+    unsigned = await env.client().get("/v1/relay/bundles")
+    assert unsigned.status_code == 401 and unsigned.json()["error"] == "unauthorized"
+    assert (await signed(env, env.miners[0]).get("/v1/relay/bundles")).status_code == 403  # no permit
+    assert (await signed(env, env.stranger).get("/v1/relay/bundles")).status_code == 403  # not registered
+    assert (await signed(env, env.miners[2]).get("/v1/relay/bundles")).status_code == 200  # allow-listed
+    validator = signed(env, env.validator)
+    assert (await validator.get("/v1/relay/bundles")).status_code == 403
+    await env.chain.add_stake(env.netuid, env.validator, 10 * RAO_PER_TAO)
+    await until(lambda: _status(validator, "/v1/relay/bundles", 200), within=8)
+    bundles = [AttestationBundle.model_validate(x) for x in (await validator.get("/v1/relay/bundles")).json()]
+    assert {x.device_pub for x in bundles} == set(a.device_pubs + b.device_pubs)
+
+    device_pub = a.device_pubs[0]
+    nonce = secrets.token_hex(32)
+    body = {"device_pub": device_pub, "nonce": nonce, "validator_hotkey": env.validator.hotkey_ss58}
+    answer = NonceResponse.model_validate((await validator.post("/v1/relay/nonce", json=body)).json())
+    spki = env.gw.registry.get(device_pub).identity_spki_der
+    assert verify_nonce_signature(spki, nonce, env.validator.hotkey_ss58, device_pub, b64d(answer.signature))
+    other = await validator.post("/v1/relay/nonce", json={**body, "validator_hotkey": env.miners[0].hotkey_ss58})
+    assert other.status_code == 403
+    missing = await validator.post("/v1/relay/nonce", json={**body, "device_pub": "ab" * 32})
+    assert missing.status_code == 410 and missing.json()["error"] == "device_lost"
+
+
+async def _status(client: httpx.AsyncClient, path: str, status: int) -> bool:
+    return (await client.get(path)).status_code == status
+
+
+async def test_stats_trust_and_ops(env: Env) -> None:
+    await standard_hosts(env)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"model": "pixel-9", "max_minutes": 1})).json()["lease_id"]
+    stats = NetworkStats.model_validate((await env.client().get("/v1/network/stats")).json())
+    assert stats.phones_online == 3 and stats.phones_leased == 1 and stats.miners_online == 2
+    assert stats.countries == {"DE": 2, "US": 1} and stats.models == {"pixel-8a": 2, "pixel-9": 1}
+    assert stats.leases_24h == 1 and stats.price_uusd_per_min == 30_000 and stats.netuid == env.netuid
+    assert len(stats.minutes_by_day) == 7
+    await client.delete(f"/v1/leases/{lid}")
+
+    trust = (await env.client().get("/v1/trust")).json()
+    keys = env.gw.keys
+    assert parse_trust_message(trust["message"]) == (keys.gateway_key, keys.buyback_coldkey, 1)
+    assert trust["owner_coldkey"] == env.owner.coldkey_ss58
+    assert sr25519.verify(env.owner.coldkey_ss58, trust["message"].encode(), trust["signature"])
+    metagraph = await env.chain.metagraph(env.netuid)
+    assert metagraph.owner_coldkey == trust["owner_coldkey"]
+
+    ops = env.client()
+    assert (await ops.get("/healthz")).status_code == 200
+    ready = (await ops.get("/readyz")).json()
+    assert ready["ready"] and ready["checks"] == {"chain": True, "ledger": True, "hub": True}
+    metrics = (await ops.get("/metrics")).text
+    assert "spare_gateway_leases_ended_total" in metrics and "spare_gateway_hosts_connected" in metrics
+
+
+async def test_live_screen_stream(env: Env) -> None:
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+    ws_url = f"ws://127.0.0.1:{env.port}/v1/leases/{lid}/stream"
+
+    ticket = (await client.post(f"/v1/leases/{lid}/view-ticket")).json()["ticket"]
+    async with websockets.connect(ws_url, origin=env.url) as ws:
+        await ws.send(json.dumps({"ticket": ticket}))
+        frame = await asyncio.wait_for(ws.recv(), 5)
+        assert isinstance(frame, bytes) and frame[:2] == b"\xff\xd8"
+        assert env.gw.streams.viewers(lid) == 1
+        await client.delete(f"/v1/leases/{lid}")
+        event = None
+        while not isinstance(event, str):
+            event = await asyncio.wait_for(ws.recv(), 5)
+        assert json.loads(event) == {"event": "ended", "reason": "released"}
+    assert host.sessions == {}
+
+    lid2 = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+    url2 = f"ws://127.0.0.1:{env.port}/v1/leases/{lid2}/stream"
+    reused = (await client.post(f"/v1/leases/{lid2}/view-ticket")).json()["ticket"]
+    async with websockets.connect(url2) as ws:  # no Origin header: a non-browser client
+        await ws.send(json.dumps({"ticket": reused}))
+        assert isinstance(await asyncio.wait_for(ws.recv(), 5), bytes)
+    async with websockets.connect(url2) as ws:  # tickets are single use
+        await ws.send(json.dumps({"ticket": reused}))
+        with pytest.raises(websockets.ConnectionClosed) as info:
+            await asyncio.wait_for(ws.recv(), 5)
+        assert info.value.rcvd.code == 1008
+    fresh = (await client.post(f"/v1/leases/{lid2}/view-ticket")).json()["ticket"]
+    with pytest.raises(websockets.InvalidStatus):
+        async with websockets.connect(url2, origin="https://evil.example") as ws:
+            await ws.send(json.dumps({"ticket": fresh}))
+    await until(lambda: env.gw.streams.viewers(lid2) == 0)
+    await client.delete(f"/v1/leases/{lid2}")

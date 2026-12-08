@@ -1,0 +1,177 @@
+# Running Spare locally
+
+Everything runs on one Mac (or Linux box) with the repo's `.venv`. There are three ways to run the whole system:
+
+| What | Command | Chain | Time |
+|---|---|---|---|
+| In-process integration test | `.venv/bin/python -m pytest tests/integration -q` | in-memory `FakeChain` | ~30 s |
+| Fake-chain demo (separate processes) | `.venv/bin/python -m scripts.local_stack --network mock --profile test` | `spare-fakechain` server | until Ctrl-C |
+| Localnet demo (separate processes) | `.venv/bin/python -m scripts.local_stack --network local --profile demo` | subtensor localnet in Docker | until Ctrl-C |
+
+Only public dev keys are used (`//Alice`, `//Spare/...` URIs, refused by `spare.chain.keys` outside mock and local
+networks). Nothing touches `~/.bittensor`, finney or testnet.
+
+## The demo network
+
+`scripts/devnet.py` defines it once for the scripts and the integration test:
+
+| Role | Hotkey URI | Coldkey URI | What it runs |
+|---|---|---|---|
+| owner (uid 0) | `//Spare/Owner` | `//Spare/OwnerCold` | the gateway: REST + MCP, miner hub, ledger, commitments, buybacks |
+| gateway signing key | `//Spare/GatewayKey` | | signs period headers (named in the owner's trust message) |
+| buyback coldkey | | `//Spare/Buyback` | `StakeBurn` of fake-rail revenue (dev networks only) |
+| validator 1, 2 | `//Spare/Validator/1..2` | `//Spare/ValidatorCold/1..2` | `spare-validator` (staked, with permits) |
+| miner 1 | `//Spare/Miner/1` | `//Spare/MinerCold/1` | 3 honest simulated phones |
+| miner 2 | `//Spare/Miner/2` | `//Spare/MinerCold/2` | 2 honest phones + a clone of miner 1's first phone (same serial and model) |
+| miner 3 | `//Spare/Miner/3` | `//Spare/MinerCold/3` | 1 phone under an untrusted root + 1 phone with `session_fail_rate=0.3` (its first three sessions fail) |
+
+Coldkeys are funded from `//Alice`. Miner 1 starts first and commits its device set before miners 2 and 3 join, so it
+is the keeper of the cloned phone at the gateway and at every validator.
+
+## Scripts
+
+* `scripts/bootstrap.py`: creates the subnet (owner `//Spare/OwnerCold` + `//Spare/Owner`), sets the demo
+  hyperparameters (`admin_freeze_window 0`, `weights_set_rate_limit 0`, `commit_reveal_weights_enabled false`,
+  `commitments_max_space 20000`, `serving_rate_limit 0`, the profile's `tempo`), feeds the TAO/USD oracle, enables
+  gamma, publishes the gateway URL with `set_service`, registers the two validators with stake (waits for their
+  permits) and the three miners, then writes the run directory. Idempotent; usually run by `local_stack.py`.
+* `scripts/local_stack.py`: starts the fake chain (mock) or checks the localnet, runs the bootstrap, then starts
+  the gateway, both validators and the three miners as separate processes, waits for each `/healthz`, and supervises
+  them. Ctrl-C (or SIGTERM) stops them in reverse order; children run in their own sessions so only the supervisor
+  sees the terminal's Ctrl-C. Options: `--profile test|demo`, `--network mock|local`, `--duration S`,
+  `--kill-gateway-after S [--outage S]` (SIGKILL the gateway, restart it later), `--reset` (localnet: wipe the
+  run dir's process state), `--skip-bootstrap` (localnet only), `--no-gamma`, `--run-dir`.
+* `scripts/demo_renter.py`: an example renter. REST: account, fake top-up, offers, rent, screenshots, open a page,
+  tap, type, hold, release, print the `LeaseClosed` bill. `--mcp`: the same through `/mcp` with the official
+  `mcp` client (streamable HTTP, bearer API key). Options: `--model pixel-9`, `--minutes`, `--hold S`,
+  `--gateway URL`, `--run-dir`. The API key stays in the process; it is never printed.
+
+## Ports
+
+| Process | Port | Useful endpoints |
+|---|---|---|
+| `spare-fakechain` (mock only) | 8790 | `GET /healthz`, `POST /rpc/<method>` |
+| gateway | 8710 | `/v1/...` REST, `/mcp`, `GET /v1/network/stats`, `/v1/ledger/head`, `/v1/trust`, `/healthz`, `/readyz`, `/metrics` |
+| validator 1, 2 | 8721, 8722 | `GET /v1/status` (scores, period verdicts), `WS /v1/probe`, `/healthz`, `/readyz`, `/metrics` |
+| miner 1, 2, 3 status | 8731, 8732, 8733 | `GET /v1/status` (phones, links, leases), `/healthz`, `/readyz`, `/metrics` |
+| subtensor localnet | 9944, 9945 | `ws://127.0.0.1:9944` |
+
+## Run directory
+
+Default `.spare-data/run` (ignored by git). Everything a run produces lives there:
+
+```
+.spare-data/run/
+  identities.json        public SS58 facts: netuid, owner, gateway key, buyback coldkey, validators, miners, uids
+  trust.json             the owner coldkey's signed trust message (passed to the gateway with --trust-file)
+  simca/                 the shared simulation CA (validators and the gateway pin its root; copied into each miner)
+  env/<process>.env      one settings file per process (SPARE_* variables, no private key material)
+  data/<component>-<instance>/   SQLite databases (WAL), sim phone keys, the dev renter pepper
+  logs/<process>.log     JSON lines per process (component, instance, event, ...)
+  screenshots/           JPEGs saved by the demo renter
+```
+
+To start a process by hand with its settings: `set -a; source .spare-data/run/env/gateway.env; set +a` and then e.g.
+`.venv/bin/spare-gateway --sim-ca-dir .spare-data/run/simca --trust-file .spare-data/run/trust.json`.
+
+## Fake-chain demo
+
+```sh
+.venv/bin/python -m scripts.local_stack --network mock --profile test        # 2 s ledger periods
+# in another terminal
+.venv/bin/python -m scripts.demo_renter                                       # REST
+.venv/bin/python -m scripts.demo_renter --mcp --model pixel-9                 # MCP
+curl -s localhost:8721/v1/status | python -m json.tool                       # validator 1's view
+```
+
+`--profile demo` on the fake chain uses the demo timing (60 s periods, 0.25 s blocks). The outage scenario:
+`--kill-gateway-after 45 --outage 5` SIGKILLs the gateway after 45 s and restarts it 5 s later; validators then
+report the periods whose commit deadline passed during the outage as `late_commit` (or `missing_commit`).
+
+The test profile runs with timing overrides written into the env files (`scripts/devnet.py: TEST_TIMING`):
+ledger grace 0.5 s, end-receipt timeout 0.5 s, commit deadline 1.4 s, attestation period 200 blocks of 0.1 s, probes
+every 2 s with a 1.5 s timeout. The stock test profile's commit deadline (0.5 s) is shorter than its grace (1 s), so
+every period would be `late_commit`.
+
+## Localnet demo
+
+```sh
+docker run -d --rm --name spare-localnet -p 9944:9944 -p 9945:9945 ghcr.io/raofoundation/subtensor-localnet:v498
+.venv/bin/python -m scripts.local_stack --network local --profile demo --reset
+.venv/bin/python -m scripts.demo_renter --hold 30          # a few times: revenue for the buybacks
+docker stop spare-localnet                                 # when done
+```
+
+What to expect (demo profile: 60 s ledger periods, 8 s grace, 20 s commit deadline, 1200-block attestation periods
+of 0.25 s blocks, buybacks every 5 periods, weights every 120 blocks, TAO/USD fed at $2 so that a few cents of
+revenue already reach the chain's 0.002 TAO minimum stake):
+
+* On a fresh container no phone is admitted until block 1200 (about 5 minutes after the container started):
+  attestation period 0 is anchored at the genesis block, which has no timestamp, so its bundles fail
+  (`bad_chain`). Miners re-attest for period 1 automatically and the phones are admitted then.
+* The miners get both validators as static probe links (`--validator HOTKEY=ws://127.0.0.1:PORT`): subtensor refuses
+  loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
+* Periods before the gateway's first period are reported `unchained` by the validators (there is no file for them).
+
+### Observed on subtensor-localnet:v498 (8 Dec 2026, demo profile, ~12 minutes)
+
+Fresh container, `local_stack --network local --profile demo --reset`, three demo-renter runs (REST and MCP,
+20 to 30 s holds). Everything below was read back from the chain (`ws://127.0.0.1:9944`) and from the validators'
+`/v1/status`:
+
+| Check | Result |
+|---|---|
+| bootstrap | subnet 2, uids: owner 0, validators 1-2 (permits after one epoch), miners 3-5; about 9 s |
+| `sd1` device-set commitments | every miner committed for attestation period 0 (blocks 42-48) and period 1 (block 1207); miner 3's set counts 2 phones |
+| admission | 0 phones during attestation period 0 (genesis anchor, see above), 6 phones from block ~1200 on |
+| `sp1` ledger commitments | one per 60 s period by the owner hotkey (period 29945052 at block 1895); every period from the gateway's first one `good` on both validators |
+| buyback | `AddStakeBurn` of 16 926 000 rao at block 1894 (fake-rail revenue of periods 48-52 x 0.8 at $2/TAO); both validators count it (`buybacks_rao` 16926000) |
+| hidden jobs | validator 1: 8 passed (leaves `match`), 3 failed; validator 2: 14 passed, 1 failed (the failures are the unreliable phone) |
+| weights | set every 120 blocks by both validators (5 of 5 successful); incentive moved from 0 to miner 1 0.94, miner 2 0.04, miner 3 0.016 |
+| scores | miner 1 3 verified phones, miner 2 2 verified + 1 duplicate, miner 3 1 verified + 1 rejected (untrusted root) and gated; 36/24/12 probes all OK |
+| logs | no errors; warnings only for the sim trust root, the refused loopback axons and the unreliable phone's refused sessions |
+
+Notes from the run:
+
+* The young localnet's realized miner emission over a 10-period window is tiny (about 0.008 TAO), so the fake-rail
+  burn already exceeds `u_max x E` and `u_eff` is 0.9: usage dominates the weights.
+* The two validators' weights differ until every device has a passed hidden job from each validator (usage counts
+  only devices with one, ARCHITECTURE §10.3; hidden jobs are each validator's own). Yuma clips the difference.
+  In the in-process test both validators run the same jobs and agree within 1e-6.
+* Localnet nodes keep state for about 256 blocks. Block timestamps are therefore read from the raw block body
+  (`Timestamp.set` inherent, decoded with the current runtime), and a validator whose window start is pruned
+  extends its earliest emission snapshot back to it. Validators that must agree exactly on emission need an
+  archive endpoint (`SPARE_CHAIN_ARCHIVE_ENDPOINTS`).
+* The TAO/USD oracle feed goes stale after 300 blocks (75 s). Reading the price is unaffected, but minting gamma
+  (`BittensorAdmin.mint_gamma`) re-feeds it first; a gamma-rail demo needs that call or a periodic feed.
+* The outage scenario (`--kill-gateway-after`) was run on the fake chain; on the demo profile an outage must last
+  longer than period + 20 s commit deadline (more than about 2.5 minutes for two late periods).
+
+
+## Reset
+
+* Fake chain: every `local_stack --network mock` run starts a fresh chain and wipes `<run>/data` and `<run>/logs`.
+* Localnet: `docker stop spare-localnet` (the container is `--rm`), start it again, then run `local_stack` with
+  `--reset`. Without a container restart the bootstrap is idempotent and the process state can be kept
+  (`--skip-bootstrap` reuses the env files).
+* Everything: `rm -rf .spare-data/run`.
+
+## Tests
+
+```sh
+.venv/bin/python -m pytest tests/integration -q                       # the whole system in one process
+.venv/bin/python -m pytest -q -o addopts="" -m "not localnet"         # the full suite
+.venv/bin/python -m pytest tests/chain -m localnet -q                 # chain adapter against a running localnet
+```
+
+`tests/integration/test_local_stack.py` (marked `slow`, ~45 s) runs `scripts/local_stack.py` on the fake chain with
+the REST and MCP renters and checks a clean shutdown with no error lines in any process log; it is skipped when a
+demo port is taken.
+
+`tests/integration/test_stack_inprocess.py` (~25 s) bootstraps a `FakeChain` with `scripts.bootstrap`, configures every
+component from the env files the bootstrap wrote, and checks: admission at the gateway (the clone is a duplicate, the
+untrusted root is refused), identical hidden jobs on both validators, REST and MCP rentals with screenshots, GOOD and
+verifiable period files, matching hidden-job leaves, identical weight vectors on both validators (within 1e-6),
+usage and availability for the honest miners, `duplicate`, `untrusted_root` and the reliability gate for the others,
+weights and incentive on chain, a gateway outage that makes exactly the two periods whose deadline passed
+`late_commit`/`missing_commit` with availability within 5 %, and a miner restart that keeps its `device_pub`s.

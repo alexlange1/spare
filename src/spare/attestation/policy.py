@@ -22,7 +22,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from types import MappingProxyType
 
 from ..config import Settings
@@ -50,13 +50,13 @@ class PolicyConfigError(ValueError):
     """Raised for an invalid ``attestation_policy`` setting."""
 
 
-class Mode(str, Enum):
+class Mode(StrEnum):
     ENFORCE = "enforce"
     SHADOW = "shadow"
     OFF = "off"
 
 
-class Rule(str, Enum):
+class Rule(StrEnum):
     """Policy rules. The value is the key used in ``Settings.attestation_policy``."""
 
     ROOT = "root"
@@ -158,8 +158,9 @@ class PolicyConfig:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> PolicyConfig:
-        """Policy from ``Settings.attestation_policy``."""
-        return cls.from_mapping(settings.attestation_policy, dev_network=settings.is_dev_network)
+        """Policy from ``Settings.attestation_policy`` and ``Settings.attestation_max_patch_age_months``."""
+        return cls.from_mapping(settings.attestation_policy, dev_network=settings.is_dev_network,
+                                max_patch_age_months=settings.attestation_max_patch_age_months)
 
     def mode(self, rule: Rule) -> Mode:
         return self.modes.get(rule, DEFAULT_MODES[rule])

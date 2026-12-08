@@ -25,6 +25,7 @@ from .period import (
     order_leaves,
     period_bounds,
     revenue_by_rail,
+    revenue_matches,
     verify_period_file,
 )
 from .receipts import (
@@ -67,6 +68,7 @@ __all__ = [
     "receipts_root",
     "renter_pseudonym",
     "revenue_by_rail",
+    "revenue_matches",
     "valid_prefix",
     "verify_period_file",
     "verify_receipts",

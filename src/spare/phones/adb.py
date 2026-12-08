@@ -59,7 +59,7 @@ from ..protocol.receipts import Receipt
 from .adbtool import Adb, AdbDeviceGoneError, AdbError, DeviceState
 from .agent_client import AgentClient, AgentClientError, AgentError, AgentHello
 from .imaging import ImageError, screen_to_jpeg
-from .transport import PhoneCapabilities, PhoneHealth, SerialAttestation
+from .transport import PhoneCapabilities, PhoneError, PhoneHealth, SerialAttestation
 from .uitree import UiTree, UiTreeError, parse_dump
 
 log = logging.getLogger(__name__)
@@ -88,7 +88,7 @@ Connector = Callable[[int], Awaitable[tuple[asyncio.StreamReader, asyncio.Stream
 Resolver = Callable[[str], Awaitable[list[str]]]
 
 
-class AdbPhoneError(RuntimeError):
+class AdbPhoneError(PhoneError):
     """The phone cannot be used right now (adb state, agent connection, or an implausible spec)."""
 
 
@@ -327,7 +327,7 @@ class AdbPhone:
         """Agent status. Never raises: an unreachable phone is ``online=False`` with a reason."""
         try:
             agent = await self._agent()
-            status = await agent.status(timeout=self._timeouts.status_s)
+            status = await agent.status(timeout_s=self._timeouts.status_s)
         except (AdbPhoneError, AgentClientError, AdbError) as exc:
             return PhoneHealth(online=False, boot_id=self._boot_id or "", detail=str(exc)[:200])
         self._on_boot_id(status.boot_id)
@@ -344,7 +344,7 @@ class AdbPhone:
     async def apply_policy(self) -> list[str]:
         """Ask the agent to re-apply its device-owner policy set (operator action)."""
         agent = await self._agent()
-        return await agent.policy_apply(timeout=self._timeouts.session_s)
+        return await agent.policy_apply(timeout_s=self._timeouts.session_s)
 
     # ------------------------------------------------------------------ keys
 
@@ -357,13 +357,13 @@ class AdbPhone:
             if exc.code != ERR_NOT_ENROLLED:
                 raise
             log.info("%s enrolling K_id", self._label)
-            identity = await agent.enroll(miner_hotkey, timeout=self._timeouts.attest_s)
+            identity = await agent.enroll(miner_hotkey, timeout_s=self._timeouts.attest_s)
         return identity.identity_chain
 
     async def serial_attestation(self, anchor_block_hash_hex: str, miner_hotkey: str) -> SerialAttestation:
         """Phone-built bundle proof for one attestation period."""
         agent = await self._agent()
-        return await agent.serial_attest(anchor_block_hash_hex, miner_hotkey, timeout=self._timeouts.attest_s)
+        return await agent.serial_attest(anchor_block_hash_hex, miner_hotkey, timeout_s=self._timeouts.attest_s)
 
     async def sign_nonce(self, nonce_hex: str, validator_hotkey: str) -> bytes:
         """K_id signature over the phone-built nonce preimage."""
@@ -375,7 +375,7 @@ class AdbPhone:
     async def start_session(self, lease_id: str, gateway_nonce: str, miner_hotkey: str) -> Receipt:
         """Create and switch to a throwaway user; returns the START receipt."""
         agent = await self._agent()
-        started = await agent.session_start(lease_id, gateway_nonce, miner_hotkey, timeout=self._timeouts.session_s)
+        started = await agent.session_start(lease_id, gateway_nonce, miner_hotkey, timeout_s=self._timeouts.session_s)
         self._session = _Session(lease_id=lease_id, user_id=started.user_id, boot_id=self._boot_id or "")
         self._tree = None
         log.info("%s session started", self._label, extra={"event": "session_started", "lease_id": lease_id})
@@ -391,7 +391,7 @@ class AdbPhone:
         self._tree = None
         agent = await self._agent()
         try:
-            receipt: Receipt | None = await agent.session_end(lease_id, timeout=self._timeouts.session_s)
+            receipt: Receipt | None = await agent.session_end(lease_id, timeout_s=self._timeouts.session_s)
         except AgentError as exc:
             if exc.code != ERR_NO_SESSION:
                 raise
@@ -402,10 +402,11 @@ class AdbPhone:
 
     # ------------------------------------------------------------------ actions
 
-    async def perform(self, action: Action) -> ActionResult:
-        """Run one renter action in the open session. Never raises for action errors."""
+    async def perform(self, action: Action, timeout_s: float | None = None) -> ActionResult:
+        """Run one renter action in the open session within ``timeout_s`` (None: the default deadline of the
+        action type). Never raises for action errors; a missed deadline answers ``TIMEOUT``."""
         started = time.monotonic()
-        deadline_s = ACTION_TIMEOUT_MS.get(action.action, int(self._timeouts.action_s * 1000)) / 1000
+        deadline_s = action_deadline_s(action, timeout_s, self._timeouts.action_s)
         try:
             async with asyncio.timeout(deadline_s):
                 session = await self._active_session()
@@ -422,10 +423,17 @@ class AdbPhone:
         return ActionResult(ok=True, action=action.action, latency_ms=_elapsed_ms(started), **fields)
 
     async def frame(self, max_size: int = 720, quality: int = 60) -> bytes:
-        """Current screen as JPEG for live streaming. Only while a session is open (never user 0's screen)."""
+        """Current screen as JPEG for live streaming. Only while a session is open (never user 0's screen).
+
+        Raises:
+            AdbPhoneError: outside a session, or when the capture fails (a :class:`PhoneError`).
+        """
         if self._session is None:
             raise AdbPhoneError("no open session")
-        data = await self._adb.exec_out(["screencap"], timeout_s=self._timeouts.action_s)
+        try:
+            data = await self._adb.exec_out(["screencap"], timeout_s=self._timeouts.action_s)
+        except AdbError as exc:
+            raise AdbPhoneError(f"screen capture failed: {exc}") from exc
         try:
             jpeg = await asyncio.to_thread(screen_to_jpeg, data, max_size=max_size, quality=quality)
         except ImageError as exc:
@@ -438,7 +446,7 @@ class AdbPhone:
         if session is None:
             raise _ActionFailed(ActionError.NOT_IN_SESSION, "no session is open on this phone")
         agent = await self._agent()
-        status = await agent.status(timeout=self._timeouts.status_s)
+        status = await agent.status(timeout_s=self._timeouts.status_s)
         self._on_boot_id(status.boot_id)
         if (self._session is None or status.open_lease_id != session.lease_id
                 or status.current_user != session.user_id):
@@ -689,6 +697,15 @@ def _launcher_component(output: str, package: str) -> str | None:
         if match is not None:
             return line.strip() if match.group(1) == package else None
     return None
+
+
+def action_deadline_s(action: Action, timeout_s: float | None, default_s: float) -> float:
+    """Deadline of one action: the caller's ``timeout_s`` when given, else the per-type default
+    (:data:`~spare.protocol.leases.ACTION_TIMEOUT_MS`) or ``default_s``. A non-positive ``timeout_s`` is
+    already expired (the action answers ``TIMEOUT``)."""
+    if timeout_s is not None:
+        return max(0.0, float(timeout_s))
+    return ACTION_TIMEOUT_MS.get(action.action, int(default_s * 1000)) / 1000
 
 
 def _elapsed_ms(started: float) -> int:

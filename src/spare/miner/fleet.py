@@ -1,0 +1,339 @@
+"""The host's phones: loading, enrollment, announcements and health (docs/ARCHITECTURE.md §8).
+
+Each phone sits behind a :class:`~spare.phones.transport.PhoneTransport`. :class:`Fleet` opens every phone,
+enrolls ``K_id`` for the miner hotkey (the key persists in the phone; a re-run returns the same chain, hence the
+same ``device_pub``), reads the spec, and announces enrolled phones. A health loop polls every phone, notices
+reboots (a new ``boot_id``), lost and returning phones, retries enrollment of phones that were offline at
+start, and ends stray sessions a phone reports but the host does not own.
+
+Phones the agent reports as unsuitable are refused, never enrolled: not device owner, headless system user,
+or no multi-user support (a lease runs in a throwaway secondary user).
+
+Concurrency: :attr:`ManagedPhone.action_lock` serializes ``perform``, ``start_session`` and ``end_session`` per
+phone, as the transport contract requires; everything else may run alongside.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from ..phones.agent_client import AgentClientError
+from ..phones.transport import PhoneCapabilities, PhoneError, PhoneHealth, PhoneTransport
+from ..protocol.attest import device_pub_from_spki
+from ..protocol.common import b64e
+from ..protocol.devices import DeviceAnnouncement, DeviceSpec, DeviceStatus, HostInfo
+from ..protocol.hub import NonceSigned, SignNonce
+
+log = logging.getLogger(__name__)
+
+#: Consecutive failed health checks before a phone counts as lost.
+LOST_AFTER_FAILURES = 2
+
+
+class PhoneState(StrEnum):
+    PENDING = "pending"  # not enrolled yet (offline at start, or enrollment failed)
+    READY = "ready"  # enrolled and online
+    LOST = "lost"  # enrolled, currently unreachable
+    REFUSED = "refused"  # unsuitable phone, never enrolled
+
+
+class PhoneEventKind(StrEnum):
+    ENROLLED = "enrolled"  # first enrollment in this process
+    REBOOTED = "rebooted"  # boot_id changed (any open session is gone)
+    LOST = "lost"
+    BACK = "back"
+    STATUS = "status"  # announcement status changed (leased / available)
+    GONE = "gone"  # a device_pub is no longer served by this host (``device_pub`` names it)
+
+
+@dataclass(frozen=True)
+class PhoneEvent:
+    kind: PhoneEventKind
+    phone: ManagedPhone
+    device_pub: str | None = None  # for GONE: the identity that went away
+
+
+PhoneListener = Callable[[PhoneEvent], Awaitable[None]]
+
+
+class EnrollmentRefused(PhoneError):
+    """The phone cannot host Spare leases (the reason is safe to log and show)."""
+
+
+def device_pub_of_chain(identity_chain: Sequence[bytes]) -> str:
+    """``device_pub`` of a ``K_id`` chain: SHA256(tag || SPKI of the leaf certificate)."""
+    if not identity_chain:
+        raise PhoneError("empty identity chain")
+    try:
+        leaf = x509.load_der_x509_certificate(identity_chain[0])
+    except ValueError as exc:
+        raise PhoneError("identity chain leaf is not a DER certificate") from exc
+    spki = leaf.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return device_pub_from_spki(spki)
+
+
+def check_capabilities(caps: PhoneCapabilities) -> None:
+    """Refuse phones that cannot run leases. ``extra`` may carry the agent hello's ``headless_system_user`` and
+    ``multi_user`` flags as ``"true"``/``"false"``.
+
+    Raises:
+        EnrollmentRefused: not device owner, headless system user mode, or no multi-user support.
+    """
+    if not caps.device_owner:
+        raise EnrollmentRefused("the agent is not device owner")
+    if caps.extra.get("headless_system_user", "false").lower() == "true":
+        raise EnrollmentRefused("headless system user mode is not supported")
+    if caps.extra.get("multi_user", "true").lower() == "false":
+        raise EnrollmentRefused("the phone does not support multiple users")
+
+
+@dataclass
+class ManagedPhone:
+    """One phone as the host manages it. ``label`` is a local, non-identifying name (never the serial)."""
+
+    transport: PhoneTransport
+    label: str
+    state: PhoneState = PhoneState.PENDING
+    device_pub: str | None = None
+    identity_chain: list[bytes] = field(default_factory=list)
+    spec: DeviceSpec | None = None
+    boot_id: str = ""
+    health: PhoneHealth | None = None
+    lease_id: str | None = None  # set by the session manager while a lease runs
+    refused_reason: str | None = None
+    failures: int = 0
+    action_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def enrolled(self) -> bool:
+        return self.device_pub is not None and self.spec is not None
+
+    @property
+    def online(self) -> bool:
+        return self.state is PhoneState.READY
+
+    @property
+    def status(self) -> DeviceStatus:
+        if not self.online:
+            return DeviceStatus.OFFLINE
+        return DeviceStatus.LEASED if self.lease_id else DeviceStatus.AVAILABLE
+
+    def announcement(self, host: HostInfo) -> DeviceAnnouncement:
+        """The phone's ``DeviceAnnouncement`` (only for enrolled phones)."""
+        if self.device_pub is None or self.spec is None:
+            raise PhoneError(f"{self.label} is not enrolled")
+        return DeviceAnnouncement(device_pub=self.device_pub, spec=self.spec, host=host, status=self.status,
+                                  identity_chain=[b64e(cert) for cert in self.identity_chain])
+
+
+class Fleet:
+    """All phones of one host."""
+
+    def __init__(self, transports: Sequence[PhoneTransport], *, miner_hotkey: str, host: HostInfo,
+                 health_interval_s: float = 2.0, health_timeout_s: float = 10.0,
+                 enroll_timeout_s: float = 120.0) -> None:
+        self._phones = [ManagedPhone(transport=t, label=f"phone-{i}") for i, t in enumerate(transports)]
+        self._miner_hotkey = miner_hotkey
+        self._host = host
+        self._health_interval_s = health_interval_s
+        self._health_timeout_s = health_timeout_s
+        self._enroll_timeout_s = enroll_timeout_s
+        self._listeners: list[PhoneListener] = []
+
+    # ------------------------------------------------------------------ views
+
+    @property
+    def host_info(self) -> HostInfo:
+        return self._host
+
+    @property
+    def phones(self) -> tuple[ManagedPhone, ...]:
+        return tuple(self._phones)
+
+    def enrolled(self) -> list[ManagedPhone]:
+        return [p for p in self._phones if p.enrolled and p.state is not PhoneState.REFUSED]
+
+    def ready(self) -> list[ManagedPhone]:
+        return [p for p in self._phones if p.enrolled and p.online]
+
+    def by_pub(self, device_pub: str) -> ManagedPhone | None:
+        for phone in self._phones:
+            if phone.device_pub == device_pub:
+                return phone
+        return None
+
+    def announcements(self) -> list[DeviceAnnouncement]:
+        """Announcements of every enrolled phone (offline ones with status ``offline``)."""
+        return [p.announcement(self._host) for p in self.enrolled()]
+
+    def add_listener(self, listener: PhoneListener) -> None:
+        self._listeners.append(listener)
+
+    async def emit(self, kind: PhoneEventKind, phone: ManagedPhone, *, device_pub: str | None = None) -> None:
+        """Tell every listener; a failing listener is logged and does not stop the others."""
+        event = PhoneEvent(kind, phone, device_pub)
+        for listener in list(self._listeners):
+            try:
+                await listener(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("phone listener failed", extra={"event": "phone_listener_error",
+                                                               "device_pub": phone.device_pub})
+
+    # ------------------------------------------------------------------ enrollment
+
+    async def start(self) -> None:
+        """Open and enroll every phone concurrently. Phones that fail stay PENDING and are retried by
+        :meth:`run_health`."""
+        await asyncio.gather(*(self._try_enroll(p) for p in self._phones))
+        log.info("fleet ready: %d of %d phones enrolled", len(self.ready()), len(self._phones),
+                 extra={"event": "fleet_started"})
+
+    async def _try_enroll(self, phone: ManagedPhone) -> None:
+        try:
+            async with asyncio.timeout(self._enroll_timeout_s):
+                await self._enroll(phone)
+        except EnrollmentRefused as exc:
+            phone.state = PhoneState.REFUSED
+            phone.refused_reason = str(exc)
+            log.warning("%s refused: %s", phone.label, exc, extra={"event": "phone_refused", "reason": str(exc)})
+            with contextlib.suppress(Exception):
+                await phone.transport.close()
+        except (PhoneError, AgentClientError, OSError, TimeoutError) as exc:
+            phone.failures += 1
+            log.warning("%s enrollment failed: %s", phone.label, type(exc).__name__,
+                        extra={"event": "phone_enroll_failed", "reason": type(exc).__name__})
+
+    async def _enroll(self, phone: ManagedPhone) -> None:
+        transport = phone.transport
+        await transport.open()
+        check_capabilities(await transport.capabilities())
+        spec = await transport.spec()
+        chain = await transport.identity_chain(self._miner_hotkey)
+        device_pub = device_pub_of_chain(chain)
+        old_pub = phone.device_pub
+        if old_pub is not None and old_pub != device_pub:
+            log.warning("%s has a new identity key", phone.label, extra={"event": "phone_identity_changed",
+                                                                         "device_pub": device_pub})
+        other = self.by_pub(device_pub)
+        if other is not None and other is not phone:
+            raise EnrollmentRefused("two phones report the same identity key")
+        health = await transport.health()
+        first = old_pub != device_pub
+        phone.device_pub, phone.identity_chain, phone.spec = device_pub, list(chain), spec
+        phone.health, phone.boot_id = health, health.boot_id
+        phone.failures = 0
+        phone.state = PhoneState.READY if health.online else PhoneState.LOST
+        log.info("%s enrolled", phone.label, extra={"event": "phone_enrolled", "device_pub": device_pub,
+                                                    "model": spec.model_slug})
+        if old_pub is not None and old_pub != device_pub:
+            await self.emit(PhoneEventKind.GONE, phone, device_pub=old_pub)
+        if first:
+            await self.emit(PhoneEventKind.ENROLLED, phone)
+
+    # ------------------------------------------------------------------ health
+
+    async def run_health(self) -> None:
+        """Poll every phone forever (cancel to stop)."""
+        while True:
+            await asyncio.sleep(self._health_interval_s)
+            await self.check_all()
+
+    async def check_all(self) -> None:
+        """One health round over every phone (concurrently)."""
+        await asyncio.gather(*(self.check(p) for p in self._phones))
+
+    async def check(self, phone: ManagedPhone) -> None:
+        """One health check: enroll pending phones, track boot ids, lost and returning phones."""
+        if phone.state is PhoneState.REFUSED:
+            return
+        if not phone.enrolled:
+            await self._try_enroll(phone)
+            return
+        try:
+            async with asyncio.timeout(self._health_timeout_s):
+                health = await phone.transport.health()
+        except (PhoneError, AgentClientError, OSError, TimeoutError) as exc:
+            health = PhoneHealth(online=False, boot_id=phone.boot_id, detail=type(exc).__name__)
+        phone.health = health
+        if not health.online:
+            phone.failures += 1
+            if phone.state is PhoneState.READY and phone.failures >= LOST_AFTER_FAILURES:
+                phone.state = PhoneState.LOST
+                log.warning("%s lost", phone.label, extra={"event": "phone_lost", "device_pub": phone.device_pub})
+                await self.emit(PhoneEventKind.LOST, phone)
+            return
+        phone.failures = 0
+        rebooted = bool(phone.boot_id) and health.boot_id != phone.boot_id
+        phone.boot_id = health.boot_id
+        if rebooted:
+            log.warning("%s rebooted", phone.label, extra={"event": "phone_rebooted", "device_pub": phone.device_pub})
+            await self.emit(PhoneEventKind.REBOOTED, phone)
+        if phone.state is PhoneState.LOST:
+            phone.state = PhoneState.READY
+            log.info("%s is back", phone.label, extra={"event": "phone_back", "device_pub": phone.device_pub})
+            await self.emit(PhoneEventKind.BACK, phone)
+        await self._end_stray_session(phone, health)
+
+    async def _end_stray_session(self, phone: ManagedPhone, health: PhoneHealth) -> None:
+        """End a session the phone reports but the host does not run (e.g. left over from a crash)."""
+        stray = health.open_lease_id
+        if stray is None or stray == phone.lease_id or phone.action_lock.locked():
+            return
+        async with phone.action_lock:
+            if phone.lease_id == stray:  # a lease started meanwhile
+                return
+            try:
+                await phone.transport.end_session(stray)
+            except (PhoneError, AgentClientError, OSError) as exc:
+                log.warning("%s could not end a stray session: %s", phone.label, type(exc).__name__)
+                return
+        log.warning("%s ended a stray session", phone.label, extra={"event": "stray_session_ended",
+                                                                     "lease_id": stray})
+
+    async def answer_nonce(self, req: SignNonce, timeout_s: float) -> NonceSigned:
+        """Have the phone sign a validator's liveness nonce (built on the phone); errors become ``error``."""
+        phone = self.by_pub(req.device_pub)
+        error: str | None = None
+        signature: str | None = None
+        if phone is None or not phone.enrolled:
+            error = "unknown_device"
+        elif not phone.online:
+            error = "device_offline"
+        else:
+            try:
+                async with asyncio.timeout(timeout_s):
+                    signature = b64e(await phone.transport.sign_nonce(req.nonce, req.validator_hotkey))
+            except TimeoutError:
+                error = "timeout"
+            except (PhoneError, AgentClientError, OSError) as exc:
+                error = f"device_error: {type(exc).__name__}"
+        if error is not None:
+            log.info("nonce not signed: %s", error, extra={"event": "nonce_failed", "device_pub": req.device_pub,
+                                                            "reason": error})
+        return NonceSigned(req_id=req.req_id, device_pub=req.device_pub, nonce=req.nonce, signature=signature,
+                           error=error)
+
+    async def set_lease(self, phone: ManagedPhone, lease_id: str | None) -> None:
+        """Record which lease runs on ``phone`` and announce the status change."""
+        if phone.lease_id == lease_id:
+            return
+        phone.lease_id = lease_id
+        await self.emit(PhoneEventKind.STATUS, phone)
+
+    async def close(self) -> None:
+        """Close every transport (phone-side state such as keys and open sessions is kept)."""
+        for phone in self._phones:
+            try:
+                await phone.transport.close()
+            except Exception:  # closing is best effort
+                log.warning("%s did not close cleanly", phone.label, exc_info=True)

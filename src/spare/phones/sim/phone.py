@@ -40,7 +40,7 @@ from ..agent_client import (
     AgentHello,
     AgentStatus,
 )
-from ..transport import PhoneCapabilities, PhoneHealth, SerialAttestation
+from ..transport import PhoneCapabilities, PhoneError, PhoneHealth, SerialAttestation
 from .agent import Clock, SimAgent
 from .screen import SimScreen
 
@@ -51,7 +51,7 @@ SIM_CA_DIR = "simca"
 MAX_ERROR_CHARS = 500
 
 
-class SimPhoneError(RuntimeError):
+class SimPhoneError(PhoneError):
     """The simulated phone cannot do this right now (no session for frames, an implausible spec)."""
 
 
@@ -162,11 +162,11 @@ class SimPhone:
         client may notice only on its next request). ``status`` is a read, so the retry is safe."""
         client = await self._client_ready()
         try:
-            return await client.status(timeout=self._timeouts.status_s)
+            return await client.status(timeout_s=self._timeouts.status_s)
         except AgentConnectionError:
             log.info("%s agent connection lost, reconnecting", self._label)
         client = await self._client_ready()
-        return await client.status(timeout=self._timeouts.status_s)
+        return await client.status(timeout_s=self._timeouts.status_s)
 
     # ------------------------------------------------------------------ description
 
@@ -225,12 +225,12 @@ class SimPhone:
         except AgentError as exc:
             if exc.code != ERR_NOT_ENROLLED:
                 raise
-            identity = await client.enroll(miner_hotkey, timeout=self._timeouts.attest_s)
+            identity = await client.enroll(miner_hotkey, timeout_s=self._timeouts.attest_s)
         return identity.identity_chain
 
     async def serial_attestation(self, anchor_block_hash_hex: str, miner_hotkey: str) -> SerialAttestation:
         client = await self._client_ready()
-        return await client.serial_attest(anchor_block_hash_hex, miner_hotkey, timeout=self._timeouts.attest_s)
+        return await client.serial_attest(anchor_block_hash_hex, miner_hotkey, timeout_s=self._timeouts.attest_s)
 
     async def sign_nonce(self, nonce_hex: str, validator_hotkey: str) -> bytes:
         client = await self._client_ready()
@@ -241,7 +241,7 @@ class SimPhone:
     async def start_session(self, lease_id: str, gateway_nonce: str, miner_hotkey: str) -> Receipt:
         """Fresh throwaway user (a reset screen); returns the START receipt."""
         client = await self._client_ready()
-        started = await client.session_start(lease_id, gateway_nonce, miner_hotkey, timeout=self._timeouts.session_s)
+        started = await client.session_start(lease_id, gateway_nonce, miner_hotkey, timeout_s=self._timeouts.session_s)
         self._session = _Session(lease_id=lease_id, user_id=started.user_id, boot_id=self._boot_id or "")
         return started.receipt
 
@@ -253,7 +253,7 @@ class SimPhone:
         """END receipt, or None when the phone has no open session (e.g. after a reboot). Idempotent."""
         client = await self._client_ready()
         try:
-            receipt: Receipt | None = await client.session_end(lease_id, timeout=self._timeouts.session_s)
+            receipt: Receipt | None = await client.session_end(lease_id, timeout_s=self._timeouts.session_s)
         except AgentError as exc:
             if exc.code != ERR_NO_SESSION:
                 raise
@@ -263,10 +263,11 @@ class SimPhone:
 
     # ------------------------------------------------------------------ actions
 
-    async def perform(self, action: Action) -> ActionResult:
-        """Run one renter action in the open session. Never raises for action errors."""
+    async def perform(self, action: Action, timeout_s: float | None = None) -> ActionResult:
+        """Run one renter action in the open session within ``timeout_s`` (None: the default deadline of the
+        action type). Never raises for action errors; a missed deadline answers ``TIMEOUT``."""
         started = time.monotonic()
-        deadline_s = ACTION_TIMEOUT_MS.get(action.action, int(self._timeouts.action_s * 1000)) / 1000
+        deadline_s = _deadline_s(action, timeout_s, self._timeouts.action_s)
         try:
             async with asyncio.timeout(deadline_s):
                 await self._check_session()
@@ -283,7 +284,11 @@ class SimPhone:
         return result.model_copy(update={"latency_ms": _elapsed_ms(started)})
 
     async def frame(self, max_size: int = 720, quality: int = 60) -> bytes:
-        """Current screen as JPEG. Only while a session is open (never user 0's screen)."""
+        """Current screen as JPEG. Only while a session is open (never user 0's screen).
+
+        Raises:
+            SimPhoneError: outside a session (a :class:`~spare.phones.transport.PhoneError`).
+        """
         if self._session is None:
             raise SimPhoneError("no open session")
         return await asyncio.to_thread(self.screen.frame, max_size, quality)
@@ -323,6 +328,13 @@ def build_sim_phones(specs: Iterable[SimPhoneSpec], state_dir: Path | None, *, c
         phones.append(SimPhone(agent, timeouts=timeouts))
     log.info("built %d simulated phones", len(phones))
     return phones
+
+
+def _deadline_s(action: Action, timeout_s: float | None, default_s: float) -> float:
+    """The caller's ``timeout_s`` when given (non-positive = already expired), else the per-type default."""
+    if timeout_s is not None:
+        return max(0.0, float(timeout_s))
+    return ACTION_TIMEOUT_MS.get(action.action, int(default_s * 1000)) / 1000
 
 
 def _elapsed_ms(started: float) -> int:

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import lru_cache
 from pathlib import Path
 
@@ -51,7 +51,7 @@ class Weight(int, Enum):
     SEMIBOLD = 600
 
 
-class Align(str, Enum):
+class Align(StrEnum):
     LEFT = "left"
     CENTER = "center"
 
@@ -77,7 +77,7 @@ CLOCK = TextStyle(64, Weight.LIGHT, align=Align.CENTER, line_height=1.1)
 CENTERED = TextStyle(16, color=Color.TEXT_2, align=Align.CENTER)
 
 
-class Kind(str, Enum):
+class Kind(StrEnum):
     """How a widget is drawn."""
 
     TEXT = "text"
@@ -95,7 +95,7 @@ class Kind(str, Enum):
     LABEL = "label"  # exported text whose pixels its container draws (e.g. a list row's title)
 
 
-class TapKind(str, Enum):
+class TapKind(StrEnum):
     """What tapping a widget does (interpreted by the screen)."""
 
     LAUNCH = "launch"  # arg: package

@@ -139,7 +139,12 @@ class ScoringInputs:
         current_attest_period: attestation period of the window-end block.
         miner_emission_rao: realized miner emission ``E`` over the window, in rao of TAO.
         tao_usd_uusd: micro-USD per TAO at the window-end block, or None without an oracle (no usage pay).
-        owner_hotkey: devices under this hotkey are never scored (never pay the owner UID).
+        demand: demand class → the gateway's distinct-renter stats over the demand window. Prefer one
+            window-level stat per class from the latest GOOD header's ``demand_window``; without it, every
+            GOOD header's per-period ``demand`` (see :mod:`spare.scoring.demand` and
+            :func:`spare.scoring.demand.window_demand`).
+        owner_hotkey: devices under this hotkey are never scored (never pay the owner UID); they are
+            reported with ``RejectReason.OWNER_HOTKEY``.
         gateway_fraud: a fork or a hidden-job leaf mismatch was proven; usage is zero for the window.
     """
 

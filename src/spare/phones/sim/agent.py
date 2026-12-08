@@ -37,7 +37,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -586,4 +586,4 @@ class SimAgent:
     # ------------------------------------------------------------------ helpers
 
     def _now(self) -> datetime:
-        return datetime.fromtimestamp(self.wall_ms() / 1000, tz=timezone.utc)
+        return datetime.fromtimestamp(self.wall_ms() / 1000, tz=UTC)

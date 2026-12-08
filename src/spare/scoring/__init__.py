@@ -6,7 +6,7 @@ per-miner breakdown for ``protocol.status.MinerScore``, ``u_eff``, the usage all
 
 from .availability import AvailabilityDevice, Uptime, availability_scores, device_availability, uptime_by_device
 from .dedupe import DedupeResult, RunInfo, commitment_run, dedupe, kid_conflicts
-from .demand import demand_weight, demand_weights, distinct_renters_lower_bound
+from .demand import demand_weight, demand_weights, distinct_renters_lower_bound, window_demand
 from .exact import to_fraction
 from .inputs import (
     DeviceRecord,
@@ -69,4 +69,5 @@ __all__ = [
     "usage_pool",
     "validate_inputs",
     "water_fill",
+    "window_demand",
 ]

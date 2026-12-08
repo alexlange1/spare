@@ -17,7 +17,7 @@ import logging
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
@@ -372,7 +372,7 @@ def verify_bundle(bundle: AttestationBundle, *, config: VerifierConfig, anchor: 
     """
     if anchor.timestamp.tzinfo is None:
         raise ValueError("anchor.timestamp must be timezone aware")
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     identity_der = _decode_chain(bundle.identity_chain)
     serial_der = _decode_chain(bundle.serial_chain)
     if (identity is None or identity.chain_fingerprint != chain_fingerprint(identity_der)

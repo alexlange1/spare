@@ -10,7 +10,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from spare.protocol.ledger import DemandStat, Rail
-from spare.protocol.status import PeriodVerdict, ProbeOutcome
+from spare.protocol.status import PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
     DeviceRecord,
     HiddenJobResult,
@@ -50,8 +50,22 @@ def test_weights_sum_to_one_or_are_absent(inputs: ScoringInputs) -> None:
     assert math.isclose(math.fsum(result.weights.values()), 1.0, rel_tol=1e-12)
     assert all(0 < w <= 1 for w in result.weights.values())
     assert set(result.weights) == {m.uid for m in result.miners if m.verified_devices > 0}
-    if inputs.owner_hotkey is not None:
-        assert all(m.hotkey != inputs.owner_hotkey for m in result.miners), "never pay the owner UID"
+
+
+@PROPS
+@given(scoring_inputs())
+def test_owner_devices_are_reported_but_never_paid(inputs: ScoringInputs) -> None:
+    result = score(inputs)
+    owner_rows = [m for m in result.miners if m.hotkey == inputs.owner_hotkey]
+    owned = [d for d in inputs.devices if d.miner_hotkey == inputs.owner_hotkey]
+    assert sum(len(m.devices) for m in owner_rows) == len(owned)
+    for m in owner_rows:
+        assert result.weights is None or m.uid not in result.weights, "never pay the owner UID"
+        assert (m.verified_devices, m.duplicate_devices, m.rejected_devices) == (0, 0, len(m.devices))
+        assert m.usage_alloc_rao == 0 and m.availability_frac == 0 and m.weight == 0.0
+        assert all(RejectReason.OWNER_HOTKEY in v.reasons and not v.ok for v in m.devices)
+    others = [v for m in result.miners if m.hotkey != inputs.owner_hotkey for v in m.devices]
+    assert all(RejectReason.OWNER_HOTKEY not in v.reasons for v in others)
 
 
 @PROPS

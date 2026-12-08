@@ -23,11 +23,12 @@ from spare.phones.adb import (
     AdbPhone,
     AdbPhoneError,
     AdbPhoneTimeouts,
+    action_deadline_s,
     encode_input_text,
     swipe_points,
 )
 from spare.phones.adbtool import Adb, AdbResult, quote_command
-from spare.phones.transport import PhoneTransport
+from spare.phones.transport import PhoneError, PhoneTransport
 from spare.protocol.leases import Action, ActionError, ActionResult, Button, SwipeDirection
 from spare.protocol.receipts import ReceiptKind
 from tests.fixtures.phones.fakes import (
@@ -217,7 +218,20 @@ async def test_actions_need_a_session(rig: Rig) -> None:
     result = await rig.phone.perform(action(action="tap", x=1, y=2))
     assert_failed(result, ActionError.NOT_IN_SESSION)
     assert not rig.adb.shell_calls("input")
-    with pytest.raises(AdbPhoneError):
+    assert issubclass(AdbPhoneError, PhoneError)
+    with pytest.raises(PhoneError, match="no open session"):
+        await rig.phone.frame()
+    assert not rig.adb.calls or all(c[:1] != ["exec-out"] for c in rig.adb.calls)
+
+
+async def test_frame_capture_failure_is_a_phone_error(rig: Rig) -> None:
+    await in_session(rig)
+    rig.adb.on_exec_out("screencap", fail(f"error: device '{SERIAL}' not found"))
+    with pytest.raises(PhoneError) as info:
+        await rig.phone.frame()
+    assert SERIAL not in str(info.value)
+    rig.adb.on_exec_out("screencap", ok(b"not an image"))
+    with pytest.raises(AdbPhoneError, match="screen capture failed"):
         await rig.phone.frame()
 
 
@@ -596,6 +610,31 @@ async def test_action_deadline_maps_to_timeout(rig: Rig) -> None:
     result = await rig.phone.perform(action(action="tap", x=1, y=1))
     assert_failed(result, ActionError.TIMEOUT)
     assert loop.time() - started < 5 and 1500 <= result.latency_ms < 5000
+
+
+async def test_caller_deadline_overrides_the_default(rig: Rig) -> None:
+    await in_session(rig)
+
+    async def slow(args: list[str]) -> AdbResult:
+        await asyncio.sleep(0.4)
+        return ok()
+
+    rig.adb.on_shell("input", slow)
+    started = asyncio.get_running_loop().time()
+    result = await rig.phone.perform(action(action="tap", x=1, y=1), timeout_s=0.1)
+    assert_failed(result, ActionError.TIMEOUT)
+    assert "0.1 s" in (result.error or "") and asyncio.get_running_loop().time() - started < 0.35
+    assert (await rig.phone.perform(action(action="tap", x=1, y=1), timeout_s=1.5)).ok
+    assert_failed(await rig.phone.perform(action(action="tap", x=1, y=1), timeout_s=0), ActionError.TIMEOUT)
+
+
+def test_action_deadline_defaults() -> None:
+    tap, install = action(action="tap", x=1, y=1), action(action="install_apk", url="https://a.example/x.apk")
+    assert action_deadline_s(tap, None, 15.0) == 15.0
+    assert action_deadline_s(install, None, 15.0) == 300.0
+    assert action_deadline_s(action(action="list_elements"), None, 2.0) == 15.0
+    assert action_deadline_s(install, 4.5, 15.0) == 4.5  # the caller's deadline wins
+    assert action_deadline_s(tap, -1, 15.0) == 0.0
 
 
 async def test_unreachable_device_is_device_error(rig: Rig) -> None:

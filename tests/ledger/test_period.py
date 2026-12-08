@@ -18,6 +18,7 @@ from spare.ledger.period import (
     order_leaves,
     period_bounds,
     revenue_by_rail,
+    revenue_matches,
     verify_period_file,
 )
 from spare.protocol.common import ZERO_HASH
@@ -58,6 +59,7 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
     pf = builder.build(
         P, leaves, ZERO_HASH,
         demand={"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)},
+        demand_window={"pixel-8a": DemandStat(served_renters=4, unmet_renters=2)},
         available=[lf.device_pub for lf in leaves],
         buybacks=[BuybackRef(block=9, extrinsic_index=1, amount_rao=5), BuybackRef(block=3, extrinsic_index=0,
                                                                                  amount_rao=7)],
@@ -72,6 +74,8 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
     assert h.available_root == available_root(lf.device_pub for lf in leaves) and h.available_count == 3
     assert [b.block for b in h.buybacks] == [3, 9]
     assert h.revenue_uusd == revenue_by_rail(leaves)
+    assert h.demand == {"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)}
+    assert h.demand_window == {"pixel-8a": DemandStat(served_renters=4, unmet_renters=2)}
     assert h.gateway_key == GATEWAY.ss58_address
     assert pf.header_hash == hash_canonical(h)
     assert sr25519.verify(GATEWAY.ss58_address, header_sig_preimage(pf.header_hash), pf.sig)
@@ -113,9 +117,57 @@ def test_explicit_revenue_and_adjustments(builder: PeriodBuilder) -> None:
     pf = builder.build(P, [*leaves, adj], ZERO_HASH)
     assert pf.leaves[pf.leaves.index(adj) - 1].lease_id == adj.lease_id  # adjustment right after its lease
     assert pf.header.revenue_uusd == {"fake": sum(lf.amount_uusd for lf in leaves) - 10}
-    other = builder.build(P, leaves, ZERO_HASH, revenue_uusd={Rail.CARD: 5})
-    verdict, check = verify_period_file(other, GATEWAY.ss58_address)
-    assert verdict is PeriodVerdict.GOOD and not check.revenue_matches_leaves
+    total = sum(lf.amount_uusd for lf in leaves)
+    explicit = builder.build(P, leaves, ZERO_HASH, revenue_uusd={Rail.FAKE: total, Rail.CARD: 0})
+    verdict, check = verify_period_file(explicit, GATEWAY.ss58_address)
+    assert verdict is PeriodVerdict.GOOD and check.revenue_matches_leaves  # a zero rail equals a missing one
+    with pytest.raises(PeriodBuildError, match="revenue_uusd"):
+        builder.build(P, leaves, ZERO_HASH, revenue_uusd={Rail.CARD: 5})
+    with pytest.raises(PeriodBuildError, match="revenue_uusd"):
+        builder.build(P, leaves, ZERO_HASH, revenue_uusd={Rail.FAKE: total + 1})
+
+
+def test_revenue_matches() -> None:
+    leaves = leaves_for_period(2)
+    total = sum(lf.amount_uusd for lf in leaves)
+    assert revenue_matches({"fake": total}, leaves)
+    assert revenue_matches({"fake": total, "card": 0}, leaves)
+    assert not revenue_matches({"fake": total, "card": 1}, leaves)
+    assert not revenue_matches({}, leaves) and revenue_matches({}, []) and revenue_matches({"gamma": 0}, [])
+
+
+def test_demand_window_defaults_to_empty_and_is_signed(builder: PeriodBuilder) -> None:
+    plain = builder.build(P, [], ZERO_HASH)
+    assert plain.header.demand_window == {}
+    windowed = builder.build(P, [], ZERO_HASH, demand_window={"pixel-8a": DemandStat(served_renters=3,
+                                                                                         unmet_renters=1)})
+    assert windowed.header_hash != plain.header_hash
+    assert verify_period_file(windowed, GATEWAY.ss58_address)[0] is PeriodVerdict.GOOD
+    edited = windowed.header.model_copy(update={"demand_window": {}})
+    forged = windowed.model_copy(update={"header": edited})
+    assert verify_period_file(forged, GATEWAY.ss58_address)[0] is PeriodVerdict.HASH_MISMATCH
+
+
+def resign(pf: PeriodFile, **header_fields: object) -> PeriodFile:
+    """``pf`` with header fields changed and validly re-signed by the gateway (a buggy or lying gateway)."""
+    header = pf.header.model_copy(update=header_fields)
+    header_hash = hash_canonical(header)
+    return pf.model_copy(update={"header": header, "header_hash": header_hash,
+                                 "sig": sr25519.sign(GATEWAY, header_sig_preimage(header_hash))})
+
+
+def test_signed_revenue_mismatch_is_bad_header(builder: PeriodBuilder) -> None:
+    pf = builder.build(P, leaves_for_period(2), ZERO_HASH)
+    for revenue in ({"fake": pf.header.revenue_uusd["fake"] + 1}, {}, {**pf.header.revenue_uusd, "card": 7}):
+        verdict, check = verify_period_file(resign(pf, revenue_uusd=revenue), GATEWAY.ss58_address)
+        assert verdict is PeriodVerdict.BAD_HEADER, revenue
+        assert not check.header_ok and not check.revenue_matches_leaves and check.root_ok and check.leaves_ok
+
+
+def test_signed_leaf_count_mismatch_is_bad_header(builder: PeriodBuilder) -> None:
+    pf = builder.build(P, leaves_for_period(2), ZERO_HASH)
+    verdict, check = verify_period_file(resign(pf, leaf_count=3), GATEWAY.ss58_address)
+    assert verdict is PeriodVerdict.BAD_HEADER and not check.header_ok and check.root_ok
 
 
 def test_builder_refuses_bad_leaves(builder: PeriodBuilder) -> None:
@@ -176,7 +228,9 @@ def test_tampered_leaf(good: PeriodFile) -> None:
 
 def test_dropped_leaf(good: PeriodFile) -> None:
     verdict, check = verify_period_file(good.model_copy(update={"leaves": good.leaves[:-1]}), GATEWAY.ss58_address)
+    # The served leaves are not the signed ones, so count and revenue mismatches are reported as BAD_LEAF.
     assert verdict is PeriodVerdict.BAD_LEAF and not check.header_ok and not check.root_ok
+    assert not check.revenue_matches_leaves
 
 
 def test_misordered_leaves(good: PeriodFile) -> None:
@@ -198,9 +252,12 @@ def test_leaf_of_another_period_signed_in(builder: PeriodBuilder) -> None:
 
 def test_expected_header_fields(good: PeriodFile) -> None:
     key = GATEWAY.ss58_address
-    assert verify_period_file(good, key, expected_period=P + 1)[0] is PeriodVerdict.BAD_LEAF
-    assert verify_period_file(good, key, expected_period_ms=PERIOD_MS + 1)[0] is PeriodVerdict.BAD_LEAF
-    assert verify_period_file(good, key, expected_netuid=NETUID + 1)[0] is PeriodVerdict.BAD_LEAF
+    assert verify_period_file(good, key, expected_period=P + 1)[0] is PeriodVerdict.BAD_HEADER
+    assert verify_period_file(good, key, expected_period_ms=PERIOD_MS + 1)[0] is PeriodVerdict.BAD_HEADER
+    assert verify_period_file(good, key, expected_netuid=NETUID + 1)[0] is PeriodVerdict.BAD_HEADER
+    # A wrong header field outranks a leaf problem.
+    tampered = good.model_copy(update={"leaves": good.leaves[:-1]})
+    assert verify_period_file(tampered, key, expected_netuid=NETUID + 1)[0] is PeriodVerdict.BAD_HEADER
 
 
 def test_header_bounds_must_match_period(builder: PeriodBuilder) -> None:
@@ -210,4 +267,4 @@ def test_header_bounds_must_match_period(builder: PeriodBuilder) -> None:
     forged = PeriodFile(header=header, header_hash=header_hash, leaves=[],
                         sig=sr25519.sign(GATEWAY, header_sig_preimage(header_hash)))
     verdict, check = verify_period_file(forged, GATEWAY.ss58_address)
-    assert verdict is PeriodVerdict.BAD_LEAF and not check.header_ok
+    assert verdict is PeriodVerdict.BAD_HEADER and not check.header_ok

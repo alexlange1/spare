@@ -6,8 +6,9 @@ phone's real resolution. Every renter action of :mod:`spare.protocol.leases` is 
 
 * a launcher with Settings, Browser, Notes and Files (plus fake-installed apps), a search pill and a clock;
 * a Browser that renders pages offline. ``https://<any host>/c/<token>`` is the hidden-job check page: it shows
-  the texts of :func:`check_page_texts` (``Spare check <token>``, the model, the Android release and the screen
-  size), so validators can read them back with ``list_elements``. Every other URL renders a generic page;
+  the texts of :func:`spare.protocol.jobs.check_page_texts` (``Spare check <token>``, the model, the Android
+  release and the screen size), one element each, so validators can read them back with ``list_elements``.
+  Every other URL renders a generic page;
 * Notes with a multi-line text field, and an on-screen keyboard whose keys can be tapped by coordinates;
 * HOME, BACK, RECENTS and ENTER semantics as on Android, vertical swipes scroll, a three-button navigation bar;
 * ``list_elements`` with refs ``@e1``, ``@e2``, ... assigned in hierarchy order, so the same screen always yields
@@ -25,7 +26,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from PIL import Image
@@ -33,6 +34,7 @@ from PIL import Image
 from ...config import SimPhoneSpec
 from ...protocol.agent import AGENT_PACKAGE
 from ...protocol.common import b64e
+from ...protocol.jobs import CHECK_PATH_RE, check_page_texts
 from ...protocol.leases import (
     Action,
     ActionError,
@@ -100,8 +102,8 @@ MAX_ADDRESS_CHARS = 2_048
 MAX_HISTORY = 50
 VOLUME_MAX = 15
 SEARCH_URL = "https://search.spare.test/?q="
-CHECK_PATH = re.compile(r"^/c/([A-Za-z0-9_-]{1,128})/?$")
 MAX_ERROR_CHARS = 500
+_CHECK_IDS = ("token", "model", "android", "screen")
 
 FIELD_ADDRESS = "address"
 FIELD_NOTES = "notes"
@@ -123,10 +125,14 @@ _KEY_ROW_DP = 52
 _KEY_SPECIAL_FILL = (220, 220, 214)
 
 
-def check_page_texts(token: str, *, model: str, android_release: str, width: int, height: int
-                     ) -> tuple[str, str, str, str]:
-    """The texts the simulated browser shows (each as its own element) on the check page ``/c/<token>``."""
-    return (f"Spare check {token}", f"Model: {model}", f"Android: {android_release}", f"Screen: {width}x{height}")
+def _check_blocks(texts: tuple[str, ...]) -> tuple[tuple[str, TextStyle, str], ...]:
+    """Check-page blocks: the first text as the title, the rest as body lines, each its own element."""
+    rid = f"{BROWSER_PACKAGE}:id/check"
+    blocks = []
+    for index, text in enumerate(texts):
+        suffix = _CHECK_IDS[index] if index < len(_CHECK_IDS) else str(index)
+        blocks.append((text, TITLE if index == 0 else BODY, f"{rid}_{suffix}"))
+    return tuple(blocks)
 
 
 def normalize_address(text: str) -> str | None:
@@ -491,7 +497,7 @@ class SimScreen:
     # ------------------------------------------------------------------ layout + render
 
     def _clock_key(self) -> str:
-        moment = datetime.fromtimestamp(self._wall_ms() / 1000, tz=timezone.utc)
+        moment = datetime.fromtimestamp(self._wall_ms() / 1000, tz=UTC)
         return f"{moment:%H:%M}|{moment:%A}, {moment.day} {moment:%B}"
 
     def _layout(self) -> Layout:
@@ -733,15 +739,12 @@ class _Builder:
             return _Page("New tab", (("Type a web address in the bar above.", BODY_2, ""),))
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or url
-        check = CHECK_PATH.match(parts.path)
+        check = CHECK_PATH_RE.match(parts.path)
         if check is not None:
             spec = self.spec
             texts = check_page_texts(check.group(1), model=spec.model, android_release=spec.android_release,
                                      width=spec.screen.width, height=spec.screen.height)
-            rid = f"{BROWSER_PACKAGE}:id/check"
-            return _Page("Verification", ((host, SMALL, ""), (texts[0], TITLE, f"{rid}_token"),
-                                          (texts[1], BODY, f"{rid}_model"), (texts[2], BODY, f"{rid}_android"),
-                                          (texts[3], BODY, f"{rid}_screen")))
+            return _Page("Verification", ((host, SMALL, ""), *_check_blocks(texts)))
         if url.startswith(SEARCH_URL):
             query = urllib.parse.parse_qs(parts.query).get("q", [""])[0]
             return _Page("Search", ((f"Results for {query}", BODY, ""),

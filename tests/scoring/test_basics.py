@@ -9,8 +9,17 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from spare.config import Economics
-from spare.protocol.ledger import DemandStat
-from spare.scoring import demand_weight, demand_weights, reliability_by_device_id, reliability_score, to_fraction
+from spare.crypto.merkle import EMPTY_ROOT_HEX
+from spare.protocol.common import ZERO_HASH
+from spare.protocol.ledger import DemandStat, PeriodHeader
+from spare.scoring import (
+    demand_weight,
+    demand_weights,
+    reliability_by_device_id,
+    reliability_score,
+    to_fraction,
+    window_demand,
+)
 from spare.scoring.demand import distinct_renters_lower_bound, weight_of
 from spare.scoring.exact import ratio
 from spare.scoring.reliability import pooled_reliability, prior_reliability, reliability_for, usage_gate_open
@@ -116,6 +125,40 @@ def test_demand_weight_needs_min_distinct_renters() -> None:
     assert demand_weight([stat(1, 1)] * 50, ECON) == 1
     assert demand_weight([], ECON) == 1
     assert distinct_renters_lower_bound([stat(1, 1), stat(0, 2), stat(2, 2)]) == 4
+
+
+def header(period: int, demand: dict[str, DemandStat], window: dict[str, DemandStat] | None = None) -> PeriodHeader:
+    return PeriodHeader(netuid=2, period=period, period_ms=1000, start_ms=period * 1000, end_ms=(period + 1) * 1000,
+                        leaf_count=0, root=EMPTY_ROOT_HEX, prev=ZERO_HASH, demand=demand, demand_window=window or {},
+                        available_root=EMPTY_ROOT_HEX, available_count=0,
+                        gateway_key="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")
+
+
+def test_window_demand_prefers_the_latest_window_stat() -> None:
+    headers = [
+        header(7, {"pixel-9": stat(1, 1)}, {"pixel-9": stat(1, 1)}),
+        header(9, {"pixel-9": stat(1, 0)}, {"pixel-9": stat(2, 3), "pixel-8a": stat(4, 0)}),
+        header(8, {"pixel-9": stat(0, 2)}),
+    ]
+    demand = window_demand(headers)
+    assert demand == {"pixel-8a": (stat(4, 0),), "pixel-9": (stat(2, 3),)}
+    # 5 distinct renters over the window pass the gate exactly: 1 + 0.5 * 3/5.
+    assert demand_weights(demand, ECON) == {"pixel-8a": 1, "pixel-9": Fraction(13, 10)}
+
+
+def test_window_demand_falls_back_to_period_stats() -> None:
+    headers = [header(9, {"pixel-9": stat(1, 0)}), header(7, {"pixel-9": stat(2, 1), "pixel-8a": stat(0, 1)}),
+               header(8, {}, {"pixel-9": stat(9, 9)})]  # an older window stat is ignored
+    assert window_demand(headers) == {"pixel-8a": (stat(0, 1),), "pixel-9": (stat(2, 1), stat(1, 0))}
+    assert window_demand([]) == {}
+    with pytest.raises(ValueError, match="period 9"):
+        window_demand([header(9, {}), header(9, {})])
+
+
+def test_one_window_stat_counts_distinct_renters_exactly() -> None:
+    # Per-period stats can only prove 2 renters; the window stat proves 3 distinct renters.
+    assert demand_weight([stat(1, 1), stat(1, 1)], ECON) == 1
+    assert demand_weight([stat(1, 2)], ECON) == Fraction(4, 3)
 
 
 def test_demand_weights_table_and_default() -> None:

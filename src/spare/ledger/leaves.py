@@ -17,7 +17,7 @@ import hashlib
 import hmac
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 from pydantic import ValidationError
@@ -35,7 +35,7 @@ MIN_PEPPER_BYTES = 16
 
 def iso_week(at_ms: int) -> str:
     """ISO 8601 week of a gateway timestamp (UTC), e.g. ``2026-W50``."""
-    year, week, _ = datetime.fromtimestamp(at_ms // 1000, tz=timezone.utc).isocalendar()
+    year, week, _ = datetime.fromtimestamp(at_ms // 1000, tz=UTC).isocalendar()
     return f"{year:04d}-W{week:02d}"
 
 

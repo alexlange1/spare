@@ -1,0 +1,154 @@
+"""Ledger checks: period verdicts (good, late, missing, forked, bad signature), trust, available sets, allocation."""
+
+from __future__ import annotations
+
+from spare.chain.keys import dev_bundle, keypair_from_dev_uri
+from spare.crypto import p256
+from spare.ledger.leaves import Candidate, LeaseFacts, build_lease_leaf
+from spare.ledger.period import PeriodBuilder
+from spare.protocol.attest import device_pub_from_spki
+from spare.protocol.common import new_lease_id, new_nonce_hex
+from spare.protocol.ledger import AllocMode, Rail
+from spare.protocol.status import PeriodVerdict
+from spare.validator.ledger_check import allocation_choice
+from spare.validator.service import ValidatorService
+
+from .helpers import MOCK, World
+
+V = PeriodVerdict
+
+
+async def _check(world: World, service: ValidatorService) -> dict[int, PeriodVerdict]:
+    await service.watcher.scan_to_head()
+    return await service.ledger.check_once()
+
+
+def _own(world: World, verdicts: dict[int, PeriodVerdict]) -> dict[int, PeriodVerdict]:
+    return {p: v for p, v in verdicts.items() if p >= world.gateway.first_period}
+
+
+async def test_good_periods(world: World, service: ValidatorService) -> None:
+    await world.advance(7)
+    verdicts = _own(world, await _check(world, service))
+    assert len(verdicts) >= 3 and set(verdicts.values()) == {V.GOOD}
+    assert service.ledger.gateway_key == world.gateway_signer.ss58_address
+    assert service.ledger.buyback_coldkey == world.buyback.coldkey_ss58
+    assert service.ledger.gateway_reachable
+    stored = await service.store.period_verdicts()
+    assert all(stored[p] == "good" for p in verdicts)
+    first = world.gateway.first_period
+    assert await service.store.available_checked(first) is True
+    # nothing changes on a second round (idempotent)
+    assert _own(world, await _check(world, service)) == verdicts
+
+
+async def test_missing_and_late_commitments(world: World, service: ValidatorService) -> None:
+    gw = world.gateway
+    q = gw.first_period + 1
+    gw.skip_commit.update({q, q + 1, q + 2})
+    await world.advance(2 * (q + 4 - gw.first_period) + 1)  # closes q..q+3; only q+3 is committed on time
+    verdicts = await _check(world, service)
+    assert verdicts[gw.first_period] is V.GOOD
+    assert verdicts[q] is V.LATE_COMMIT and verdicts[q + 1] is V.LATE_COMMIT
+    assert verdicts[q + 2] is V.GOOD  # covered through q+3's prev link before its deadline
+    last = gw.next_period
+    gw.skip_commit.update(range(last, last + 10))  # the gateway stops committing altogether
+    await world.advance(5)
+    verdicts = await _check(world, service)
+    assert verdicts[last] is V.MISSING_COMMIT
+
+
+async def test_forked_commitment_is_fraud(world: World, service: ValidatorService) -> None:
+    await world.advance(5)
+    gw = world.gateway
+    period = gw.first_period
+    await gw.commit(period, "ab" * 32)
+    await world.chain.mine(3)
+    verdicts = await _check(world, service)
+    assert verdicts[period] is V.FORKED
+    kinds = {kind for kind, *_ in await service.store.fraud_evidence()}
+    assert "fork_commit" in kinds
+
+
+async def test_second_signed_header_is_fork_evidence(world: World, service: ValidatorService) -> None:
+    await world.advance(5)
+    await _check(world, service)
+    gw = world.gateway
+    head = max(gw.files)
+    alternative = gw.builder.build(head, [], gw.files[head].header.prev, available=["cd" * 32])
+    gw.files[head] = alternative
+    verdicts = await _check(world, service)
+    assert verdicts[head] is V.FORKED
+    assert ("fork_header", str(head)) in {(k, r) for k, r, *_ in await service.store.fraud_evidence()}
+
+
+async def test_file_signed_by_another_key(world: World, service: ValidatorService) -> None:
+    gw = world.gateway
+    rogue = PeriodBuilder(netuid=gw.netuid, period_ms=gw.period_ms, signer=keypair_from_dev_uri("//Rogue", MOCK))
+    honest = gw.builder
+    gw.builder = rogue
+    await world.advance(3)
+    gw.builder = honest
+    await world.advance(2)
+    verdicts = await _check(world, service)
+    assert verdicts[gw.first_period] is V.BAD_SIG
+
+
+async def test_untrusted_trust_message_stops_file_checks(world: World, service: ValidatorService) -> None:
+    world.gateway.trust_signer = dev_bundle("//Rogue/Cold", "//Rogue", MOCK)
+    await world.advance(5)
+    verdicts = _own(world, await _check(world, service))
+    assert service.ledger.gateway_key is None
+    assert set(verdicts.values()) == {V.FILE_UNAVAILABLE}
+
+
+async def test_wrong_available_set_is_a_bad_header(world: World, service: ValidatorService) -> None:
+    await world.advance(5)
+    gw = world.gateway
+    gw.available[gw.first_period] = ["ee" * 32]
+    verdicts = await _check(world, service)
+    assert verdicts[gw.first_period] is V.BAD_HEADER
+    assert await service.store.available_checked(gw.first_period) is False
+
+
+def _filter_leaf(world: World, *, chosen_idle: int, other_idle: int) -> tuple[object, list[str]]:
+    key, other = p256.derive_private_key(b"alloc-a"), p256.derive_private_key(b"alloc-b")
+    dev_a = device_pub_from_spki(p256.spki_der_of(key.public_key()))
+    dev_b = device_pub_from_spki(p256.spki_der_of(other.public_key()))
+    now = world.clock()
+    lease_id = new_lease_id()
+    candidates = (Candidate(dev_a, chosen_idle), Candidate(dev_b, other_idle))
+    facts = LeaseFacts(lease_id=lease_id, miner_hotkey=world.owner.hotkey_ss58, device_pub=dev_a,
+                       gateway_nonce=new_nonce_hex(), renter_ref="r", rail=Rail.FAKE, rail_ref="x",
+                       price_uusd_per_min=30_000, metered_ms=0, start_ms=now - 10, end_ms=now, demand_class="pixel-8a",
+                       alloc=AllocMode.FILTER, candidates=candidates, filter_model="pixel-8a")
+    leaf = build_lease_leaf(facts, [], identity_spki_der=p256.spki_der_of(key.public_key()), pepper=b"p" * 16,
+                            period_ms=world.period_ms, receipt_interval_ms=500, tolerance_ms=500).leaf
+    return leaf, sorted(c.entry for c in candidates)
+
+
+async def test_allocation_audit(world: World, service: ValidatorService) -> None:
+    gw = world.gateway
+    honest, honest_entries = _filter_leaf(world, chosen_idle=10, other_idle=50)
+    rigged, rigged_entries = _filter_leaf(world, chosen_idle=90, other_idle=50)
+    period = honest.period  # type: ignore[attr-defined]
+    gw.extra_leaves[period] = [honest, rigged]  # type: ignore[list-item]
+    gw.extra_candidates[honest.lease_id] = honest_entries  # type: ignore[attr-defined]
+    gw.extra_candidates[rigged.lease_id] = rigged_entries  # type: ignore[attr-defined]
+    await world.advance(5)
+    await _check(world, service)
+    audits = {(lease, kind): ok for lease, _, kind, ok, _ in await service.store.leaf_audits(period)}
+    assert audits[(honest.lease_id, "alloc")] is True  # type: ignore[attr-defined]
+    assert audits[(rigged.lease_id, "alloc")] is False  # type: ignore[attr-defined]
+    fraud = {(k, r) for k, r, *_ in await service.store.fraud_evidence()}
+    assert ("alloc", f"{period}:{rigged.lease_id}") in fraud  # type: ignore[attr-defined]
+
+
+def test_allocation_rule_ties_break_by_hash() -> None:
+    lease_id = "ls_" + "0" * 24
+    a, b = "aa" * 32, "bb" * 32
+    import hashlib
+
+    expected = min((a, b), key=lambda d: hashlib.sha256((lease_id + d).encode()).digest())
+    assert allocation_choice(lease_id, [f"{a}|5", f"{b}|5"]) == expected
+    assert allocation_choice(lease_id, [f"{a}|7", f"{b}|5"]) == b

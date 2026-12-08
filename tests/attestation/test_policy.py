@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from hypothesis import given
@@ -51,6 +51,14 @@ def test_core_rules_only_relaxed_on_dev_networks(rule: Rule) -> None:
     assert PolicyConfig.from_mapping({rule.value: "enforce"}, dev_network=False).mode(rule) is Mode.ENFORCE
 
 
+def test_from_settings_reads_max_patch_age() -> None:
+    settings = Settings.model_construct(network=Network.MOCK, attestation_max_patch_age_months=6)
+    assert PolicyConfig.from_settings(settings).max_patch_age_months == 6
+    assert PolicyConfig.from_settings(Settings(network=Network.MOCK)).max_patch_age_months == 24
+    with pytest.raises(PolicyConfigError):
+        PolicyConfig.from_settings(Settings.model_construct(network=Network.MOCK, attestation_max_patch_age_months=0))
+
+
 def test_max_patch_age_must_be_positive() -> None:
     with pytest.raises(PolicyConfigError):
         PolicyConfig.from_mapping({}, dev_network=True, max_patch_age_months=0)
@@ -81,7 +89,7 @@ def test_empty_is_ok() -> None:
 
 
 def test_patch_age_months() -> None:
-    as_of = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    as_of = datetime(2026, 12, 8, tzinfo=UTC)
     assert patch_age_months(202612, as_of) == 0
     assert patch_age_months(202412, as_of) == 24
     assert patch_age_months(202411, as_of) == 25

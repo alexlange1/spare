@@ -9,7 +9,7 @@ import os
 import stat
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -49,7 +49,7 @@ NONCE = "cd" * 32
 GATEWAY_NONCE = "ef" * 32
 LEASE = "ls_" + "1" * 24
 OTHER_LEASE = "ls_" + "2" * 24
-NOW_MS = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+NOW_MS = int(datetime(2026, 12, 8, 12, 0, tzinfo=UTC).timestamp() * 1000)
 DEV_GENESIS = "11" * 32
 PERIOD = 5
 
@@ -133,7 +133,7 @@ async def bundle_verdict(client: AgentClient, ca: SimCA, hotkey: str = HOTKEY) -
         anchor_block_hash=ANCHOR_HASH, identity_chain=[b64e(c) for c in identity.identity_chain],
         serial_chain=[b64e(c) for c in proof.serial_chain], identity_sig=b64e(proof.identity_sig),
         host=HostInfo(country="DE"), created_ms=NOW_MS)
-    now = datetime.fromtimestamp(NOW_MS / 1000, tz=timezone.utc)
+    now = datetime.fromtimestamp(NOW_MS / 1000, tz=UTC)
     anchor = AnchorBlock(number=block, block_hash=ANCHOR_HASH, timestamp=now)
     return verify_bundle(bundle, config=config, anchor=anchor, current_attest_period=PERIOD,
                          status_list=StatusList.disabled_list(now=now), now=now)

@@ -1,0 +1,180 @@
+"""The public btauth fallback endpoint, the status server and the CLI helpers."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import TypeAdapter
+
+from spare.attestation.bundle import verify_nonce_signature
+from spare.chain.fake import FakeChain
+from spare.config import MinerConfig, Network, Settings, SimPhoneSpec
+from spare.miner.attest import Attestor
+from spare.miner.fleet import Fleet
+from spare.miner.main import ConfigError, build_transports, load_signer, parse_validators
+from spare.miner.public_api import PermitCache, advertised_endpoint, create_public_app
+from spare.miner.store import MinerStore
+from spare.net.btauth import BtAuth
+from spare.protocol.attest import AttestationBundle, NonceRequest, NonceResponse
+from spare.protocol.common import b64d, new_nonce_hex
+
+from .helpers import (
+    HOST_INFO,
+    MINER,
+    STRANGER,
+    VALIDATOR_A,
+    VALIDATOR_B,
+    FakeGateway,
+    make_host,
+    sim_phones,
+    until,
+)
+
+Net = tuple[FakeChain, int]
+APB = 20
+
+
+@pytest.fixture
+async def public(tmp_path: Path, net: Net) -> AsyncIterator[tuple[httpx.AsyncClient, Fleet, Attestor]]:
+    chain, netuid = net
+    fleet = Fleet(sim_phones(None, 1), miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO)
+    await fleet.start()
+
+    async def publish(bundle: AttestationBundle) -> None:
+        return None
+
+    async with MinerStore(tmp_path / "s.sqlite3") as store:
+        attestor = Attestor(chain, fleet, store, signer=MINER, netuid=netuid, attest_period_blocks=APB,
+                            publish=publish)
+        await attestor.run_period(await chain.current_block() // APB)
+        app = create_public_app(miner_hotkey=MINER.hotkey_ss58, fleet=fleet, bundles=attestor.bundles,
+                                permits=PermitCache(chain, netuid, extra=[VALIDATOR_B.hotkey_ss58]))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://miner") as client:
+            yield client, fleet, attestor
+    await fleet.close()
+
+
+def auth(signer: object = VALIDATOR_A) -> BtAuth:
+    return BtAuth(signer, MINER.hotkey_ss58)  # type: ignore[arg-type]
+
+
+async def test_public_bundles_need_a_permit(public: tuple[httpx.AsyncClient, Fleet, Attestor]) -> None:
+    client, fleet, attestor = public
+    response = await client.get("/v1/bundles", auth=auth())
+    assert response.status_code == 200
+    bundles = TypeAdapter(list[AttestationBundle]).validate_python(response.json())
+    assert bundles == attestor.bundles() and len(bundles) == 1
+    assert (await client.get("/v1/bundles")).status_code == 401
+    assert (await client.get("/v1/bundles", auth=auth(STRANGER))).status_code == 403
+    assert (await client.get("/v1/bundles", auth=auth(VALIDATOR_B))).status_code == 200  # static allow list
+    wrong_receiver = BtAuth(VALIDATOR_A, VALIDATOR_B.hotkey_ss58)
+    assert (await client.get("/v1/bundles", auth=wrong_receiver)).status_code == 401
+
+
+async def test_public_nonce(public: tuple[httpx.AsyncClient, Fleet, Attestor]) -> None:
+    client, fleet, _ = public
+    phone = fleet.phones[0]
+    assert phone.device_pub is not None
+    nonce = new_nonce_hex()
+    req = NonceRequest(device_pub=phone.device_pub, nonce=nonce, validator_hotkey=VALIDATOR_A.hotkey_ss58)
+    response = await client.post("/v1/nonce", content=req.model_dump_json(), auth=auth(),
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 200, response.text
+    answer = NonceResponse.model_validate(response.json())
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    spki = x509.load_der_x509_certificate(phone.identity_chain[0]).public_key().public_bytes(
+        Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    assert verify_nonce_signature(spki, nonce, VALIDATOR_A.hotkey_ss58, phone.device_pub, b64d(answer.signature))
+
+    other = req.model_copy(update={"validator_hotkey": VALIDATOR_B.hotkey_ss58})
+    response = await client.post("/v1/nonce", content=other.model_dump_json(), auth=auth(),
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 403
+    unknown = req.model_copy(update={"device_pub": "ef" * 32})
+    response = await client.post("/v1/nonce", content=unknown.model_dump_json(), auth=auth(),
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 404
+
+
+async def test_host_serves_status_and_advertises_public_endpoint(tmp_path: Path, net: Net,
+                                                                 gateway: FakeGateway) -> None:
+    chain, netuid = net
+    host = make_host(tmp_path / "miner", chain, netuid, gateway.url, sim_phones(tmp_path / "phones", 2),
+                     status_listen="127.0.0.1:0", public_listen="127.0.0.1:0")
+    await host.start()
+    try:
+        await host.hub.wait_connected(10)
+        assert host.status_server is not None and host.public_server is not None
+        port = host.public_server.port
+
+        async def advertised() -> str | None:
+            meta = await chain.metagraph(netuid)
+            neuron = meta.by_hotkey(MINER.hotkey_ss58)
+            return neuron.axon if neuron else None
+
+        axon = None
+        for _ in range(100):
+            axon = await advertised()
+            if axon:
+                break
+            await chain.wait_for_block(await chain.current_block() + 1, 5)
+        assert axon == f"127.0.0.1:{port}"
+
+        await host.attestor.wait_period(await chain.current_block() // APB, 20)
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            response = await client.get("/v1/bundles", auth=auth())
+            assert response.status_code == 200 and len(response.json()) == 2
+
+        base = f"http://127.0.0.1:{host.status_server.port}"
+        async with httpx.AsyncClient(base_url=base) as client:
+            assert (await client.get("/healthz")).status_code == 200
+            ready = await client.get("/readyz")
+            assert ready.status_code == 200 and ready.json()["checks"] == {"chain": True, "hub": True, "phones": True}
+            status = (await client.get("/v1/status")).json()
+            assert status["miner_hotkey"] == MINER.hotkey_ss58 and len(status["phones"]) == 2
+            assert status["links"][0]["name"] == "hub" and status["links"][0]["state"] == "connected"
+            text = json.dumps(status)
+            for phone in host.fleet.phones:
+                assert phone.transport.transport_id not in text  # type: ignore[attr-defined]
+                assert phone.transport.agent.serial not in text  # type: ignore[attr-defined]
+            metrics = (await client.get("/metrics")).text
+            assert "spare_miner_bundles_total" in metrics and 'spare_miner_link_up{link="hub"} 1' in metrics
+
+            await gateway.stop()
+            await until(lambda: not host.hub.connected)
+            ready = await client.get("/readyz")
+            assert ready.status_code == 503 and ready.json()["checks"]["hub"] is False
+    finally:
+        await host.stop()
+
+
+def test_advertised_endpoint() -> None:
+    assert advertised_endpoint("127.0.0.1:8740", None) == ("127.0.0.1", 8740)
+    assert advertised_endpoint("0.0.0.0:8740", None) is None  # noqa: S104 - parsing only
+    assert advertised_endpoint("0.0.0.0:8740", "http://203.0.113.7:9000") == ("203.0.113.7", 9000)  # noqa: S104
+    assert advertised_endpoint("0.0.0.0:8740", "https://203.0.113.7") == ("203.0.113.7", 443)  # noqa: S104
+    assert advertised_endpoint("127.0.0.1:1", "http://miner.example:9000") is None
+
+
+def test_cli_helpers(tmp_path: Path) -> None:
+    assert parse_validators(["hk=ws://h:1", " hk2 = 1.2.3.4:5 "]) == {"hk": "ws://h:1", "hk2": "1.2.3.4:5"}
+    with pytest.raises(ConfigError):
+        parse_validators(["nohotkey"])
+    settings = Settings(network=Network.MOCK, miner=MinerConfig(key={"dev_uri": "//Spare/Miner/1"}))  # type: ignore[arg-type]
+    signer = load_signer(settings.miner.key, settings)
+    assert signer.hotkey_ss58 == MINER.hotkey_ss58 and signer.coldkey is None
+    with pytest.raises(ConfigError):
+        load_signer(None, settings)
+    with pytest.raises(ConfigError):
+        build_transports(Settings(network=Network.MOCK), tmp_path)
+    with pytest.raises(ConfigError):
+        build_transports(Settings(network=Network.MOCK, miner=MinerConfig(phones=["R58N"])), tmp_path)
+    sims = build_transports(Settings(network=Network.MOCK, miner=MinerConfig(
+        phones=["adb:R58NTEST"], sim_phones=[SimPhoneSpec(index=0)])), tmp_path)
+    assert [t.transport_id for t in sims] == ["adb:R58NTEST", "sim:0"]

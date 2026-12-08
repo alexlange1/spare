@@ -17,7 +17,6 @@ from .leases import Lease
 from .ledger import LedgerLeaf, Rail
 from .receipts import Receipt
 
-
 # MCP tool names served at /mcp. Every device tool takes ``lease_id`` as its first argument, then the fields of
 # the matching Action model (mobile-mcp style names for agents that already know that vocabulary).
 MCP_LEASE_TOOLS: tuple[str, ...] = ("list_devices", "rent_device", "get_lease", "extend_lease", "release_device",

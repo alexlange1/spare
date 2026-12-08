@@ -1,0 +1,264 @@
+"""Builds the gateway: :func:`create_app` wires every service into one FastAPI app (ARCHITECTURE §7).
+
+The lifespan connects the chain, opens the database, pins the attestation trust anchors to the connected
+chain's genesis, loads the status list, recovers open leases, starts the background loops (lease timers,
+ledger writer + buybacks, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
+hub pings, heartbeat) and enters the MCP session manager. Shutdown closes host sockets (leases survive for
+the reconnect grace and are recovered on the next start), stops every loop and closes the database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, WebSocket
+
+from ..attestation.bundle import VerifierConfig
+from ..attestation.roots import TrustAnchors
+from ..attestation.status import StatusList, StatusListClient
+from ..chain import chain_from_settings
+from ..chain.adapter import ChainAdapter, ChainError
+from ..config import Settings
+from ..net.btauth import InMemoryNonceStore
+from ..obs import ops_router
+from ..protocol.hub import HUB_PATH
+from ..protocol.status import NetworkStats
+from .api import renter_router
+from .auth import Auth
+from .billing import Billing
+from .buyback import BuybackService
+from .context import Gateway
+from .db import Database
+from .errors import install_error_handlers
+from .hub import Hub
+from .keys import GatewayKeys, load_keys, load_pepper
+from .leases import LeaseService
+from .ledger_api import ledger_router
+from .ledger_writer import LedgerWriter
+from .mcp_server import build_mcp, mcp_http_app
+from .neurons import NeuronCache
+from .rails import CardRail, FakeRail, GammaRail
+from .registry import Registry
+from .relay import relay_router
+from .stats import StatsService
+from .stream import StreamHub, origin_of
+from .trust import TrustInfo, build_trust
+from .util import Clock, TaskSupervisor, wall_clock_ms
+
+log = logging.getLogger(__name__)
+
+DB_FILE = "gateway.sqlite3"
+META_ALIVE = "alive_ms"
+HEARTBEAT_S = 1.0
+STATUS_LIST_REFRESH_S = 3600.0
+SHUTDOWN_GRACE_S = 3.0
+
+
+def create_app(
+    settings: Settings,
+    chain: ChainAdapter | None = None,
+    *,
+    keys: GatewayKeys | None = None,
+    anchors: TrustAnchors | None = None,
+    sim_root_spki_sha256: str | None = None,
+    status_lists: StatusListClient | None = None,
+    stripe_transport: httpx.AsyncBaseTransport | None = None,
+    clock: Clock = wall_clock_ms,
+    state_dir: Path | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    trust_file: Path | None = None,
+    manage_chain: bool = True,
+) -> FastAPI:
+    """The gateway app.
+
+    ``chain`` defaults to :func:`spare.chain.chain_from_settings`. ``anchors`` default to
+    ``TrustAnchors.from_settings`` with the chain's genesis (``sim_root_spki_sha256`` is needed when the settings
+    trust the simulation root). ``status_lists`` defaults to ``StatusListClient.from_settings``. ``allowed_origins``
+    for the live-screen socket default to the origin of ``GatewayConfig.public_url``. ``trust_file`` holds the
+    owner-signed trust message (required off dev networks). With ``manage_chain`` the app connects and closes
+    the chain itself.
+
+    Raises:
+        GatewayConfigError: keys, pepper or trust statement are missing or inconsistent.
+    """
+    chain = chain if chain is not None else chain_from_settings(settings)
+    keys = keys if keys is not None else load_keys(settings)
+    state = state_dir if state_dir is not None else settings.state_dir("gateway")
+    gw = _build(settings, chain, keys, clock, state, status_lists, stripe_transport, allowed_origins, trust_file)
+    mcp = build_mcp(gw)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await _startup(gw, anchors, sim_root_spki_sha256, manage_chain)
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            await _shutdown(gw, manage_chain)
+
+    app = FastAPI(title="Spare gateway", version="1", lifespan=lifespan)
+    app.state.gateway = gw
+    install_error_handlers(app)
+    app.include_router(ops_router(ready=lambda: _readiness(gw)))
+    app.include_router(renter_router(gw))
+    app.include_router(relay_router(owner_hotkey=keys.owner_hotkey, registry=gw.registry, hub=gw.hub,
+                                    allowed=gw.relay_allowed, nonce_wait_s=2 * settings.timing.probe_timeout_s,
+                                    nonce_store=gw.nonce_store))
+    app.include_router(ledger_router(gw.ledger, gw.db))
+
+    @app.get("/v1/network/stats", response_model=NetworkStats, tags=["public"])
+    async def network_stats() -> NetworkStats:
+        return await gw.stats.stats()
+
+    @app.get("/v1/trust", response_model=TrustInfo, tags=["public"])
+    async def trust() -> TrustInfo:
+        return gw.trust
+
+    @app.websocket(HUB_PATH)
+    async def hub(ws: WebSocket) -> None:
+        await gw.hub.serve(ws)
+
+    app.mount("/", mcp_http_app(mcp, settings.gateway.public_url))  # last: "/" matches every other path
+    return app
+
+
+def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Clock, state: Path,
+           status_lists: StatusListClient | None, stripe_transport: httpx.AsyncBaseTransport | None,
+           allowed_origins: Sequence[str] | None, trust_file: Path | None) -> Gateway:
+    timing = settings.timing
+    pepper = load_pepper(settings, state)
+    db = Database(state / DB_FILE)
+    supervisor = TaskSupervisor()
+    nonce_store = InMemoryNonceStore()
+    lists = status_lists if status_lists is not None else StatusListClient.from_settings(settings)
+    billing = Billing(db, settings.economics, clock, settings.gateway.rails)
+    price = settings.economics.price_uusd_per_min
+    registry = Registry(chain, clock, lambda: _status_list(lists), attest_period_blocks=timing.attest_period_blocks,
+                        price_uusd_per_min=price)
+    neurons = NeuronCache(chain, settings.netuid, refresh_s=max(2.0, timing.hub_ping_s * 3))
+    hub = Hub(settings, registry, clock, owner_hotkey=keys.owner_hotkey, is_registered=neurons.is_registered,
+              nonce_store=nonce_store)
+    streams = StreamHub(clock, allowed_origins if allowed_origins is not None
+                        else [origin_of(settings.gateway.public_url)])
+    leases = LeaseService(settings, db, registry, hub, billing, streams, clock, pepper, supervisor)
+    hub.bind(leases, streams.publish)
+    streams.bind(leases.stream_control, leases.is_active)
+    ledger = LedgerWriter(settings, db, chain, keys, registry, clock, leases.ledger_lock)
+    buyback = BuybackService(settings, db, chain, keys, clock, first_period=lambda: ledger.first_period)
+    ledger.on_close(buyback.after_close)
+    service = settings.effective_service_hotkey or keys.owner_hotkey
+    return Gateway(
+        settings=settings, chain=chain, db=db, keys=keys, clock=clock, pepper=pepper, auth=Auth(db, pepper, clock),
+        billing=billing, fake=FakeRail(settings, db, billing, clock),
+        gamma=GammaRail(settings, db, billing, chain, clock, service_hotkey=service,
+                        poll_interval_s=max(0.5, min(6.0, timing.receipt_interval_s * 2))),
+        card=CardRail(settings, db, billing, clock, transport=stripe_transport), registry=registry,
+        neurons=neurons, hub=hub, streams=streams, leases=leases, ledger=ledger, buyback=buyback,
+        stats=StatsService(db, registry, ledger, clock, netuid=settings.netuid, price_uusd_per_min=price),
+        trust=build_trust(settings, keys, trust_file), supervisor=supervisor, status_lists=lists,
+        nonce_store=nonce_store)
+
+
+def _status_list(client: StatusListClient | None) -> StatusList | None:
+    return client.current if client is not None else None
+
+
+async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | None, manage_chain: bool) -> None:
+    if manage_chain:
+        await gw.chain.connect()
+    await gw.db.open()
+    genesis = await gw.chain.genesis_hash()
+    trusted = anchors if anchors is not None else TrustAnchors.from_settings(gw.settings, genesis,
+                                                                             sim_root_spki_sha256=sim_root)
+    gw.registry.configure(VerifierConfig.from_settings(gw.settings, trusted))
+    if gw.status_lists is not None:
+        await gw.status_lists.refresh()
+    await gw.ledger.start()
+    async with gw.db.read() as tx:
+        alive = await tx.get_meta(META_ALIVE)
+        gw.registry.load_keepers(await tx.device_keepers())
+    await gw.leases.recover(int(alive) if alive is not None else None)
+    await gw.neurons.refresh()
+    gw.chain_ok = True
+    sup = gw.supervisor
+    sup.start("lease_timers", gw.leases.run_timers)
+    sup.start("ledger", gw.ledger.run)
+    sup.start("neurons", gw.neurons.run)
+    sup.start("hub_ping", gw.hub.ping_loop)
+    sup.start("attest_period", lambda: _attest_period_loop(gw))
+    sup.start("heartbeat", lambda: _heartbeat_loop(gw))
+    if gw.gamma.enabled:
+        sup.start("gamma", gw.gamma.run)
+    if gw.status_lists is not None:
+        sup.start("status_list", lambda: _status_list_loop(gw))
+    log.info("gateway started", extra={"event": "gateway_started", "owner_hotkey": gw.keys.owner_hotkey,
+                                       "netuid": gw.settings.netuid, "network": gw.settings.network.value})
+
+
+async def _shutdown(gw: Gateway, manage_chain: bool) -> None:
+    try:
+        await gw.hub.close_all()
+        await gw.supervisor.stop()
+        await _persist_keepers(gw)
+        await gw.leases.shutdown(SHUTDOWN_GRACE_S)
+    finally:  # the database and the chain are released even if a step failed
+        await gw.db.close()
+        if manage_chain:
+            await gw.chain.close()
+    log.info("gateway stopped", extra={"event": "gateway_stopped"})
+
+
+async def _attest_period_loop(gw: Gateway) -> None:
+    """Advance the registry's attestation period (re-evaluating admission) as blocks arrive."""
+    blocks = gw.settings.timing.attest_period_blocks
+    try:
+        block_time = await gw.chain.block_time_s()
+    except ChainError:
+        block_time = 12.0
+    interval = max(0.25, min(5.0, blocks * block_time / 8))
+    while True:
+        try:
+            gw.registry.refresh(await gw.chain.current_block() // blocks)
+        except ChainError as exc:
+            log.warning("attestation period refresh failed: %s", type(exc).__name__,
+                        extra={"event": "attest_refresh_failed"})
+        await asyncio.sleep(interval)
+
+
+async def _heartbeat_loop(gw: Gateway) -> None:
+    """Persist the gateway's last alive time (restart recovery) and probe the chain (readiness)."""
+    while True:
+        await _persist_keepers(gw)
+        async with gw.db.transaction() as tx:
+            await tx.set_meta(META_ALIVE, str(gw.clock()))
+        try:
+            await gw.chain.current_block()
+            gw.chain_ok = True
+        except ChainError:
+            gw.chain_ok = False
+        await asyncio.sleep(HEARTBEAT_S)
+
+
+async def _persist_keepers(gw: Gateway) -> None:
+    """Persist newly chosen device keepers (the duplicate rule must survive a restart)."""
+    new = gw.registry.take_new_keepers()
+    if new:
+        async with gw.db.transaction() as tx:
+            for device_id, device_pub, since_ms in new:
+                await tx.put_device_keeper(device_id, device_pub, since_ms)
+
+
+async def _status_list_loop(gw: Gateway) -> None:
+    while True:
+        await asyncio.sleep(STATUS_LIST_REFRESH_S)
+        if gw.status_lists is not None:
+            await gw.status_lists.refresh()
+
+
+def _readiness(gw: Gateway) -> dict[str, bool]:
+    return {"chain": gw.chain_ok, "ledger": gw.ledger.caught_up, "hub": gw.hub.any_connected}

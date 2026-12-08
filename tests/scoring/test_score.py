@@ -35,7 +35,7 @@ def worked_inputs() -> ScoringInputs:
     uid 3: device 3 (pixel-9), no jobs (r = 9/10, new-device factor 1/2), uptime 1/2.
     uid 4: device 4 is the same phone as device 1 with a shorter commitment run (duplicate) and device 5
            has a stale bundle.
-    uid 0: the owner's own device, never scored.
+    uid 0: the owner's own device, never scored (reported with OWNER_HOTKEY).
     """
     devices = (
         record(0, uid=0),
@@ -106,8 +106,15 @@ def test_worked_example_economics() -> None:
 
 
 def test_worked_example_breakdown() -> None:
-    rows = {m.uid: m for m in score(worked_inputs()).miners}
-    assert sorted(rows) == [1, 2, 3, 4], "the owner's uid never appears"
+    result = score(worked_inputs())
+    rows = {m.uid: m for m in result.miners}
+    assert sorted(rows) == [0, 1, 2, 3, 4]
+    assert result.weights is not None and 0 not in result.weights, "never pay the owner UID"
+
+    owner = rows[0]
+    assert (owner.verified_devices, owner.duplicate_devices, owner.rejected_devices) == (0, 0, 1)
+    assert owner.weight == 0.0 and owner.usage_alloc_rao == 0 and owner.availability_score == 0
+    assert [(v.ok, v.reasons) for v in owner.devices] == [(False, [RejectReason.OWNER_HOTKEY])]
 
     one = rows[1]
     assert (one.verified_devices, one.duplicate_devices, one.rejected_devices) == (1, 0, 0)
@@ -139,10 +146,34 @@ def test_worked_example_status_rows() -> None:
     result = score(worked_inputs())
     rows = result.miner_scores()
     assert all(isinstance(r, MinerScore) for r in rows)
-    assert [r.uid for r in rows] == [1, 2, 3, 4]
-    assert rows[0].usage_alloc_rao == 9_500_000
-    assert rows[0].weight == result.weights[1]  # type: ignore[index]
-    assert rows[0].devices[0].ok
+    assert [r.uid for r in rows] == [0, 1, 2, 3, 4]
+    assert rows[0].weight == 0.0 and rows[0].devices[0].reasons == [RejectReason.OWNER_HOTKEY]
+    assert rows[1].usage_alloc_rao == 9_500_000
+    assert rows[1].weight == result.weights[1]  # type: ignore[index]
+    assert rows[1].devices[0].ok
+
+
+def test_owner_devices_take_no_part_in_dedupe() -> None:
+    """The owner's copy of a phone never makes a miner's device a duplicate, and keeps its own reasons."""
+    base = worked_inputs()
+    owner_copy = record(7, uid=0, dev_id=2, periods=frozenset({CUR - 3, CUR - 2, CUR - 1, CUR}),
+                        reasons=(RejectReason.PATCH_AGE,))
+    commits = (*base.device_set_commits,
+               *(DeviceSetCommit(hotkey(0), p, p, frozenset({device_pub(7)})) for p in range(CUR - 3, CUR + 1)))
+    result = score(replace(base, devices=(*base.devices, owner_copy), device_set_commits=commits))
+    rows = {m.uid: m for m in result.miners}
+    assert rows[2].verified_devices == 1 and rows[2].duplicate_devices == 0
+    verdicts = {v.device_pub: v for v in rows[0].devices}
+    assert verdicts[device_pub(7)].reasons == [RejectReason.OWNER_HOTKEY, RejectReason.PATCH_AGE]
+    assert verdicts[device_pub(0)].reasons == [RejectReason.OWNER_HOTKEY]
+    assert result.weights == score(base).weights
+    assert "2 device(s) on the owner hotkey are never scored" in result.notes
+
+
+def test_without_owner_hotkey_nobody_is_rejected_as_owner() -> None:
+    result = score(replace(worked_inputs(), owner_hotkey=None))
+    assert all(RejectReason.OWNER_HOTKEY not in v.reasons for m in result.miners for v in m.devices)
+    assert result.weights is not None and 0 in result.weights
 
 
 def test_dev_network_counts_fake_rail() -> None:

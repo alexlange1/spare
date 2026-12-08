@@ -189,7 +189,7 @@ async def test_timeout_then_late_response_is_dropped(client: AgentClient, agent:
 
     agent.overrides["status"] = stuck
     with pytest.raises(AgentTimeoutError):
-        await client.status(timeout=0.05)
+        await client.status(timeout_s=0.05)
     assert client.pending_count == 0
     release.set()
     await asyncio.sleep(0.01)

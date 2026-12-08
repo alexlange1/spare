@@ -1,0 +1,180 @@
+"""Fleet: enrollment, refusal, health events, stray sessions and nonce answers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from spare.attestation.bundle import verify_nonce_signature
+from spare.miner.fleet import (
+    EnrollmentRefused,
+    Fleet,
+    PhoneEvent,
+    PhoneEventKind,
+    PhoneState,
+    check_capabilities,
+    device_pub_of_chain,
+)
+from spare.phones.transport import PhoneCapabilities, PhoneError
+from spare.protocol.common import b64d, new_lease_id, new_nonce_hex
+from spare.protocol.hub import SignNonce
+
+from .helpers import HOST_INFO, MINER, VALIDATOR_A, FlakyPhone, sim_phones
+
+
+def make_fleet(transports: list) -> tuple[Fleet, list[PhoneEvent]]:  # noqa: ANN001
+    fleet = Fleet(transports, miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, health_interval_s=0.05,
+                  health_timeout_s=2.0)
+    events: list[PhoneEvent] = []
+
+    async def record(event: PhoneEvent) -> None:
+        events.append(event)
+
+    fleet.add_listener(record)
+    return fleet, events
+
+
+def kinds(events: list[PhoneEvent]) -> list[PhoneEventKind]:
+    return [e.kind for e in events]
+
+
+async def test_enrollment_matches_the_phone_identity(tmp_path: Path) -> None:
+    phones = sim_phones(tmp_path, 2)
+    fleet, events = make_fleet(phones)
+    await fleet.start()
+    try:
+        assert len(fleet.ready()) == 2
+        for managed, phone in zip(fleet.phones, phones, strict=True):
+            assert managed.device_pub == phone.agent.device_pub
+            assert managed.spec is not None and managed.spec.model_slug == "pixel-8a"
+            assert device_pub_of_chain(managed.identity_chain) == managed.device_pub
+        anns = fleet.announcements()
+        assert [a.status.value for a in anns] == ["available", "available"]
+        assert kinds(events) == [PhoneEventKind.ENROLLED, PhoneEventKind.ENROLLED]
+        assert all(p.label.startswith("phone-") for p in fleet.phones)
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.parametrize(("extra", "reason"), [
+    ({"headless_system_user": "true"}, "headless"),
+    ({"multi_user": "false"}, "multiple users"),
+])
+async def test_unsuitable_phones_are_refused(extra: dict[str, str], reason: str) -> None:
+    (inner,) = sim_phones(None, 1)
+    fleet, events = make_fleet([FlakyPhone(inner, caps_extra=extra)])
+    await fleet.start()
+    try:
+        (phone,) = fleet.phones
+        assert phone.state is PhoneState.REFUSED and reason in (phone.refused_reason or "")
+        assert phone.device_pub is None and inner.agent.device_pub is None  # never enrolled
+        assert fleet.announcements() == [] and events == []
+        await fleet.check_all()
+        assert phone.state is PhoneState.REFUSED
+    finally:
+        await fleet.close()
+
+
+def test_check_capabilities() -> None:
+    check_capabilities(PhoneCapabilities(device_owner=True, id_attestation=True, strongbox=False))
+    with pytest.raises(EnrollmentRefused):
+        check_capabilities(PhoneCapabilities(device_owner=False, id_attestation=True, strongbox=False))
+
+
+def test_device_pub_of_bad_chain() -> None:
+    with pytest.raises(PhoneError):
+        device_pub_of_chain([])
+    with pytest.raises(PhoneError):
+        device_pub_of_chain([b"not a certificate"])
+
+
+async def test_offline_phone_enrolls_later_and_lost_phone_comes_back() -> None:
+    (inner,) = sim_phones(None, 1)
+    flaky = FlakyPhone(inner, down=True)
+    fleet, events = make_fleet([flaky])
+    await fleet.start()
+    try:
+        (phone,) = fleet.phones
+        assert phone.state is PhoneState.PENDING and not phone.enrolled
+        flaky.down = False
+        await fleet.check_all()
+        assert phone.state is PhoneState.READY and kinds(events) == [PhoneEventKind.ENROLLED]
+        flaky.down = True
+        await fleet.check_all()
+        assert phone.state is PhoneState.READY  # one failure is not yet a loss
+        await fleet.check_all()
+        assert phone.state is PhoneState.LOST and kinds(events)[-1] is PhoneEventKind.LOST
+        assert fleet.announcements()[0].status.value == "offline"
+        flaky.down = False
+        await fleet.check_all()
+        assert phone.state is PhoneState.READY and kinds(events)[-1] is PhoneEventKind.BACK
+    finally:
+        await fleet.close()
+
+
+async def test_reboot_is_detected() -> None:
+    (inner,) = sim_phones(None, 1)
+    fleet, events = make_fleet([inner])
+    await fleet.start()
+    try:
+        boot = fleet.phones[0].boot_id
+        inner.agent.reboot()
+        await fleet.check_all()
+        assert PhoneEventKind.REBOOTED in kinds(events)
+        assert fleet.phones[0].boot_id != boot and fleet.phones[0].state is PhoneState.READY
+    finally:
+        await fleet.close()
+
+
+async def test_stray_session_is_ended() -> None:
+    (inner,) = sim_phones(None, 1)
+    fleet, _ = make_fleet([inner])
+    await fleet.start()
+    try:
+        await inner.start_session(new_lease_id(), new_nonce_hex(), MINER.hotkey_ss58)
+        assert inner.agent.open_lease_id is not None
+        await fleet.check_all()
+        assert inner.agent.open_lease_id is None
+    finally:
+        await fleet.close()
+
+
+async def test_answer_nonce() -> None:
+    (inner,) = sim_phones(None, 1)
+    flaky = FlakyPhone(inner)
+    fleet, _ = make_fleet([flaky])
+    await fleet.start()
+    try:
+        phone = fleet.phones[0]
+        assert phone.device_pub is not None
+        nonce = new_nonce_hex()
+        req = SignNonce(req_id="x", device_pub=phone.device_pub, nonce=nonce, validator_hotkey=VALIDATOR_A.hotkey_ss58)
+        answer = await fleet.answer_nonce(req, 2.0)
+        assert answer.signature is not None and answer.error is None
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        leaf = x509.load_der_x509_certificate(phone.identity_chain[0])
+        spki = leaf.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        assert verify_nonce_signature(spki, nonce, VALIDATOR_A.hotkey_ss58, phone.device_pub, b64d(answer.signature))
+        flaky.down = True
+        failed = await fleet.answer_nonce(req, 2.0)
+        assert failed.signature is None and failed.error is not None and failed.error.startswith("device_error")
+        phone.state = PhoneState.LOST
+        assert (await fleet.answer_nonce(req, 2.0)).error == "device_offline"
+    finally:
+        await fleet.close()
+
+
+async def test_nonce_timeout() -> None:
+    (inner,) = sim_phones(None, 1, nonce_drop_rate=1.0)
+    fleet, _ = make_fleet([inner])
+    await fleet.start()
+    try:
+        pub = fleet.phones[0].device_pub
+        assert pub is not None
+        req = SignNonce(req_id="x", device_pub=pub, nonce=new_nonce_hex(), validator_hotkey=VALIDATOR_A.hotkey_ss58)
+        assert (await fleet.answer_nonce(req, 0.2)).error == "timeout"
+    finally:
+        await fleet.close()
