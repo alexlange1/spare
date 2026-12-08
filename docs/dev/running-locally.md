@@ -242,14 +242,29 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * The `rkp_required` rule (shadow) and the validators' `factory_fanout` shadow reason flag factory-keybox chains
   on models that ship with RKP (`SPARE_ATTESTATION_RKP_REQUIRED_MODELS`) and one batch key behind more than
   `SPARE_VALIDATOR__FACTORY_FANOUT_MAX` phones; `GET /v1/status` lists the batch keys under `factory_batches`.
-  Sim phones use RKP-shaped chains, so neither shows in the demo.
+  Both read the chain from the root, so certificates a keybox holder adds below its batch key change nothing: only
+  Google's exact RKP shape counts as RKP, the batch key is the certificate two below the root, and a factory chain
+  longer than Google's gets the shadow reason `factory_fanout` (rule `factory_layers`). Sim phones use RKP-shaped
+  chains, so none of this shows in the demo.
+* A phone is admitted only while it proves that it is alive: the gateway has each phone sign a nonce of its own
+  (`validator_hotkey` = the gateway signing key) every `liveness_interval_s` (half the probe interval: 0.5 s in the
+  test profile, 7.5 s in the demo) and withdraws a phone without a proof for two intervals plus the clock tolerance
+  (reason `no_liveness`). A phone announced again after `DeviceGone` or a reconnect is asked at once and admitted
+  after it answers. Leased phones prove themselves with their receipts.
+* A `DeviceGone` from a socket that does not hold the phone changes nothing (host fault `foreign_device_gone`), and
+  a socket replaced while the gateway still checks its `Hello` stops there. Nothing reaches a host before its
+  `Welcome`. A host that stops reading its socket (a send not taken within 10 s) or answers no ping for three ping
+  intervals is dropped at once (`send_timeout`, `no_pong`), so its phones go offline.
+* A status list download with no entries, or with fewer than half the last good copy's, is refused and the last
+  good copy kept (`error` log line, `spare_status_list_refused_total{reason}`); a certificate on a new list withdraws
+  the phone at the gateway at once, as validators already did.
 
 ## Availability, leases and commitments
 
 * Availability is measured in time. Each period header carries `up_ms` (how long the gateway's ledger ticker ran;
   a tick credits at most two tick intervals, so downtime is never credited) and `GET /v1/ledger/periods/<p>/available`
-  serves one entry per phone, `device_pub|admitted_ms|leases|failures`: the time the phone was admitted (verified and
-  connected, idle or leased), the leases that ended on it in the period and those that ended `provisioning_failed`
+  serves one entry per phone, `device_pub|admitted_ms|leases|failures`: the time the phone was admitted (verified,
+  connected and recently proven alive, idle or leased), the leases that ended on it in the period and those that ended `provisioning_failed`
   or `host_error`. Validators score a phone's admitted share of the up time of the window's GOOD periods, times
   its probe success while admitted; a gateway outage shrinks both alike and costs miners nothing. Real lease failures
   lower a phone's reliability next to the hidden jobs.
@@ -370,6 +385,10 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * Request bodies are capped (gateway 64 KiB, the MCP mount included, Stripe webhook 1 MiB, miner public endpoint
   4 KiB) before they are read or authenticated; host fault metrics use fixed reason codes, and every metric keeps at
   most 1000 series.
+* No WebSocket server negotiates permessage-deflate (a compressed message inflates up to the size limit before
+  anyone can check it). The gateway takes WebSocket messages up to 4 MiB + 64 KiB; on the hub every message after
+  `Hello` is checked against 4 MiB before it is parsed, and the anonymous live-stream socket closes with 1009 a first
+  message that is not text of at most 256 bytes, unparsed.
 * Rate limits answer `rate_limited` (429): sign-ups per client address (an IPv6 client by its /64: 20 at once, then one
   per 2 s) and 100 at once in total (then 5 per second); per account top-ups (5 at once, then one per 10 s: a card
   top-up opens a Stripe Checkout session), view tickets (10, then one per second) and gamma link requests. A lease has
