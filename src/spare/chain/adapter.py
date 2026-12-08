@@ -11,7 +11,10 @@ TAO), block hashes are 64 lower-case hex chars without ``0x``. Reads that feed s
 ``block`` so honest validators read identical state. Read methods raise :class:`ChainUnavailable` or
 :class:`StateUnavailable` and never return partial data. Transaction methods raise
 :class:`ChainUnavailable` on transport failure and return ``TxResult(success=False, message=<pallet error
-name>)`` on dispatch errors (e.g. ``SpaceLimitExceeded``).
+name>)`` on dispatch errors (e.g. ``SpaceLimitExceeded``). ``stake_burn`` spends, so a failure that names no
+error (no pallet error, no classified code: e.g. a shielded burn whose inner extrinsic could not be followed after its
+carrier landed) raises :class:`ChainUnavailable` too; a caller treats every failure that does not prove the burn was
+never included as an unknown outcome and reconciles it with chain reads before sending it again.
 """
 
 from __future__ import annotations
@@ -158,7 +161,15 @@ class ChainAdapter(Protocol):
         self, netuid: int, amount_rao: int, signer: KeyBundle, *, hotkey_ss58: str,
         limit_price_rao: int | None = None, shielded: bool = True,
     ) -> TxResult:
-        """Buy alpha with TAO and burn it atomically (``add_stake_burn``), signed by ``signer.coldkey``."""
+        """Buy alpha with TAO and burn it atomically (``add_stake_burn``), signed by ``signer.coldkey``. A failure
+        that names no error raises :class:`ChainUnavailable` (see the module docstring)."""
+        ...
+
+    @property
+    def stake_burn_nonces(self) -> int:
+        """How many of the signer's account nonces one ``stake_burn`` (``shielded=True``) uses once included: 2 when
+        it is MEV-shielded (the shield's carrier, then the burn itself), else 1. Settled by the nonce, a burn counts
+        as included only once all of them are used: a shielded burn whose carrier alone landed never burned."""
         ...
 
     async def buyback_events(self, netuid: int, from_block: int, to_block: int) -> list[BuybackEvent]: ...

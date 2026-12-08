@@ -11,12 +11,15 @@ recorded in.
 
 Burns are sent one at a time by a supervised loop (:meth:`BuybackService.run`), never from the ledger's close hook.
 Nothing burns twice: before it is submitted, a burn is persisted as ``pending`` with the head block and the buyback
-coldkey's account nonce. When a submission's outcome is unknown (:class:`~spare.chain.adapter.ChainUnavailable`),
-the loop looks for its ``AddStakeBurn`` in the finalized blocks since, within seconds and so well inside the node's
-state window, and submits it again only once its mortal era (``ERA_BLOCKS``) is finalized without it. If those blocks
-are already pruned, the nonce decides: a nonce past the persisted one means the extrinsic was included (recorded
-without a location, with an alert: it is never sent twice), an unchanged one after the era that it never can be. The
-buyback coldkey must sign nothing else.
+coldkey's account nonce. Only a refusal that proves nothing burned (a failure in an included block, or one of
+:data:`NOT_INCLUDED`) owes the amount again. When a submission's outcome is unknown
+(:class:`~spare.chain.adapter.ChainUnavailable`, or any other failure), the loop looks for its ``AddStakeBurn`` in the
+finalized blocks since, within seconds and so well inside the node's state window, and submits it again only once its
+mortal era (``ERA_BLOCKS``) is finalized without it. If those blocks are already pruned, the nonce decides: a nonce
+advanced by every nonce one burn uses (``chain.stake_burn_nonces``: two when MEV-shielded, the carrier and the burn)
+means the burn was included (recorded without a location, with an alert: it is never sent twice); a nonce unchanged,
+or advanced by a shielded burn's carrier alone, after the era means it never burned. The buyback coldkey must sign
+nothing else.
 
 A burn recorded at inclusion (the block the submission reported, which need not be final) is re-checked once that
 block is final: if the block's events do not show it at the recorded place, a reorg dropped or moved it, and it goes
@@ -51,6 +54,11 @@ ERA_BLOCKS = 128  # the SDK's mortal era for extrinsics: an extrinsic not includ
 RESUBMIT_AFTER_BLOCKS = ERA_BLOCKS + 8  # the era counts from the signing block, a little after submit_block
 
 BUYBACKS = METRICS.counter("spare_gateway_buybacks_total", "Buyback burns by outcome.", ("outcome",))
+
+# Refusals that prove a burn never burned when they come without a block: the shield's inner burn expired (checked
+# against finalized state), and pool rejections of the extrinsic (era, signature, fees). Any other failure without a
+# block may have landed.
+NOT_INCLUDED = frozenset({"ShieldInnerExpired", "AncientBirthBlock", "BadProof", "Payment"})
 
 
 class BuybackService:
@@ -168,7 +176,11 @@ class BuybackService:
                 return
 
     async def _submit(self, burn: dict[str, Any]) -> bool:
-        """Send one burn. Returns True if it landed (the next one may follow at once)."""
+        """Send one burn. Returns True if it landed (the next one may follow at once).
+
+        Only a refusal that proves nothing burned owes the amount again: a failure in an included block (dispatch),
+        or one of :data:`NOT_INCLUDED`. Any other failure, and a success that does not say where it was included,
+        stays pending and is reconciled like a lost answer, so a burn that landed is never sent twice."""
         assert self._keys.buyback is not None
         head = await self._chain.current_block()
         nonce = await self._chain.account_nonce(self._coldkey)
@@ -180,16 +192,25 @@ class BuybackService:
         try:
             result = await self._chain.stake_burn(self._settings.netuid, burn["amount_rao"], self._keys.buyback,
                                                   hotkey_ss58=burn["hotkey"])
-        except ChainUnavailable:
-            BUYBACKS.inc(outcome="unknown")
-            log.warning("buyback submission outcome unknown; will reconcile", extra={
-                "event": "buyback_unknown", "period": burn["run_last_period"], "miner_hotkey": burn["hotkey"]})
+        except ChainUnavailable as exc:
+            self._unknown(burn, str(exc))
             return False
-        if not result.success or result.block is None or result.extrinsic_index is None:
+        if result.success and result.block is not None and result.extrinsic_index is not None:
+            await self._record(burn, result.block, result.extrinsic_index)
+            return True
+        if not result.success and (result.block is not None or result.message in NOT_INCLUDED):
             await self._refused(burn, result.message)
-            return False
-        await self._record(burn, result.block, result.extrinsic_index)
-        return True
+        else:
+            self._unknown(burn, result.message)
+        return False
+
+    @staticmethod
+    def _unknown(burn: dict[str, Any], reason: str) -> None:
+        """A submission whose outcome is unknown: the burn stays pending and :meth:`_reconcile` settles it."""
+        BUYBACKS.inc(outcome="unknown")
+        log.warning("buyback submission outcome unknown; will reconcile", extra={
+            "event": "buyback_unknown", "period": burn["run_last_period"], "miner_hotkey": burn["hotkey"],
+            "reason": reason[:200]})
 
     async def _reconcile(self, burn: dict[str, Any]) -> bool:
         """Settle a burn whose submission outcome is unknown. Returns True once it is known to have landed.
@@ -221,8 +242,10 @@ class BuybackService:
 
     async def _settle_by_nonce(self, burn: dict[str, Any], expired: bool) -> bool:
         """The blocks since the submission are pruned on this node: the buyback coldkey's nonce tells whether the
-        extrinsic was included. Included means it is never sent again, even though its block is unknown."""
-        if await self._chain.account_nonce(self._coldkey) > burn["nonce"]:
+        burn was included (:meth:`_nonce_included`). Included means it is never sent again, even though its block is
+        unknown. A shielded burn whose carrier alone landed (its inner burn expired) burned nothing: like a burn that
+        never landed, it is sent again once its era is over."""
+        if await self._nonce_included(burn):
             BUYBACKS.inc(outcome="unlocated")
             log.error("buyback included but not located (its blocks are pruned on this node); not resubmitted",
                       extra={"event": "buyback_unlocated", "period": burn["run_last_period"],
@@ -232,6 +255,12 @@ class BuybackService:
         if expired:
             return await self._submit(burn)
         return False
+
+    async def _nonce_included(self, burn: dict[str, Any]) -> bool:
+        """Whether the buyback coldkey used every nonce the burn takes since its submission: one burn uses
+        ``chain.stake_burn_nonces`` of them (two when MEV-shielded: the carrier, then the burn inside it), and the
+        coldkey signs nothing else."""
+        return await self._chain.account_nonce(self._coldkey) >= burn["nonce"] + self._chain.stake_burn_nonces
 
     async def _confirm_final(self) -> None:
         """Re-check the burns recorded in blocks that became final since the last check: one whose ``AddStakeBurn``
@@ -258,11 +287,11 @@ class BuybackService:
 
     async def _final_at_record(self, burn: dict[str, Any]) -> bool:
         """Whether the burn's event is at its recorded block and index (its block is final). On a node that pruned
-        the block the buyback coldkey's nonce decides: advanced past the burn's means it was included."""
+        the block the buyback coldkey's nonce decides (:meth:`_nonce_included`)."""
         try:
             events = await self._chain.buyback_events(self._settings.netuid, burn["block"], burn["block"])
         except StateUnavailable:
-            return await self._chain.account_nonce(self._coldkey) > burn["nonce"]
+            return await self._nonce_included(burn)
         return any(self._is_burn(event, burn) and event.extrinsic_index == burn["extrinsic_index"]
                    for event in events)
 

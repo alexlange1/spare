@@ -303,6 +303,32 @@ async def test_mev_shielding_is_decided_by_the_chain_on_connect(network: str, ge
     client.connect, client.execute = connect, execute
     chain = BittensorChain(network, "ws://127.0.0.1:9944", client=client)
     assert chain._shield is None  # not decided by the label
+    assert chain.stake_burn_nonces == 2  # shielded until decided
     await chain.connect()
     await chain.stake_burn(2, 1_000_000, bundle("owner"), hotkey_ss58=bundle("owner").coldkey_ss58)
     assert calls[-1]["shielded"] is shielded
+    assert chain.stake_burn_nonces == (2 if shielded else 1)  # NEW-2: the carrier and the burn, or the burn alone
+
+
+async def test_a_stake_burn_is_refused_only_with_a_reason() -> None:
+    """ROB2-3: a stake burn spends, so an SDK error that names nothing (the SDK lost track of a shielded burn after
+    its carrier was included) is an unknown outcome, never a refusal; a named refusal stays a failed result, and other
+    transactions keep the plain mapping."""
+    chain = _chain()
+    errors = [SdkChainError("could not determine whether the shielded inner transaction expired"),
+              SdkChainError("insufficient stake", "NotEnoughBalanceToStake")]
+
+    async def execute(intent: Any, signer: Any, **kwargs: Any) -> ExtrinsicResult:
+        raise errors.pop(0)
+
+    chain.client.execute = execute
+    owner = bundle("owner")
+    with pytest.raises(ChainUnavailable):
+        await chain.stake_burn(2, 1_000_000, owner, hotkey_ss58=owner.coldkey_ss58)
+    refused = await chain.stake_burn(2, 1_000_000, owner, hotkey_ss58=owner.coldkey_ss58)
+    assert (refused.success, refused.block, refused.message) == (False, None, "NotEnoughBalanceToStake")
+
+    async def unnamed() -> ExtrinsicResult:
+        raise SdkChainError("could not determine whether the shielded inner transaction expired")
+
+    assert (await chain.submit(unnamed)).success is False
