@@ -1,10 +1,17 @@
 """Miner host <-> gateway hub and miner host <-> validator probe link (D8).
 
-Hub: the host dials ``WS /v1/hub`` on the gateway; the HTTP upgrade request carries btauth headers
-(method ``GET``, path ``/v1/hub``, empty body, receiver = gateway hotkey). Probe link: the host also
-dials ``WS /v1/probe`` on every validator that serves one (endpoint from the validator's on-chain axon),
-same btauth scheme with the validator hotkey as receiver. Proofs (bundles, nonce signatures) therefore
-reach validators even when the gateway withholds them.
+Hub: the host dials ``WS /v1/hub`` on the gateway; the HTTP upgrade request carries btauth headers (method
+``GET``, path ``/v1/hub``, empty body). Their receiver, like ``Welcome.gateway_hotkey``, is the subnet OWNER
+hotkey: the gateway holds no hotkey of its own (it signs period headers with the gateway signing key named in
+the owner's trust message, :mod:`spare.protocol.trust`). A host without a configured owner hotkey reads it from
+``TrustInfo.owner_hotkey`` at the gateway's ``GET /v1/trust``. A new socket from the same miner hotkey replaces
+the old one.
+
+Probe link: the host also dials ``WS /v1/probe`` on every validator that serves one (endpoint from the
+validator's on-chain axon or the host's static list), same btauth scheme with the validator hotkey as receiver.
+Proofs (bundles, nonce signatures) therefore reach validators even when the gateway withholds them. A host may
+also serve a public btauth endpoint (``POST`` :data:`PUBLIC_NONCE_PATH`, receiver = the miner hotkey) that
+validators try after the probe link and the gateway relay.
 
 Text frames carry one JSON message each, discriminated by ``type``. Live screen frames travel as binary
 frames on the hub only (:func:`encode_frame`).
@@ -14,13 +21,26 @@ Rules the receiving side enforces (violations close the socket and are logged as
 * ``Hello.miner_hotkey`` equals the btauth signer of the socket.
 * Every announcement, bundle and receipt on the socket names that same miner hotkey.
 * Every ``device_pub`` was announced on this socket and is not live on another socket.
-* ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` refer to leases sent to this socket.
+* ``LeaseReady``, ``LeaseFailed``, ``ReceiptPush``, ``LeaseEnded`` and ``ActionDone`` refer to leases the gateway
+  gave to this miner hotkey, so after a reconnect the gateway accepts ``LeaseEnded`` and ``ReceiptPush`` on the
+  new socket for the leases in ``Welcome.open_leases``.
 
-Reconnects: the gateway keeps a lease ACTIVE for ``lease_reconnect_grace`` after a host socket drops and
-ends it with DEVICE_LOST afterwards. On ``Hello`` the gateway ends any open lease missing from
-``Hello.open_leases``; the host ends (and end-receipts) any session missing from ``Welcome.open_leases``.
-After ``Welcome`` the host replays buffered ``ReceiptPush``/``LeaseEnded`` messages (the gateway dedupes
-on ``(lease_id, seq)``) and re-sends its current bundles.
+Delivery: the host stores ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` in an outbox before sending them.
+Acknowledgement is at the transport level: after each outbox batch the host sends a WebSocket ping, and the pong
+confirms that the gateway received every earlier frame (one ordered connection); only then are those messages
+deleted. Unconfirmed messages are replayed after the next ``Welcome``. The gateway dedupes ``LeaseReady``,
+``ReceiptPush`` on ``(lease_id, seq)`` and ``LeaseEnded``.
+
+Reconnects: the gateway keeps a lease ACTIVE for ``lease_reconnect_grace`` after a host socket drops and ends it
+with DEVICE_LOST afterwards. ``Hello.open_leases`` lists the host's running leases and also the leases it ended
+locally whose ``LeaseEnded`` is not yet confirmed (with ``last_seq``/``served_ms`` of the END receipt). On
+``Hello`` the gateway ends any open lease missing from ``Hello.open_leases`` and answers ``Welcome`` with the
+leases it keeps. The host ends (on the phone, without telling the gateway) any running session missing from
+``Welcome.open_leases`` and drops the leases missing from it from its outbox; then it replays the outbox and
+re-sends its current bundles.
+
+Sessions: the host sends ``DeviceUpdate`` (status ``available``) after a session ends, and hard-stops a lease at
+``expires_ms + Welcome.lease_reconnect_grace_ms`` on its estimated gateway clock (from ``Ping`` and ``Welcome``).
 """
 
 from __future__ import annotations
@@ -39,6 +59,7 @@ from .receipts import Receipt
 HUB_PROTOCOL = "spare-hub/1"
 HUB_PATH = "/v1/hub"
 PROBE_PATH = "/v1/probe"
+PUBLIC_NONCE_PATH = "/v1/nonce"  # a miner host's optional public btauth endpoint: NonceRequest -> NonceResponse
 FRAME_MAGIC = b"SPF1"
 _LEASE_ID_LEN = 27  # "ls_" + 24 hex
 

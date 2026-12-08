@@ -446,6 +446,8 @@ class SimAgent:
             "boot_id": self._boot_id,
             "screen": {"width": spec.screen.width, "height": spec.screen.height,
                        "density_dpi": spec.screen.density_dpi},
+            "headless_system_user": False,  # a simulated phone, like every phone, is not in HSUM
+            "multi_user": True,  # and supports the throwaway user of each lease
         }
 
     async def _status(self, args: _Args) -> dict[str, Any]:

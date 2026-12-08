@@ -26,7 +26,7 @@ from spare.attestation.roots import TrustAnchors
 from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain, wall_clock_ms
 from spare.chain.keys import KeyBundle, dev_bundle
-from spare.config import PROFILES, Network, Profile, Settings, SimPhoneSpec, Timing, ValidatorConfig
+from spare.config import PROFILES, Network, Profile, Settings, SimPhoneSpec, Timing
 from spare.miner.host import HostOptions, MinerHost
 from spare.miner.metrics import MinerMetrics
 from spare.net import btauth
@@ -98,11 +98,10 @@ async def anchor_block(chain: FakeChain, number: int) -> AnchorBlock:
 
 
 async def sim_verifier(chain: FakeChain, *, apb: int = 20) -> VerifierConfig:
-    settings = Settings(network=Network.MOCK, validator=ValidatorConfig(trust_anchors="sim", status_list="none"),
-                        timing_overrides={"attest_period_blocks": apb}, profile=Profile.TEST)
-    anchors = TrustAnchors.from_settings(settings, await chain.genesis_hash(),
-                                         sim_root_spki_sha256=SIM_CA.root_spki_sha256)
-    return VerifierConfig.from_settings(settings, anchors)
+    settings = Settings(network=Network.MOCK, trust_anchors="sim", status_list="none",
+                        sim_root_spki_sha256=SIM_CA.root_spki_sha256, timing_overrides={"attest_period_blocks": apb},
+                        profile=Profile.TEST)
+    return VerifierConfig.from_settings(settings, TrustAnchors.from_settings(settings, await chain.genesis_hash()))
 
 
 # ---------------------------------------------------------------------------------------------- phones
@@ -397,6 +396,10 @@ class FlakyPhone:
     async def end_session(self, lease_id: str) -> Receipt | None:
         self._check()
         return await self.inner.end_session(lease_id)
+
+    async def resume_session(self, lease_id: str) -> bool:
+        self._check()
+        return await self.inner.resume_session(lease_id)
 
     async def perform(self, action: Action, timeout_s: float | None = None) -> ActionResult:
         return await self.inner.perform(action, timeout_s)

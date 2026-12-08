@@ -4,8 +4,9 @@ Browsers cannot set ``Authorization`` on a WebSocket, so a renter first mints a 
 (random 256 bit, 60 s, single use, bound to the lease) and sends it as the first text message
 ``{"ticket": "<hex>"}``. The socket then receives binary JPEG frames (the hub's SPF1 header stripped) and JSON
 text events ``{"event": "ended", "reason": ...}``. The ``Origin`` header, when present, must be in the
-allowlist (default: the gateway's own public origin). Frames are dropped, never queued, for slow viewers.
-The first viewer of a lease turns the host's frame stream on (``StreamControl``), the last one turns it off.
+allowlist (:func:`stream_origins`: the gateway's own public origin plus ``GatewayConfig.allowed_origins``, e.g. the
+website whose console opens the stream). Frames are dropped, never queued, for slow viewers. The first viewer of a
+lease turns the host's frame stream on (``StreamControl``), the last one turns it off.
 """
 
 from __future__ import annotations
@@ -42,6 +43,16 @@ def origin_of(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def stream_origins(public_url: str, extra: Iterable[str] = ()) -> list[str]:
+    """The Origins allowed on the live-stream socket: the origin of ``public_url`` (always) plus ``extra``."""
+    origins = [origin_of(public_url).lower()]
+    for origin in extra:
+        normalized = origin.strip().rstrip("/").lower()
+        if normalized and normalized not in origins:
+            origins.append(normalized)
+    return origins
+
+
 @dataclass(frozen=True)
 class _Ticket:
     lease_id: str
@@ -53,7 +64,7 @@ class StreamHub:
 
     def __init__(self, clock: Clock, allowed_origins: Iterable[str]) -> None:
         self._clock = clock
-        self._origins = frozenset(o.rstrip("/") for o in allowed_origins)
+        self._origins = frozenset(o.rstrip("/").lower() for o in allowed_origins)
         self._tickets: dict[str, _Ticket] = {}
         self._viewers: dict[str, set[asyncio.Queue[bytes | str]]] = {}
         self._control: StreamControlFn | None = None
@@ -98,7 +109,7 @@ class StreamHub:
 
     def origin_allowed(self, origin: str | None) -> bool:
         """Non-browser clients send no Origin; browsers must come from an allowed origin."""
-        return origin is None or origin.rstrip("/") in self._origins
+        return origin is None or origin.rstrip("/").lower() in self._origins
 
     async def serve(self, ws: WebSocket, lease_id: str) -> None:
         """Handle one viewer socket until the lease ends or the viewer leaves."""

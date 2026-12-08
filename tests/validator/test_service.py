@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain
 from spare.config import FINNEY_GENESIS, TESTNET_GENESIS, Network, Settings, ValidatorConfig
+from spare.validator.hidden_jobs import HiddenJobRunner
 from spare.validator.main import parse_args, run_validator, sim_root_from_args
 from spare.validator.service import ServiceOptions, ValidatorStartupError
 from spare.validator.status_api import parse_listen
@@ -40,7 +41,26 @@ async def test_sim_anchors_are_refused_on_a_public_genesis(world: World, tmp_pat
 
 def test_sim_anchors_are_refused_off_dev_networks() -> None:
     with pytest.raises(ValidationError, match="simulation trust anchors"):
-        Settings(network=Network.FINNEY, validator=ValidatorConfig(trust_anchors="sim"))
+        Settings(network=Network.FINNEY, trust_anchors="sim")
+
+
+async def test_sim_root_pin_and_check_page_come_from_the_settings(world: World, tmp_path: Path) -> None:
+    """No CLI flag needed: the pin is ``Settings.sim_root_spki_sha256`` and hidden jobs open ``<public_url>/c``."""
+    settings = world.settings.model_copy(update={"validator": ValidatorConfig(
+        listen="127.0.0.1:0", public_url="http://127.0.0.1:18720")})
+    svc = validator_service(replace(world, settings=settings), tmp_path / "v")
+    assert svc.options.sim_root_spki_sha256 is None
+    await svc.start()
+    try:
+        assert svc.config.anchors.includes_sim_root
+        assert svc.config.anchors.label_for(SIM_CA.root_cert) is not None
+        assert isinstance(svc.hidden_jobs, HiddenJobRunner)
+        assert svc.hidden_jobs._settings.challenge_base_url == "http://127.0.0.1:18720/c"
+    finally:
+        await svc.close()
+    unpinned = world.settings.model_copy(update={"sim_root_spki_sha256": None})
+    with pytest.raises(ValidatorStartupError, match="SPKI"):
+        await validator_service(replace(world, settings=unpinned), tmp_path / "u").start()
 
 
 async def test_run_loop_serves_advertises_and_stops_cleanly(world: World, tmp_path: Path) -> None:

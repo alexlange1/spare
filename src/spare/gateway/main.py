@@ -1,17 +1,21 @@
-"""``spare-gateway``: run the owner gateway (settings from the environment / ``.env``, plus CLI overrides)."""
+"""``spare-gateway``: run the owner gateway (settings from the environment / ``.env``, plus CLI overrides).
+
+Every CLI option overrides a setting: ``--profile``/``--network`` (``SPARE_PROFILE``/``SPARE_NETWORK``),
+``--listen`` (``SPARE_GATEWAY__LISTEN``), ``--trust-file`` (``SPARE_GATEWAY__TRUST_FILE``) and ``--sim-ca-dir`` or
+``--sim-root-spki`` (``SPARE_SIM_ROOT_SPKI_SHA256``, dev networks only).
+"""
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 import uvicorn
 
-from ..attestation.simca import SimCA
+from ..attestation.simca import SimCA, SimCAError
 from ..chain import chain_from_settings
 from ..config import Network, Profile, Settings, load_settings
 from ..obs import setup_logging
@@ -20,30 +24,45 @@ from .keys import GatewayConfigError
 
 log = logging.getLogger(__name__)
 
-SIM_ROOT_ENV = "SPARE_SIM_ROOT_SPKI_SHA256"
-
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="spare-gateway", description="Spare owner gateway (REST, MCP, hub, ledger).")
-    parser.add_argument("--profile", choices=[p.value for p in Profile], help="timing profile (default from env)")
+    parser.add_argument("--profile", choices=[p.value for p in Profile],
+                        help="timing profile (default: SPARE_PROFILE, else the network's)")
     parser.add_argument("--network", choices=[n.value for n in Network], help="network (default from env)")
     parser.add_argument("--listen", help="host:port to bind (default: settings.gateway.listen)")
     parser.add_argument("--sim-ca-dir", type=Path, help="dev only: trust this simulation CA's root")
-    parser.add_argument("--sim-root-spki", help=f"dev only: SPKI SHA-256 of the simulation root (or ${SIM_ROOT_ENV})")
-    parser.add_argument("--trust-file", type=Path, help="owner-signed trust message (required off dev networks)")
+    parser.add_argument("--sim-root-spki",
+                        help="dev only: SPKI SHA-256 of the simulation root (default: SPARE_SIM_ROOT_SPKI_SHA256)")
+    parser.add_argument("--trust-file", type=Path,
+                        help="owner-signed trust message, required off dev networks (default: "
+                             "SPARE_GATEWAY__TRUST_FILE)")
     parser.add_argument("--text-logs", action="store_true", help="human-readable logs instead of JSON lines")
     return parser.parse_args(argv)
 
 
 def build_settings(args: argparse.Namespace) -> Settings:
+    """Settings from the environment with the CLI overrides applied.
+
+    Raises:
+        ValueError: invalid settings. SimCAError: ``--sim-ca-dir`` holds no readable sim CA.
+    """
     overrides: dict[str, object] = {}
     if args.profile:
         overrides["profile"] = Profile(args.profile)
     if args.network:
         overrides["network"] = Network(args.network)
+    pin = sim_root(args)
+    if pin is not None:
+        overrides["sim_root_spki_sha256"] = pin
     settings = load_settings(**overrides)
+    gateway: dict[str, object] = {}
     if args.listen:
-        settings = settings.model_copy(update={"gateway": settings.gateway.model_copy(update={"listen": args.listen})})
+        gateway["listen"] = args.listen
+    if args.trust_file is not None:
+        gateway["trust_file"] = args.trust_file
+    if gateway:
+        settings = settings.model_copy(update={"gateway": settings.gateway.model_copy(update=gateway)})
     return settings
 
 
@@ -55,23 +74,25 @@ def split_listen(listen: str) -> tuple[str, int]:
 
 
 def sim_root(args: argparse.Namespace) -> str | None:
+    """The sim root pin given on the CLI (``--sim-ca-dir`` wins over ``--sim-root-spki``), or None."""
     if args.sim_ca_dir is not None:
         return SimCA.load(args.sim_ca_dir).root_spki_sha256
-    return args.sim_root_spki or os.environ.get(SIM_ROOT_ENV) or None
+    if args.sim_root_spki:
+        return str(args.sim_root_spki).strip().lower()
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         settings = build_settings(args)
-    except ValueError as exc:
+    except (ValueError, SimCAError) as exc:
         print(f"spare-gateway: invalid settings: {exc}", file=sys.stderr)
         return 2
     setup_logging("gateway", settings.instance, json=not args.text_logs)
     try:
         host, port = split_listen(settings.gateway.listen)
-        app = create_app(settings, chain_from_settings(settings), sim_root_spki_sha256=sim_root(args),
-                         trust_file=args.trust_file)
+        app = create_app(settings, chain_from_settings(settings))
     except (GatewayConfigError, ValueError, OSError) as exc:
         log.error("gateway cannot start: %s", exc, extra={"event": "startup_failed"})
         return 2

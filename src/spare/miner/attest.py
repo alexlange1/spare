@@ -2,7 +2,8 @@
 
 Each attestation period ``P`` (``block // attest_period_blocks``) the host:
 
-1. waits until the anchor block ``P * attest_period_blocks`` is finalized and reads its hash,
+1. waits until the anchor block :func:`~spare.protocol.attest.anchor_block` (``P * attest_period_blocks``, block 1
+   for period 0) is finalized and reads its hash,
 2. asks every ready phone for ``serial_attestation(anchor_hash, miner_hotkey)`` (the phone creates ``K_ser``
    bound to the anchor, the hotkey and its own ``K_id``, and signs the bundle preimage with ``K_id``),
 3. pushes each :class:`~spare.protocol.attest.AttestationBundle` on every link (hub and probe links),
@@ -26,7 +27,7 @@ from ..chain.keys import KeyBundle
 from ..crypto.merkle import sorted_ascii_root
 from ..phones.agent_client import AgentClientError
 from ..phones.transport import PhoneError
-from ..protocol.attest import AttestationBundle, device_set_payload
+from ..protocol.attest import AttestationBundle, anchor_block, device_set_payload
 from ..protocol.common import b64e
 from .fleet import Fleet, ManagedPhone, PhoneEvent, PhoneEventKind
 from .link import Backoff, TaskSet
@@ -108,7 +109,7 @@ class Attestor:
 
     async def run_period(self, period: int) -> list[AttestationBundle]:
         """Anchor, attest every ready phone and commit the device set for ``period``."""
-        anchor = period * self._apb
+        anchor = anchor_block(period, self._apb)
         await self._wait_finalized(anchor)
         anchor_hash = normalize_block_hash(await self._chain.block_hash(anchor))
         self._period_done.clear()
@@ -133,7 +134,7 @@ class Attestor:
 
     async def _wait_next_period(self, period: int) -> None:
         """Wait for the next anchor, retrying phones that still lack a bundle for ``period`` meanwhile."""
-        next_anchor = (period + 1) * self._apb
+        next_anchor = anchor_block(period + 1, self._apb)
         while True:
             try:
                 await self._chain.wait_for_block(next_anchor, timeout_s=self._retry_s)
@@ -160,7 +161,8 @@ class Attestor:
             async with asyncio.timeout(self._attest_timeout_s):
                 proof = await phone.transport.serial_attestation(anchor_hash, self._hotkey)
             bundle = AttestationBundle(
-                miner_hotkey=self._hotkey, device_pub=pub, attest_period=period, anchor_block=period * self._apb,
+                miner_hotkey=self._hotkey, device_pub=pub, attest_period=period,
+                anchor_block=anchor_block(period, self._apb),
                 anchor_block_hash=anchor_hash, identity_chain=[b64e(c) for c in phone.identity_chain],
                 serial_chain=[b64e(c) for c in proof.serial_chain], identity_sig=b64e(proof.identity_sig),
                 host=self._fleet.host_info, created_ms=time.time_ns() // 1_000_000,

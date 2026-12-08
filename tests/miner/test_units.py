@@ -20,8 +20,9 @@ from spare.miner.store import LeaseRow, LeaseState, MinerStore, OutboxKind, Stor
 from spare.protocol.common import new_lease_id, new_nonce_hex
 from spare.protocol.hub import LeaseFailed, LeaseStart
 from spare.protocol.leases import EndReason
+from spare.protocol.trust import TrustInfo, trust_message
 
-from .helpers import HOST_INFO, MINER, sim_phones
+from .helpers import GATEWAY, HOST_INFO, MINER, VALIDATOR_A, sim_phones
 
 
 def row(lease_id: str, **kw: object) -> LeaseRow:
@@ -131,16 +132,22 @@ def test_urls_and_listen() -> None:
             split_listen(bad)
 
 
-async def test_fetch_gateway_hotkey() -> None:
+async def test_fetch_gateway_hotkey_reads_the_owner_hotkey_of_the_trust_info() -> None:
+    message = trust_message(GATEWAY.hotkey_ss58, VALIDATOR_A.hotkey_ss58, 1)
+    trust = TrustInfo(gateway_key=GATEWAY.hotkey_ss58, buyback_coldkey=VALIDATOR_A.hotkey_ss58,
+                      owner_hotkey=MINER.hotkey_ss58, revision=1, message=message, signature="ab" * 64)
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/trust"
-        return httpx.Response(200, json={"gateway_key": "x", "owner_hotkey": MINER.hotkey_ss58})
+        return httpx.Response(200, json=trust.model_dump(mode="json"))
 
     hotkey = await fetch_gateway_hotkey("ws://gw", transport=httpx.MockTransport(handler))
     assert hotkey == MINER.hotkey_ss58
-    empty = httpx.MockTransport(lambda r: httpx.Response(200, json={"gateway_key": "x"}))
-    with pytest.raises(LinkError):
-        await fetch_gateway_hotkey("http://gw", transport=empty)
+    for doc in ({"gateway_key": "x", "owner_hotkey": MINER.hotkey_ss58},  # not a TrustInfo
+                {**trust.model_dump(mode="json"), "owner_hotkey": None}):
+        bad = httpx.MockTransport(lambda r, doc=doc: httpx.Response(200, json=doc))
+        with pytest.raises(LinkError):
+            await fetch_gateway_hotkey("http://gw", transport=bad)
 
 
 async def test_first_completed_and_taskset() -> None:

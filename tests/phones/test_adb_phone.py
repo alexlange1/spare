@@ -148,6 +148,16 @@ async def test_spec_and_capabilities(rig: Rig) -> None:
     caps = await rig.phone.capabilities()
     assert caps.device_owner and caps.id_attestation and caps.strongbox
     assert caps.extra["agent_version"] == "0.1.0"
+    assert (caps.extra["headless_system_user"], caps.extra["multi_user"]) == ("false", "true")
+
+
+async def test_capabilities_carry_the_hello_user_flags(rig: Rig) -> None:
+    def headless(args: dict[str, Any]) -> dict[str, Any]:
+        return {**rig.agent.handle_hello(args), "headless_system_user": True, "multi_user": False}
+
+    rig.agent.overrides["hello"] = headless
+    caps = await rig.phone.capabilities()
+    assert (caps.extra["headless_system_user"], caps.extra["multi_user"]) == ("true", "false")
 
 
 async def test_spec_rejects_unsupported_phone(rig: Rig) -> None:
@@ -255,6 +265,31 @@ async def test_boot_change_without_disconnect_is_detected_per_action(rig: Rig) -
     rig.agent.boot_id = "boot-9"
     result = await rig.phone.perform(action(action="tap", x=5, y=5))
     assert_failed(result, ActionError.NOT_IN_SESSION)
+
+
+async def test_resume_session_adopts_the_session_after_a_host_restart(rig: Rig) -> None:
+    await in_session(rig)
+    await rig.phone.close()  # the host stops; the agent keeps the session open
+    rig.adb.on_shell("input", ok())
+    assert_failed(await rig.phone.perform(action(action="tap", x=1, y=2)), ActionError.NOT_IN_SESSION)
+    assert not await rig.phone.resume_session("ls_" + "e" * 24)  # not the lease the phone runs
+    assert await rig.phone.resume_session(LEASE_ID)
+    assert (await rig.phone.perform(action(action="tap", x=1, y=2))).ok
+    assert rig.adb.shell_calls("input") == ["input tap 1 2"]
+    assert (await rig.phone.tick(LEASE_ID)).body.kind is ReceiptKind.TICK
+    end = await rig.phone.end_session(LEASE_ID)
+    assert end is not None and not await rig.phone.resume_session(LEASE_ID)
+
+
+async def test_resume_session_refuses_user_0_and_another_boot(rig: Rig) -> None:
+    await in_session(rig)
+    await rig.phone.close()
+    rig.agent.user_id = 0  # the lease is open, but user 0 is in the foreground: never hand it to a renter
+    assert not await rig.phone.resume_session(LEASE_ID)
+    rig.agent.user_id = 10
+    rig.agent.boot_id = "boot-7"  # the phone reports another boot than the one this connection said hello on
+    assert not await rig.phone.resume_session(LEASE_ID)
+    assert_failed(await rig.phone.perform(action(action="tap", x=1, y=2)), ActionError.NOT_IN_SESSION)
 
 
 async def test_foreground_user_mismatch_blocks_actions(rig: Rig) -> None:

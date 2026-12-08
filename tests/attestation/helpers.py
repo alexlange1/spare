@@ -17,7 +17,7 @@ from spare.attestation.chain import OID_KEY_DESCRIPTION
 from spare.attestation.roots import TrustAnchors, spki_sha256
 from spare.attestation.simca import ChainOptions, SimCA, SimDevice
 from spare.attestation.status import StatusList
-from spare.config import Network, Settings, ValidatorConfig
+from spare.config import Network, Settings
 from spare.protocol.attest import (
     AttestationBundle,
     bundle_preimage,
@@ -25,6 +25,7 @@ from spare.protocol.attest import (
     enroll_challenge,
     serial_challenge,
 )
+from spare.protocol.attest import anchor_block as anchor_block_of
 from spare.protocol.common import b64e
 from spare.protocol.devices import HostInfo
 
@@ -43,8 +44,8 @@ SIM_SEED = b"spare-attestation-tests"
 
 def dev_settings(**overrides: object) -> Settings:
     """Mock-network settings with google+sim anchors and no status list."""
-    validator = ValidatorConfig(trust_anchors="google+sim", status_list="none")
-    return Settings(network=Network.MOCK, validator=validator, **overrides)  # type: ignore[arg-type]
+    return Settings(network=Network.MOCK, trust_anchors="google+sim", status_list="none",
+                    **overrides)  # type: ignore[arg-type]
 
 
 def sim_anchors(ca: SimCA, settings: Settings | None = None) -> TrustAnchors:
@@ -105,7 +106,7 @@ class BundleFactory:
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         signature = (signer or identity_key).sign(bundle_preimage(anchor_hash, miner_hotkey, serial_spki),
                                                   ec.ECDSA(hashes.SHA256()))
-        block = attest_period * self.attest_period_blocks if anchor_block is None else anchor_block
+        block = anchor_block_of(attest_period, self.attest_period_blocks) if anchor_block is None else anchor_block
         bundle = AttestationBundle(
             miner_hotkey=miner_hotkey, device_pub=device_pub or device_pub_from_spki(spki(identity_key)),
             attest_period=attest_period, anchor_block=block, anchor_block_hash=anchor_hash,

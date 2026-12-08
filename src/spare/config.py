@@ -1,22 +1,26 @@
 """Settings, timing profiles, per-component configuration and network guards.
 
 Every process reads :class:`Settings` (environment variables prefixed ``SPARE_``, nested with ``__``,
-optional ``.env``). Timing comes from a profile and can be overridden field by field. Dev-only features
-(the fake rail, the simulation trust root, dev key URIs, skipping Google's status list) are refused
-unless the network is ``mock`` or ``local``.
+optional ``.env``). Timing comes from a profile and can be overridden field by field. The profile defaults to
+the network's (``demo`` on mock and local, ``testnet`` on test, ``prod`` on finney); finney runs only ``prod``,
+testnet ``testnet`` or ``prod``, and the ``demo`` and ``test`` profiles only mock and local. Dev-only features
+(the fake rail, the simulation trust root and its pin, dev key URIs, simulated phones, skipping Google's status
+list) are refused unless the network is ``mock`` or ``local``.
 """
 
 from __future__ import annotations
 
 import os
+import re
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .protocol.devices import ScreenInfo, SecurityLevel
+from .protocol.jobs import CHECK_PATH_PREFIX
 from .protocol.ledger import Rail
 
 
@@ -38,8 +42,24 @@ KNOWN_PUBLIC_GENESIS = frozenset({FINNEY_GENESIS, TESTNET_GENESIS})
 
 class Profile(str, Enum):
     PROD = "prod"
+    TESTNET = "testnet"  # Bittensor testnet: 10-minute periods fit its 3100 commitment bytes per hotkey and tempo
     DEMO = "demo"  # localnet with 0.25 s fast blocks
     TEST = "test"  # fake chain, seconds-long periods
+
+
+# The profiles each network may run, and the one it runs when ``Settings.profile`` is not set.
+NETWORK_PROFILES: dict[Network, frozenset[Profile]] = {
+    Network.MOCK: frozenset(Profile),
+    Network.LOCAL: frozenset(Profile),
+    Network.TEST: frozenset({Profile.TESTNET, Profile.PROD}),
+    Network.FINNEY: frozenset({Profile.PROD}),
+}
+DEFAULT_PROFILE: dict[Network, Profile] = {
+    Network.MOCK: Profile.DEMO,
+    Network.LOCAL: Profile.DEMO,
+    Network.TEST: Profile.TESTNET,
+    Network.FINNEY: Profile.PROD,
+}
 
 
 class Timing(BaseModel):
@@ -98,6 +118,15 @@ PROFILES: dict[Profile, Timing] = {
         action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=24,
         demand_window_periods=168, hub_ping_s=20, lease_reconnect_grace_s=30, clock_skew_tolerance_ms=5000,
         status_list_max_age_s=72 * 3600,
+    ),
+    # Testnet allows 3100 bytes of commitments per hotkey per tempo, so the demo profile's commitment every 60 s
+    # overflows it; 10-minute periods fit with room for catch-up commitments after an outage.
+    Profile.TESTNET: Timing(
+        ledger_period_s=600, ledger_grace_s=60, end_receipt_timeout_s=15, commit_deadline_s=240,
+        commit_min_interval_blocks=1, settlement_periods=2, window_periods=36, attest_period_blocks=1800,
+        receipt_interval_s=30, probe_interval_s=300, probe_timeout_s=10, hidden_job_interval_s=3600,
+        action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=6, demand_window_periods=144,
+        hub_ping_s=20, lease_reconnect_grace_s=30, clock_skew_tolerance_ms=5000, status_list_max_age_s=72 * 3600,
     ),
     Profile.DEMO: Timing(
         ledger_period_s=60, ledger_grace_s=8, end_receipt_timeout_s=5, commit_deadline_s=20,
@@ -205,6 +234,9 @@ class SimPhoneSpec(BaseModel):
     seed: int = 0
 
 
+_ORIGIN_RE = re.compile(r"^https?://[^/?#\s]+$")
+
+
 class GatewayConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -219,6 +251,21 @@ class GatewayConfig(BaseModel):
     stripe_secret_key_file: Path | None = None
     stripe_webhook_secret_file: Path | None = None
     validator_hotkeys: list[str] = Field(default_factory=list, description="extra relay callers (dev)")
+    trust_file: Path | None = Field(
+        default=None, description="the owner-signed trust message (JSON message + signature); required off dev "
+                                  "networks; the CLI's --trust-file overrides it")
+    allowed_origins: list[str] = Field(
+        default_factory=list, description="extra browser Origins allowed on the live-stream WebSocket, e.g. "
+                                          "http://localhost:3400 (the origin of public_url is always allowed)")
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _origins(cls, origins: list[str]) -> list[str]:
+        cleaned = [origin.strip().rstrip("/").lower() for origin in origins]
+        bad = [origin for origin in cleaned if not _ORIGIN_RE.match(origin)]
+        if bad:
+            raise ValueError(f"allowed_origins must be scheme://host[:port] origins, not {bad[0]!r}")
+        return cleaned
 
 
 class MinerConfig(BaseModel):
@@ -233,6 +280,12 @@ class MinerConfig(BaseModel):
     status_listen: str = "127.0.0.1:8730"
     public_listen: str | None = None  # btauth fallback endpoint for validators (also advertised on chain)
     public_url: str | None = None
+    validators: dict[str, str] = Field(
+        default_factory=dict, description="static probe links: validator hotkey (SS58) -> probe base URL "
+                                          "(ws(s)://, http(s):// or host:port); the CLI's --validator adds to it")
+    discover_validators: bool = Field(
+        default=True, description="also dial every validator with a permit and an axon on the metagraph "
+                                  "(the CLI's --no-discover turns it off)")
 
 
 class ValidatorConfig(BaseModel):
@@ -242,10 +295,15 @@ class ValidatorConfig(BaseModel):
     listen: str = "127.0.0.1:8720"
     public_url: str = "http://127.0.0.1:8720"
     renter_api_key_file: Path | None = None
-    trust_anchors: Literal["google", "sim", "google+sim"] = "google"
-    status_list: str = "https://android.googleapis.com/attestation/status"  # or file://... or "none" (dev)
-    challenge_base_url: str = "https://spare.test/c"  # hidden-job page base URL
+    challenge_base_url: str | None = None  # hidden-job page base URL; None: public_url + "/c"
     version_key: int = 100  # major*10000 + minor*100 + patch
+
+    @property
+    def effective_challenge_base_url(self) -> str:
+        """Where hidden jobs open the check page: ``challenge_base_url``, else ``<public_url>/c``."""
+        if self.challenge_base_url:
+            return self.challenge_base_url
+        return self.public_url.rstrip("/") + CHECK_PATH_PREFIX.rstrip("/")
 
 
 class Settings(BaseSettings):
@@ -257,7 +315,8 @@ class Settings(BaseSettings):
     chain_endpoint: str | None = None  # mock: "memory://" or "http://127.0.0.1:8790"; local: ws://127.0.0.1:9944
     chain_archive_endpoints: list[str] = Field(default_factory=list, description="for history older than pruning")
     netuid: int = Field(default=2, ge=0)
-    profile: Profile = Profile.DEMO
+    profile: Profile = Field(default=Profile.DEMO, description="timing profile; when unset, the network's default "
+                                                               "(demo on mock/local, testnet on test, prod on finney)")
     timing_overrides: dict[str, float] = Field(default_factory=dict)
     economics: Economics = Field(default_factory=Economics)
     instance: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -275,6 +334,14 @@ class Settings(BaseSettings):
     miner: MinerConfig = Field(default_factory=MinerConfig)
     validator: ValidatorConfig = Field(default_factory=ValidatorConfig)
 
+    # Attestation trust, shared by the gateway's admission and the validators.
+    trust_anchors: Literal["google", "sim", "google+sim"] = "google"
+    status_list: str = "https://android.googleapis.com/attestation/status"  # or file://... or "none" (dev)
+    sim_root_spki_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        description="dev only: SPKI SHA-256 (64 lower-case hex) of the simulation root that the sim trust anchors "
+                    "pin; the CLI's --sim-ca-dir / --sim-root-spki override it")
+
     # Safety: coldkeys that must never sign anything (comma separated SS58, keep in the local .env).
     forbidden_coldkeys: str = ""
 
@@ -290,16 +357,41 @@ class Settings(BaseSettings):
         default_factory=list, description="SHA-256 hex of the agent release signing certs (':' separators allowed)"
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _network_default_profile(cls, data: Any) -> Any:
+        """Without an explicit profile, run the network's default one (``DEFAULT_PROFILE``)."""
+        if not isinstance(data, dict) or data.get("profile") is not None:
+            return data
+        try:
+            network = Network(data.get("network", Network.MOCK))
+        except ValueError:
+            return data  # the field validation reports the bad network
+        return {**data, "profile": DEFAULT_PROFILE[network]}
+
     @model_validator(mode="after")
-    def _dev_features_only_on_dev_networks(self) -> Settings:
-        if self.network in DEV_NETWORKS:
-            return self
+    def _network_guards(self) -> Settings:
+        """The profile must suit the network, and dev features are refused off mock/local."""
+        problems = []
+        if self.profile not in NETWORK_PROFILES[self.network]:
+            allowed = " or ".join(sorted(p.value for p in NETWORK_PROFILES[self.network]))
+            problems.append(f"profile {self.profile.value} is not allowed on network {self.network.value} "
+                            f"(use {allowed})")
+        if self.network not in DEV_NETWORKS:
+            problems += self._dev_feature_problems()
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    def _dev_feature_problems(self) -> list[str]:
         problems = []
         if Rail.FAKE in self.gateway.rails:
             problems.append("the fake rail is only allowed on mock/local")
-        if self.validator.trust_anchors != "google":
+        if self.trust_anchors != "google":
             problems.append("simulation trust anchors are only allowed on mock/local")
-        if self.validator.status_list == "none":
+        if self.sim_root_spki_sha256 is not None:
+            problems.append("a simulation root pin (sim_root_spki_sha256) is only allowed on mock/local")
+        if self.status_list == "none":
             problems.append("skipping Google's status list is only allowed on mock/local")
         for spec in (self.gateway.owner, self.gateway.signing_key, self.gateway.buyback, self.miner.key,
                      self.validator.key):
@@ -308,9 +400,7 @@ class Settings(BaseSettings):
                 break
         if self.miner.sim_phones:
             problems.append("simulated phones are only allowed on mock/local")
-        if problems:
-            raise ValueError("; ".join(problems))
-        return self
+        return problems
 
     @property
     def timing(self) -> Timing:

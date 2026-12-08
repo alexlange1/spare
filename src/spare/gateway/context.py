@@ -9,6 +9,7 @@ from ..chain.adapter import ChainAdapter
 from ..config import Settings
 from ..net.btauth import NonceStore
 from ..protocol.ledger import Rail
+from ..protocol.trust import TrustInfo
 from .auth import Auth
 from .billing import Billing
 from .buyback import BuybackService
@@ -22,7 +23,6 @@ from .rails import CardRail, FakeRail, GammaRail, PaymentRail
 from .registry import Registry
 from .stats import StatsService
 from .stream import StreamHub
-from .trust import TrustInfo
 from .util import Clock, TaskSupervisor
 
 

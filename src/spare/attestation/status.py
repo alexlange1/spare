@@ -163,8 +163,8 @@ class StatusListClient:
     @classmethod
     def from_settings(cls, settings: Settings, *,
                       transport: httpx.AsyncBaseTransport | None = None) -> StatusListClient:
-        """Client for ``settings.validator.status_list`` (``none`` accepted only on dev networks)."""
-        return cls(settings.validator.status_list, allow_disabled=settings.is_dev_network, transport=transport)
+        """Client for ``settings.status_list`` (``none`` accepted only on dev networks)."""
+        return cls(settings.status_list, allow_disabled=settings.is_dev_network, transport=transport)
 
     @property
     def current(self) -> StatusList | None:

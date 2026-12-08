@@ -83,6 +83,8 @@ class AgentHello:
     strongbox: bool
     boot_id: str
     screen: ScreenInfo
+    headless_system_user: bool  # UserManager.isHeadlessSystemUserMode(): hosts refuse such phones
+    multi_user: bool  # UserManager.supportsMultipleUsers(): leases need a throwaway user
 
 
 @dataclass(frozen=True)
@@ -298,6 +300,8 @@ class AgentClient:
             strongbox=_bool(r, "strongbox"),
             boot_id=_nonempty_str(r, "boot_id"),
             screen=screen_info,
+            headless_system_user=_bool(r, "headless_system_user"),
+            multi_user=_bool(r, "multi_user"),
         )
 
     async def enroll(self, miner_hotkey: str, *, force: bool = False, timeout_s: float | None = None) -> AgentIdentity:

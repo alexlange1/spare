@@ -1,4 +1,4 @@
-"""The gateway's keys and secrets, loaded once at startup through :mod:`spare.chain.keys`.
+"""The gateway's keys and secrets, loaded once at startup with :func:`spare.chain.keys.bundle_from_spec`.
 
 * owner hotkey: commits ledger roots (``sp1|...``) and is the btauth receiver of the hub and the relay;
 * gateway signing key (sr25519): signs period headers, named in the owner's trust message;
@@ -7,7 +7,7 @@
 
 Dev URIs are accepted only on mock/local networks (enforced by ``Settings`` and :mod:`spare.chain.keys`).
 For a dev URI the same keypair serves as coldkey and hotkey, so on dev networks the owner bundle also holds
-the owner coldkey that signs the trust message.
+the owner coldkey that signs the trust message; a wallet's owner coldkey always stays locked.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..chain.keys import KeyBundle, dev_bundle, keypair_from_dev_uri, wallet_bundle
-from ..config import KeySpec, Settings
+from ..chain.keys import KeyBundle, bundle_from_spec
+from ..config import Settings
 
 log = logging.getLogger(__name__)
 
@@ -57,22 +57,6 @@ class GatewayKeys:
         return f"GatewayKeys(owner={self.owner_hotkey}, gateway_key={self.gateway_key})"
 
 
-def _bundle(spec: KeySpec, settings: Settings, *, need_coldkey: bool, hotkey: bool) -> KeyBundle:
-    if spec.dev_uri is not None:
-        return dev_bundle(spec.dev_uri, spec.dev_uri if hotkey else None, settings)
-    assert spec.wallet is not None  # KeySpec guarantees exactly one source
-    return wallet_bundle(spec.wallet, spec.hotkey or "default", spec.path, settings, need_coldkey=need_coldkey)
-
-
-def _signing_keypair(spec: KeySpec, settings: Settings) -> Any:
-    if spec.dev_uri is not None:
-        return keypair_from_dev_uri(spec.dev_uri, settings)
-    bundle = _bundle(spec, settings, need_coldkey=False, hotkey=True)
-    if bundle.hotkey is None:
-        raise GatewayConfigError("the gateway signing key wallet has no hotkey")
-    return bundle.hotkey
-
-
 def _expect(name: str, configured: str | None, loaded: str | None) -> None:
     if configured and loaded and configured != loaded:
         raise GatewayConfigError(f"settings.{name} differs from the loaded key")
@@ -89,10 +73,12 @@ def load_keys(settings: Settings) -> GatewayKeys:
         raise GatewayConfigError("settings.gateway.owner (the owner hotkey) is required")
     if config.signing_key is None:
         raise GatewayConfigError("settings.gateway.signing_key (the ledger signing key) is required")
-    owner = _bundle(config.owner, settings, need_coldkey=False, hotkey=True)
-    signer = _signing_keypair(config.signing_key, settings)
-    buyback = (_bundle(config.buyback, settings, need_coldkey=True, hotkey=False)
-               if config.buyback is not None else None)
+    # A dev URI's keypair doubles as the dev owner coldkey that signs the dev trust message.
+    owner = bundle_from_spec(config.owner, settings, need_coldkey=config.owner.dev_uri is not None)
+    signer = bundle_from_spec(config.signing_key, settings).hotkey
+    if signer is None:
+        raise GatewayConfigError("the gateway signing key has no hotkey")
+    buyback = bundle_from_spec(config.buyback, settings, need_coldkey=True) if config.buyback is not None else None
     keys = GatewayKeys(owner=owner, signer=signer, buyback=buyback)
     _expect("owner_hotkey", settings.owner_hotkey, keys.owner_hotkey)
     _expect("gateway_key", settings.gateway_key, keys.gateway_key)

@@ -11,7 +11,8 @@ through :class:`spare.phones.agent_client.AgentClient` for everything that invol
 
 The phone builds every signed preimage itself: there is no generic signing call.
 
-Concurrency: the caller serializes ``perform``, ``start_session``, ``end_session`` per phone.
+Concurrency: the caller serializes ``perform``, ``start_session``, ``end_session`` and ``resume_session`` per
+phone.
 ``frame``, ``tick``, ``sign_nonce``, ``health`` and ``serial_attestation`` may run concurrently with
 ``perform`` and with each other; implementations must not block them behind a running action.
 """
@@ -55,6 +56,8 @@ class PhoneCapabilities:
     device_owner: bool
     id_attestation: bool
     strongbox: bool
+    # Free-form facts, e.g. ``agent_version`` and the agent hello's ``headless_system_user`` and ``multi_user``
+    # flags as ``"true"``/``"false"`` (the host refuses phones in headless system user mode or without multi-user).
     extra: dict[str, str] = field(default_factory=dict)
 
 
@@ -105,6 +108,13 @@ class PhoneTransport(Protocol):
     async def end_session(self, lease_id: str) -> Receipt | None:
         """Switch back, remove the throwaway user (sim: wipe), return the END receipt, or None if there was
         no open session. Idempotent."""
+        ...
+
+    async def resume_session(self, lease_id: str) -> bool:
+        """After a host restart: adopt the session ``lease_id`` that is still open on the phone, so ticks and actions
+        continue. True only when the agent's status shows ``open_lease_id == lease_id`` on the boot this transport
+        is connected to, with a secondary user (the session's, ``status.current_user``) in the foreground; False
+        otherwise (the host then ends the session with the phone's END receipt)."""
         ...
 
     async def perform(self, action: Action, timeout_s: float | None = None) -> ActionResult:

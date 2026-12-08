@@ -26,7 +26,6 @@ from spare.config import (
     Profile,
     Settings,
     SimPhoneSpec,
-    ValidatorConfig,
 )
 from spare.gateway.app import create_app
 from spare.gateway.context import Gateway
@@ -66,7 +65,7 @@ def make_settings(data_dir: Path, port: int, *, rails: list[Rail] | None = None,
     return Settings(
         network=Network.MOCK, profile=Profile.TEST, data_dir=data_dir, instance="t", netuid=2,
         timing_overrides={"attest_period_blocks": ATTEST_PERIOD_BLOCKS, **(timing or {})},
-        validator=ValidatorConfig(trust_anchors="sim", status_list="none"),
+        trust_anchors="sim", status_list="none", sim_root_spki_sha256=CA.root_spki_sha256,
         gateway=GatewayConfig(listen=f"127.0.0.1:{port}", public_url=f"http://127.0.0.1:{port}",
                               owner=KeySpec(dev_uri=OWNER_URI), signing_key=KeySpec(dev_uri=GATEWAY_KEY_URI),
                               buyback=KeySpec(dev_uri=BUYBACK_URI), rails=rails or [Rail.FAKE, Rail.GAMMA],
@@ -126,7 +125,7 @@ class Env:
         return env
 
     async def start_gateway(self) -> None:
-        kwargs = {"sim_root_spki_sha256": CA.root_spki_sha256, "manage_chain": False, **self.app_kwargs}
+        kwargs = {"manage_chain": False, **self.app_kwargs}  # the sim root pin comes from the settings
         self.app = create_app(self.settings, self.chain, **kwargs)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

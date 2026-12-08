@@ -3,6 +3,11 @@
 Both routes need btauth with the owner hotkey as receiver; the caller must hold a validator permit on the
 subnet (refreshed metagraph) or be listed in ``GatewayConfig.validator_hotkeys``. Bundles and nonce answers
 are self-authenticating, so the gateway can only withhold them, never forge them.
+
+``POST /v1/relay/nonce`` answers ``DEVICE_LOST`` (410) only when the phone's host is not connected (or drops the
+socket before answering), ``DEVICE_REFUSED`` (502) when the phone was reached but refused or failed to sign, and
+``ACTION_TIMEOUT`` (504) when no answer came in time. Validators count a refusal as a failed probe and a lost phone
+as unreachable.
 """
 
 import logging
@@ -45,7 +50,8 @@ def relay_router(*, owner_hotkey: str, registry: Registry, hub: Hub, allowed: Ca
         except TimeoutError:
             raise ApiError(ErrorCode.ACTION_TIMEOUT, "the phone did not answer in time") from None
         if answer.signature is None or answer.nonce != request.nonce:
-            raise ApiError(ErrorCode.DEVICE_LOST, f"the phone could not sign: {(answer.error or 'no signature')[:200]}")
+            reason = (answer.error or "no signature")[:200]
+            raise ApiError(ErrorCode.DEVICE_REFUSED, f"the phone did not sign: {reason}")
         return NonceResponse(device_pub=request.device_pub, nonce=request.nonce, signature=answer.signature)
 
     return router

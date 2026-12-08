@@ -12,12 +12,14 @@ import websockets
 
 from spare.attestation.bundle import verify_nonce_signature
 from spare.chain.keys import KeyBundle, dev_bundle
+from spare.config import GatewayConfig
 from spare.crypto import sr25519
-from spare.gateway.trust import parse_trust_message
+from spare.gateway.stream import stream_origins
 from spare.net.btauth import BtAuth
 from spare.protocol.attest import AttestationBundle, NonceResponse
 from spare.protocol.common import RAO_PER_TAO, b64d
 from spare.protocol.status import NetworkStats
+from spare.protocol.trust import TrustInfo, parse_trust_message
 
 from .env import DEV, Env, EnvFactory, phone, standard_hosts, until
 
@@ -60,6 +62,28 @@ async def _status(client: httpx.AsyncClient, path: str, status: int) -> bool:
     return (await client.get(path)).status_code == status
 
 
+async def test_relay_tells_a_refusing_phone_from_a_lost_host(env: Env) -> None:
+    a, _b = await standard_hosts(env)
+    await env.chain.add_stake(env.netuid, env.validator, 10 * RAO_PER_TAO)
+    validator = signed(env, env.validator)
+    await until(lambda: _status(validator, "/v1/relay/bundles", 200), within=8)
+    body = {"device_pub": a.device_pubs[0], "validator_hotkey": env.validator.hotkey_ss58}
+
+    a.faults.refuse_nonces = True  # the host is connected, the phone answers without a signature
+    refused = await validator.post("/v1/relay/nonce", json={**body, "nonce": secrets.token_hex(32)})
+    assert refused.status_code == 502 and refused.json()["error"] == "device_refused"
+    assert "refused by test" in refused.json()["message"]
+
+    a.faults.refuse_nonces = False
+    signed_ok = await validator.post("/v1/relay/nonce", json={**body, "nonce": secrets.token_hex(32)})
+    assert signed_ok.status_code == 200
+
+    await a.drop()  # the host is gone from the hub: only now is the phone lost
+    await until(lambda: env.gw.hub.connection(a.hotkey) is None)
+    lost = await validator.post("/v1/relay/nonce", json={**body, "nonce": secrets.token_hex(32)})
+    assert lost.status_code == 410 and lost.json()["error"] == "device_lost"
+
+
 async def test_stats_trust_and_ops(env: Env) -> None:
     await standard_hosts(env)
     _key, client = await env.renter()
@@ -73,6 +97,7 @@ async def test_stats_trust_and_ops(env: Env) -> None:
 
     trust = (await env.client().get("/v1/trust")).json()
     keys = env.gw.keys
+    assert TrustInfo.model_validate(trust).owner_hotkey == keys.owner_hotkey == env.owner.hotkey_ss58
     assert parse_trust_message(trust["message"]) == (keys.gateway_key, keys.buyback_coldkey, 1)
     assert trust["owner_coldkey"] == env.owner.coldkey_ss58
     assert sr25519.verify(env.owner.coldkey_ss58, trust["message"].encode(), trust["signature"])
@@ -124,3 +149,32 @@ async def test_live_screen_stream(env: Env) -> None:
             await ws.send(json.dumps({"ticket": fresh}))
     await until(lambda: env.gw.streams.viewers(lid2) == 0)
     await client.delete(f"/v1/leases/{lid2}")
+
+
+async def test_live_screen_accepts_the_configured_website_origins(make_env: EnvFactory) -> None:
+    env = await make_env(settings_kwargs={"gateway_extra": {"allowed_origins": ["HTTP://localhost:3400/"]}})
+    await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+    url = f"ws://127.0.0.1:{env.port}/v1/leases/{lid}/stream"
+    assert env.settings.gateway.allowed_origins == ["http://localhost:3400"]
+    for origin in ("http://localhost:3400", env.url):  # the website's console, and the gateway's own origin
+        ticket = (await client.post(f"/v1/leases/{lid}/view-ticket")).json()["ticket"]
+        async with websockets.connect(url, origin=origin) as ws:
+            await ws.send(json.dumps({"ticket": ticket}))
+            assert isinstance(await asyncio.wait_for(ws.recv(), 5), bytes)
+    ticket = (await client.post(f"/v1/leases/{lid}/view-ticket")).json()["ticket"]
+    with pytest.raises(websockets.InvalidStatus):
+        async with websockets.connect(url, origin="http://localhost:3401") as ws:
+            await ws.send(json.dumps({"ticket": ticket}))
+    await client.delete(f"/v1/leases/{lid}")
+
+
+def test_stream_origins_and_their_validation() -> None:
+    assert stream_origins("https://gw.example:8443/base", ["https://spare.example/", "https://GW.example:8443"]) == [
+        "https://gw.example:8443", "https://spare.example"]
+    with pytest.raises(ValueError, match="allowed_origins"):
+        GatewayConfig(allowed_origins=["localhost:3400"])
+    with pytest.raises(ValueError, match="allowed_origins"):
+        GatewayConfig(allowed_origins=["http://localhost:3400/console"])

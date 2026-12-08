@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import sys
 import time
@@ -16,8 +17,23 @@ from pathlib import Path
 import httpx
 import pytest
 
-from scripts.devnet import Ports, read_env_file, write_env_file
+from scripts.bootstrap import TRUST_FILE, dev_settings, write_run_dir
+from scripts.devnet import (
+    BUYBACK_URI,
+    GATEWAY_KEY_URI,
+    MINERS,
+    OWNER,
+    PLANS,
+    VALIDATORS,
+    Identities,
+    Ports,
+    read_env_file,
+    write_env_file,
+)
 from scripts.local_stack import child_env, parse_args
+from spare.attestation.simca import SimCA
+from spare.chain.keys import dev_bundle, keypair_from_dev_uri
+from spare.config import Network, Profile, Settings
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -36,6 +52,43 @@ def test_env_files_round_trip_and_refuse_quotes(tmp_path: Path) -> None:
     assert read_env_file(tmp_path / "a.env") == env
     with pytest.raises(ValueError):
         write_env_file(tmp_path / "b.env", {"X": "it's"})
+
+
+def test_env_files_configure_every_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bootstrap's env files carry what used to be CLI flags: the sim root pin, the trust file, the website's
+    origins and the miners' probe links."""
+    monkeypatch.chdir(tmp_path)
+    for name in [n for n in os.environ if n.startswith("SPARE_")]:
+        monkeypatch.delenv(name)
+    plan = PLANS[Profile.TEST]
+    settings = dev_settings(Network.MOCK, "http://127.0.0.1:8790", plan)
+    owner = OWNER.bundle(settings)
+    ids = Identities(network=Network.MOCK, chain_endpoint="http://127.0.0.1:8790", netuid=2,
+                     owner_hotkey=owner.hotkey_ss58, owner_coldkey=owner.coldkey_ss58,
+                     gateway_key=keypair_from_dev_uri(GATEWAY_KEY_URI, settings).ss58_address,
+                     buyback_coldkey=dev_bundle(BUYBACK_URI, None, settings).coldkey_ss58,
+                     validators={r.name: r.bundle(settings).hotkey_ss58 for r in VALIDATORS},
+                     miners={r.name: r.bundle(settings).hotkey_ss58 for r in MINERS}, uids={})
+    ca = SimCA.from_seed(b"spare-devnet-env-test")
+    ports = Ports()
+    files = write_run_dir(tmp_path / "run", settings, ids, plan, ports, ca=ca)
+    gateway = Settings(_env_file=files["gateway"])  # type: ignore[call-arg]
+    assert (gateway.trust_anchors, gateway.status_list, gateway.sim_root_spki_sha256) == ("sim", "none",
+                                                                                         ca.root_spki_sha256)
+    trust_file = gateway.gateway.trust_file
+    assert trust_file == (tmp_path / "run" / TRUST_FILE).resolve() and trust_file.exists()
+    assert gateway.gateway.allowed_origins == ["http://localhost:3400", "http://127.0.0.1:3400"]
+    for i, role in enumerate(VALIDATORS, start=1):
+        validator = Settings(_env_file=files[role.name])  # type: ignore[call-arg]
+        assert validator.sim_root_spki_sha256 == ca.root_spki_sha256 and validator.trust_anchors == "sim"
+        assert validator.validator.effective_challenge_base_url == f"http://127.0.0.1:{ports.validator(i)}/c"
+    links = {ids.validators[r.name]: f"ws://127.0.0.1:{ports.validator(i)}" for i, r in enumerate(VALIDATORS, 1)}
+    for role in MINERS:
+        miner = Settings(_env_file=files[role.name])  # type: ignore[call-arg]
+        assert miner.miner.validators == links and miner.miner.discover_validators
+        timing = miner.timing
+        assert (timing.ledger_grace_s, timing.commit_deadline_s, timing.attest_period_blocks) == (0.5, 1.4, 200)
+    assert all("SPARE_VALIDATOR__TRUST_ANCHORS" not in path.read_text() for path in files.values())
 
 
 def test_children_never_inherit_spare_settings(monkeypatch: pytest.MonkeyPatch) -> None:

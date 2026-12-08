@@ -11,7 +11,9 @@ refuses anything that is not a local dev chain). Steps, all idempotent:
 4. register two validators with stake (and wait for their permits) and three miners;
 5. write ``<run>/identities.json`` (public SS58 facts), ``<run>/trust.json`` (the owner coldkey's signed trust
    message), ``<run>/simca`` (the shared simulation CA, also copied into each miner's state) and
-   ``<run>/env/<process>.env``.
+   ``<run>/env/<process>.env`` (``SPARE_TRUST_ANCHORS``, ``SPARE_STATUS_LIST`` and ``SPARE_SIM_ROOT_SPKI_SHA256``
+   for every process; ``SPARE_GATEWAY__TRUST_FILE`` and ``SPARE_GATEWAY__ALLOWED_ORIGINS`` for the gateway;
+   ``SPARE_MINER__VALIDATORS`` for the miners).
 
 Usage::
 
@@ -59,8 +61,8 @@ from spare.chain import AdminError, ChainAdapter, ChainAdmin, ChainError, admin_
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri  # noqa: E402
 from spare.config import Network, Profile, Settings, load_settings  # noqa: E402
 from spare.crypto import sr25519  # noqa: E402
-from spare.gateway.trust import trust_message  # noqa: E402
 from spare.protocol.common import RAO_PER_TAO  # noqa: E402
+from spare.protocol.trust import trust_message  # noqa: E402
 
 log = logging.getLogger("spare.bootstrap")
 
@@ -187,27 +189,35 @@ def miner_state_dir(data_dir: Path, index: int) -> Path:
 
 def write_run_dir(run_dir: Path, settings: Settings, ids: Identities, plan: ProfilePlan, ports: Ports, *,
                   rails: tuple[str, ...] = ("fake", "gamma"), ca: SimCA | None = None) -> dict[str, Path]:
-    """Write identities, the trust statement, the shared sim CA and one env file per process."""
+    """Write identities, the trust statement, the shared sim CA and one env file per process.
+
+    The env files carry everything a process needs (no CLI flags): the sim root pin and trust anchors for all, the
+    trust file and the website's origins for the gateway, the validators' probe links for the miners.
+    """
     run_dir.mkdir(parents=True, exist_ok=True)
     data_dir = (run_dir / DATA_DIR).resolve()
     env_dir = run_dir / ENV_DIR
     env_dir.mkdir(exist_ok=True)
     (run_dir / IDENTITIES_FILE).write_text(ids.to_json() + "\n", encoding="utf-8")
-    (run_dir / TRUST_FILE).write_text(json.dumps(signed_trust(settings, ids), indent=2) + "\n", encoding="utf-8")
+    trust_file = (run_dir / TRUST_FILE).resolve()
+    trust_file.write_text(json.dumps(signed_trust(settings, ids), indent=2) + "\n", encoding="utf-8")
     ca = ca or SimCA.load_or_create(run_dir / SIMCA_DIR)
     if not (run_dir / SIMCA_DIR).exists():
         ca.save(run_dir / SIMCA_DIR)
+    pin = ca.root_spki_sha256
     files: dict[str, Path] = {}
     files["gateway"] = env_dir / "gateway.env"
-    write_env_file(files["gateway"], gateway_env(ids, plan, data_dir=data_dir, ports=ports, rails=rails))
+    write_env_file(files["gateway"], gateway_env(ids, plan, data_dir=data_dir, ports=ports, sim_root_spki_sha256=pin,
+                                                 trust_file=trust_file, rails=rails))
     for i, role in enumerate(VALIDATORS, start=1):
         files[role.name] = env_dir / f"{role.name}.env"
-        write_env_file(files[role.name], validator_env(ids, plan, role, i, data_dir=data_dir, ports=ports))
+        write_env_file(files[role.name], validator_env(ids, plan, role, i, data_dir=data_dir, ports=ports,
+                                                       sim_root_spki_sha256=pin))
     phones = fleet()
     for i, role in enumerate(MINERS, start=1):
         files[role.name] = env_dir / f"{role.name}.env"
         write_env_file(files[role.name], miner_env(ids, plan, role, i, phones[role.name], data_dir=data_dir,
-                                                   ports=ports))
+                                                   ports=ports, sim_root_spki_sha256=pin))
         target = miner_state_dir(data_dir, i) / "phones" / SIMCA_DIR
         if not target.exists():
             shutil.copytree(run_dir / SIMCA_DIR, target)
@@ -218,7 +228,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="bootstrap", description="Bootstrap the Spare dev chain and run dir.")
     parser.add_argument("--network", choices=["mock", "local"], default="mock")
     parser.add_argument("--endpoint", help="chain endpoint (default: fakechain URL or ws://127.0.0.1:9944)")
-    parser.add_argument("--profile", choices=["test", "demo"], default="demo")
+    parser.add_argument("--profile", choices=[p.value for p in PLANS], default=Profile.DEMO.value,
+                        help="timing plan of the dev network (scripts/devnet.py PLANS)")
     parser.add_argument("--run-dir", type=Path, default=Path(".spare-data/run"))
     parser.add_argument("--no-gamma", action="store_true", help="leave the gamma rail off the gateway")
     return parser.parse_args(argv)

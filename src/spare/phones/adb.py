@@ -314,13 +314,15 @@ class AdbPhone:
             raise AdbPhoneError(f"phone reports an unsupported spec: {exc.errors()[0]['msg']}") from exc
 
     async def capabilities(self) -> PhoneCapabilities:
-        """Device-owner, ID-attestation and StrongBox flags from the agent's hello."""
+        """Device-owner, ID-attestation and StrongBox flags from the agent's hello, plus its user-model flags
+        (``headless_system_user``, ``multi_user``) in ``extra``."""
         hello = await self._hello_info()
         return PhoneCapabilities(
             device_owner=hello.device_owner,
             id_attestation=hello.id_attestation,
             strongbox=hello.strongbox,
-            extra={"agent_version": hello.agent_version, "sdk_int": str(hello.sdk_int)},
+            extra={"agent_version": hello.agent_version, "sdk_int": str(hello.sdk_int),
+                   "headless_system_user": _flag(hello.headless_system_user), "multi_user": _flag(hello.multi_user)},
         )
 
     async def health(self) -> PhoneHealth:
@@ -399,6 +401,22 @@ class AdbPhone:
         self._session = None
         log.info("%s session ended", self._label, extra={"event": "session_ended", "lease_id": lease_id})
         return receipt
+
+    async def resume_session(self, lease_id: str) -> bool:
+        """Adopt the session ``lease_id`` that is still open on the phone after a host restart: the agent's status
+        must report it open on the boot this transport is connected to, with its throwaway user (a secondary user)
+        in the foreground. Returns False otherwise; nothing changes on the phone either way."""
+        agent = await self._agent()
+        connected_boot = self._boot_id
+        status = await agent.status(timeout_s=self._timeouts.status_s)
+        self._on_boot_id(status.boot_id)
+        if status.open_lease_id != lease_id or status.current_user <= 0 or status.boot_id != connected_boot:
+            return False
+        self._session = _Session(lease_id=lease_id, user_id=status.current_user, boot_id=status.boot_id)
+        self._tree = None
+        log.info("%s resumed a running session", self._label, extra={"event": "session_resumed",
+                                                                    "lease_id": lease_id})
+        return True
 
     # ------------------------------------------------------------------ actions
 
@@ -715,4 +733,9 @@ def _elapsed_ms(started: float) -> int:
 def _failure(action: ActionType, started: float, code: ActionError, message: str) -> ActionResult:
     return ActionResult(ok=False, action=action, latency_ms=_elapsed_ms(started), error_code=code,
                         error=message[:MAX_ERROR_CHARS])
+
+
+def _flag(value: bool) -> str:
+    """A boolean for ``PhoneCapabilities.extra``."""
+    return "true" if value else "false"
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from spare.attestation.status import StatusListClient
 from spare.config import SimPhoneSpec
-from spare.protocol.attest import AttestationBundle
+from spare.protocol.attest import AttestationBundle, anchor_block
 from spare.protocol.common import b64e
 from spare.protocol.status import RejectReason
 from spare.scoring.dedupe import dedupe
@@ -97,7 +97,7 @@ async def test_anchor_and_freshness_rules(world: World, service: ValidatorServic
     miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=6), SimPhoneSpec(index=1, seed=7)])
     period = await world.current_attest_period()
     await world.enter_attest_period(period)
-    wrong_hash = await world.chain.block_hash(period * world.apb + 1)
+    wrong_hash = await world.chain.block_hash(anchor_block(period, world.apb) + 1)
     identity = await miner.phones[0].identity_chain(miner.hotkey)
     proof = await miner.phones[0].serial_attestation(wrong_hash, miner.hotkey)
     honest = await make_bundle(world, miner, miner.phones[0], period)

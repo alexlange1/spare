@@ -5,6 +5,7 @@ It satisfies the duck-typed ``bt.KeyedWallet`` shape (``coldkey``, ``coldkeypub`
 
 Dev URIs such as ``//Alice`` or ``//Spare/Miner/1`` are accepted only on dev networks (mock, local).
 Any coldkey in ``Settings.forbidden_coldkey_set()`` is refused. Nothing here ever prints a mnemonic.
+Components load their keys from a :class:`~spare.config.KeySpec` with :func:`bundle_from_spec`.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..config import Settings
+from ..config import KeySpec, Settings
 
 
 class KeyPolicyError(RuntimeError):
@@ -74,6 +75,30 @@ def wallet_bundle(name: str, hotkey: str, path: str | None, settings: Settings, 
         coldkeypub=cold_pub,
         hotkey=wallet.hotkey,
     )
+    check_not_forbidden(bundle, settings)
+    return bundle
+
+
+def bundle_from_spec(spec: KeySpec, settings: Settings, *, need_coldkey: bool = False) -> KeyBundle:
+    """The key bundle a :class:`~spare.config.KeySpec` names.
+
+    * ``dev_uri`` (mock and local networks only): one dev keypair serves as hotkey and coldkey (:func:`dev_bundle`);
+    * ``wallet``: an on-disk bittensor wallet with hotkey ``spec.hotkey`` (default ``"default"``) under
+      ``spec.path`` (:func:`wallet_bundle`).
+
+    The coldkey's private key is kept only with ``need_coldkey`` (a wallet's coldkey is then unlocked); otherwise
+    the bundle carries just the public coldkey. Every bundle is checked against the forbidden coldkeys.
+
+    Raises:
+        KeyPolicyError: a dev URI off dev networks, or a forbidden coldkey.
+    """
+    if spec.dev_uri is not None:
+        full = dev_bundle(spec.dev_uri, spec.dev_uri, settings)
+        bundle = full if need_coldkey else KeyBundle(coldkey=None, coldkeypub=full.coldkeypub, hotkey=full.hotkey)
+    elif spec.wallet is not None:
+        bundle = wallet_bundle(spec.wallet, spec.hotkey or "default", spec.path, settings, need_coldkey=need_coldkey)
+    else:  # KeySpec's validator guarantees exactly one source
+        raise KeyPolicyError("the key spec names neither a dev URI nor a wallet")
     check_not_forbidden(bundle, settings)
     return bundle
 

@@ -1,9 +1,13 @@
-"""Renter-facing REST request and response bodies (docs/ARCHITECTURE.md §7).
+"""Renter-facing REST request and response bodies (docs/ARCHITECTURE.md §7), and the MCP tool results.
 
 Errors always use :class:`ErrorBody` with the HTTP status from :data:`ERROR_STATUS`.
 The live screen ``WS /v1/leases/{lease_id}/stream`` expects ``{"ticket": "<hex>"}`` as its first text
 message, then sends binary JPEG frames (the hub's SPF1 header stripped) and JSON text events
 ``{"event": "ended", "reason": ...}``.
+
+Gamma rail: a renter links a hotkey to its account by signing (sr25519, UTF-8) the challenge
+``spare-link:v1:<account_id>:<nonce>:<expires_ms>`` from ``POST /v1/rails/gamma/challenge`` (:class:`GammaChallenge`)
+and sending it to ``POST /v1/rails/gamma/link`` (:class:`GammaLinkRequest` -> :class:`GammaLink`).
 """
 
 from __future__ import annotations
@@ -12,7 +16,8 @@ from enum import Enum
 
 from pydantic import Field
 
-from .common import Hex64, WireModel
+from .common import SS58, Hex64, SigHex, WireModel
+from .devices import Offer
 from .leases import Lease
 from .ledger import LedgerLeaf, Rail
 from .receipts import Receipt
@@ -47,7 +52,8 @@ class ErrorCode(str, Enum):
     LEASE_NOT_FOUND = "lease_not_found"
     LEASE_NOT_ACTIVE = "lease_not_active"
     RATE_LIMITED = "rate_limited"
-    DEVICE_LOST = "device_lost"
+    DEVICE_LOST = "device_lost"  # the phone (or its host) is not connected
+    DEVICE_REFUSED = "device_refused"  # the phone was reached but refused or failed to sign
     ACTION_TIMEOUT = "action_timeout"
     INVALID_REQUEST = "invalid_request"
     RAIL_DISABLED = "rail_disabled"
@@ -63,6 +69,7 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.LEASE_NOT_ACTIVE: 409,
     ErrorCode.RATE_LIMITED: 429,
     ErrorCode.DEVICE_LOST: 410,
+    ErrorCode.DEVICE_REFUSED: 502,
     ErrorCode.ACTION_TIMEOUT: 504,
     ErrorCode.INVALID_REQUEST: 422,
     ErrorCode.RAIL_DISABLED: 400,
@@ -119,3 +126,53 @@ class LeaseClosed(WireModel):
     lease: Lease
     leaf: LedgerLeaf | None = Field(default=None, description="None only if the lease never started")
     receipts: list[Receipt] = Field(default_factory=list)
+
+
+# ---- gamma rail: hotkey linking ----------------------------------------------------------------
+
+LINK_PREFIX = "spare-link:v1"
+
+
+def link_message(account_id: str, nonce: str, expires_ms: int) -> str:
+    """The challenge a renter signs with the hotkey it links (``spare-link:v1:<account>:<nonce>:<expires_ms>``)."""
+    return f"{LINK_PREFIX}:{account_id}:{nonce}:{expires_ms}"
+
+
+class GammaChallenge(WireModel):
+    """``POST /v1/rails/gamma/challenge``: sign ``challenge`` (UTF-8 bytes) with the hotkey to link."""
+
+    challenge: str = Field(description="spare-link:v1:<account_id>:<nonce>:<expires_ms>")
+    expires_ms: int
+
+
+class GammaLinkRequest(WireModel):
+    """``POST /v1/rails/gamma/link``: the challenge signed by the hotkey to link."""
+
+    hotkey: SS58
+    challenge: str = Field(max_length=200)
+    signature: SigHex = Field(description="sr25519 signature over the challenge, hex")
+
+
+class GammaLink(WireModel):
+    """A hotkey linked to the account: its gamma spends at ``service_hotkey`` on ``netuid`` are credited."""
+
+    hotkey: SS58
+    linked_ms: int
+    service_hotkey: SS58
+    netuid: int
+
+
+# ---- MCP tool results (structured content) ----------------------------------------------------
+
+
+class DeviceList(WireModel):
+    """Result of the MCP tool ``list_devices``."""
+
+    devices: list[Offer]
+
+
+class LeaseResult(WireModel):
+    """Result of the MCP tools ``rent_device`` and ``extend_lease``: the lease and a cost footer."""
+
+    lease: Lease
+    footer: str

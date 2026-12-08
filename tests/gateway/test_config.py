@@ -11,8 +11,9 @@ from spare.attestation.simca import SimCA
 from spare.config import GatewayConfig, KeySpec, Network, Profile, Settings
 from spare.gateway.keys import GatewayConfigError, load_keys, load_pepper
 from spare.gateway.main import build_settings, main, parse_args, sim_root, split_listen
-from spare.gateway.trust import build_trust, parse_trust_message, trust_message
+from spare.gateway.trust import build_trust
 from spare.protocol.ledger import Rail
+from spare.protocol.trust import parse_trust_message, trust_message
 
 DEV_KEYS = GatewayConfig(owner=KeySpec(dev_uri="//Spare/Owner"), signing_key=KeySpec(dev_uri="//Spare/GatewayKey"),
                          buyback=KeySpec(dev_uri="//Spare/Buyback"))
@@ -20,19 +21,45 @@ DEV_KEYS = GatewayConfig(owner=KeySpec(dev_uri="//Spare/Owner"), signing_key=Key
 
 def test_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)  # no stray .env
+    for name in ("SPARE_SIM_ROOT_SPKI_SHA256", "SPARE_GATEWAY__TRUST_FILE", "SPARE_PROFILE", "SPARE_NETWORK"):
+        monkeypatch.delenv(name, raising=False)
     args = parse_args(["--profile", "test", "--network", "mock", "--listen", "0.0.0.0:9123"])
     settings = build_settings(args)
     assert settings.profile is Profile.TEST and settings.network is Network.MOCK
-    assert settings.gateway.listen == "0.0.0.0:9123"
+    assert settings.gateway.listen == "0.0.0.0:9123" and settings.sim_root_spki_sha256 is None
     assert split_listen("[::1]:8710") == ("::1", 8710)
     with pytest.raises(ValueError):
         split_listen("localhost")
     ca = SimCA.from_seed(b"cli-test-seed")
     ca.save(tmp_path / "simca")
     assert sim_root(parse_args(["--sim-ca-dir", str(tmp_path / "simca")])) == ca.root_spki_sha256
-    assert sim_root(parse_args(["--sim-root-spki", "ab" * 32])) == "ab" * 32
+    assert sim_root(parse_args(["--sim-root-spki", "AB" * 32])) == "ab" * 32
+    assert sim_root(parse_args([])) is None  # the pin then comes from SPARE_SIM_ROOT_SPKI_SHA256
     # Off dev networks the default fake rail is refused before anything starts.
     assert main(["--network", "test"]) == 2
+    # testnet runs the testnet profile (by default) or prod; never demo or test
+    assert main(["--network", "test", "--profile", "demo"]) == 2
+    assert parse_args(["--profile", "testnet"]).profile == "testnet"
+
+
+def test_cli_and_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    ca = SimCA.from_seed(b"cli-test-seed")
+    ca.save(tmp_path / "simca")
+    env_pin = SimCA.from_seed(b"env-pin-seed").root_spki_sha256
+    monkeypatch.setenv("SPARE_NETWORK", "mock")
+    monkeypatch.setenv("SPARE_SIM_ROOT_SPKI_SHA256", env_pin)
+    monkeypatch.setenv("SPARE_GATEWAY__TRUST_FILE", str(tmp_path / "env-trust.json"))
+    monkeypatch.setenv("SPARE_GATEWAY__ALLOWED_ORIGINS", '["http://localhost:3400","http://127.0.0.1:3400"]')
+    from_env = build_settings(parse_args([]))
+    assert from_env.sim_root_spki_sha256 == env_pin and from_env.profile is Profile.DEMO
+    assert from_env.gateway.trust_file == tmp_path / "env-trust.json"
+    assert from_env.gateway.allowed_origins == ["http://localhost:3400", "http://127.0.0.1:3400"]
+    cli = build_settings(parse_args(["--sim-ca-dir", str(tmp_path / "simca"), "--trust-file", "cli-trust.json"]))
+    assert cli.sim_root_spki_sha256 == ca.root_spki_sha256 and cli.gateway.trust_file == Path("cli-trust.json")
+    assert cli.gateway.allowed_origins == from_env.gateway.allowed_origins
+    with pytest.raises(ValueError, match="sim_root_spki_sha256"):  # a pin is a dev feature
+        build_settings(parse_args(["--network", "test", "--profile", "testnet"]))
 
 
 def test_trust_file_off_dev_networks(tmp_path: Path) -> None:

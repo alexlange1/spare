@@ -24,8 +24,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import Field, TypeAdapter, ValidationError
 from starlette.applications import Starlette
 
-from ..protocol.common import LEASE_ID_PATTERN, WireModel
-from ..protocol.devices import Offer
+from ..protocol.common import LEASE_ID_PATTERN
 from ..protocol.leases import (
     Action,
     ActionResult,
@@ -36,7 +35,7 @@ from ..protocol.leases import (
     LeaseStatus,
     SwipeDirection,
 )
-from ..protocol.renter import MCP_DEVICE_TOOLS, Balance, ErrorCode, LeaseClosed
+from ..protocol.renter import MCP_DEVICE_TOOLS, Balance, DeviceList, ErrorCode, LeaseClosed, LeaseResult
 from .auth import Account, ApiKeyVerifier
 from .context import Gateway
 from .errors import ApiError
@@ -56,16 +55,6 @@ INSTRUCTIONS = (
     "Coordinates are screen pixels; screenshot explains how to convert image pixels. Release the phone with "
     "release_device as soon as you are done."
 )
-
-
-class DeviceList(WireModel):
-    devices: list[Offer]
-
-
-class LeaseResult(WireModel):
-    lease: Lease
-    footer: str
-
 
 DEVICE_TOOL_ACTIONS = {name: ActionType(value) for name, value in MCP_DEVICE_TOOLS.items()}
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -310,4 +299,4 @@ def _device_tools(server: MCPServer, gw: Gateway) -> None:
         return _result(gw, lease_id, await _run(gw, lease_id, t.INSTALL_APK, url=url))
 
 
-__all__ = ["DEVICE_TOOL_ACTIONS", "DeviceList", "LeaseResult", "build_mcp", "mcp_http_app"]
+__all__ = ["DEVICE_TOOL_ACTIONS", "build_mcp", "mcp_http_app"]

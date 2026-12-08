@@ -96,6 +96,7 @@ async def test_hello_parses_device_facts(client: AgentClient) -> None:
     assert hello.os_patch_level == 202611
     assert hello.screen.width == 1080 and hello.screen.density_dpi == 420
     assert hello.device_owner and hello.strongbox and hello.boot_id == "boot-1"
+    assert hello.headless_system_user is False and hello.multi_user is True
 
 
 async def test_identity_and_enroll(client: AgentClient, agent: FakeAgent) -> None:
@@ -363,6 +364,8 @@ BAD_RESULTS: list[tuple[str, dict[str, Any]]] = [
     ("session_start", {"user_id": 10, "receipt": make_receipt(LEASE_ID, ReceiptKind.START, 3)}),
     ("session_start", {"user_id": 0, "receipt": make_receipt(LEASE_ID, ReceiptKind.START, 0)}),
     ("hello", {"screen": {"width": 0, "height": 1, "density_dpi": 1}}),
+    ("hello", {k: v for k, v in FakeAgent().handle_hello({}).items() if k != "multi_user"}),
+    ("hello", {**FakeAgent().handle_hello({}), "headless_system_user": "false"}),
 ]
 
 CALLS: dict[str, Callable[[AgentClient], Awaitable[Any]]] = {

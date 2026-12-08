@@ -38,6 +38,7 @@ from spare.protocol.leases import (
 from spare.protocol.ledger import AllocMode, LedgerLeaf, PeriodFile, Rail, commitment_payload
 from spare.protocol.receipts import Receipt
 from spare.protocol.renter import (
+    ERROR_STATUS,
     AccountCreated,
     Balance,
     ErrorBody,
@@ -114,6 +115,7 @@ class StubGateway:
         self.extra_leaves: dict[int, list[LedgerLeaf]] = {}
         self.extra_candidates: dict[str, list[str]] = {}
         self.relay_up = True
+        self.relay_answer: ErrorCode | None = None  # answer every relayed nonce with this error (as the gateway would)
         self.trust_signer: KeyBundle | None = None
         self.head_hash_override: dict[int, str] = {}
         self.app = self._build_app()
@@ -266,6 +268,8 @@ class StubGateway:
             await gw._relay_auth(request)
             if not gw.relay_up:
                 raise ApiFailure(ErrorCode.INTERNAL, 503)
+            if gw.relay_answer is not None:
+                raise ApiFailure(gw.relay_answer, ERROR_STATUS[gw.relay_answer], "scripted relay answer")
             body = NonceRequest.model_validate_json(await request.body())
             phone = gw.phones.get(body.device_pub)
             if phone is None:

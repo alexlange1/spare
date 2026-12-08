@@ -11,9 +11,9 @@ transaction (:class:`~spare.miner.store.MinerStore`) before they are sent, so a 
 socket loses nothing: the hub client drains the outbox and deletes entries once the gateway has them.
 
 On restart (:meth:`SessionManager.restore`) a lease whose phone still runs its session on the same boot is
-resumed when the transport can adopt a running session (an optional ``resume_session(lease_id) -> bool``);
-otherwise the host ends it cleanly with the phone's END receipt (``HOST_ERROR``). A lease whose phone rebooted
-or vanished meanwhile ends ``DEVICE_LOST`` without an END receipt.
+resumed when the transport adopts it (``PhoneTransport.resume_session(lease_id)``); otherwise the host ends it
+cleanly with the phone's END receipt (``HOST_ERROR``). A lease whose phone rebooted or vanished meanwhile ends
+``DEVICE_LOST`` without an END receipt.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -204,11 +203,8 @@ class SessionManager:
 
     @staticmethod
     async def _adopt(phone: ManagedPhone, lease_id: str) -> bool:
-        resume: Callable[[str], Awaitable[bool]] | None = getattr(phone.transport, "resume_session", None)
-        if resume is None:
-            return False
         try:
-            return bool(await resume(lease_id))
+            return bool(await phone.transport.resume_session(lease_id))
         except (PhoneError, AgentClientError, OSError) as exc:
             log.warning("could not resume a session: %s", type(exc).__name__, extra={"lease_id": lease_id})
             return False

@@ -22,7 +22,7 @@ from spare.chain.keys import KeyBundle, dev_bundle, keypair_from_dev_uri
 from spare.config import Network, Profile, Settings, SimPhoneSpec, ValidatorConfig
 from spare.net.btauth import websocket_headers
 from spare.phones.sim import SimPhone, SimPhoneTimeouts, build_sim_phones
-from spare.protocol.attest import AttestationBundle, device_pub_from_spki
+from spare.protocol.attest import AttestationBundle, anchor_block, device_pub_from_spki
 from spare.protocol.common import RAO_PER_TAO, b64e
 from spare.protocol.devices import DeviceAnnouncement, DeviceStatus, HostInfo
 from spare.protocol.hub import BundlePush, Hello, NonceSigned, ProbeWelcome, SignNonce
@@ -129,7 +129,7 @@ class World:
 
     async def enter_attest_period(self, period: int) -> None:
         """Mine until ``period``'s anchor block is finalized (finality lag 2)."""
-        await self.mine_to(period * self.apb + 3)
+        await self.mine_to(anchor_block(period, self.apb) + 3)
 
     async def current_attest_period(self) -> int:
         return await self.chain.current_block() // self.apb
@@ -171,9 +171,10 @@ async def build_world(tmp: Path, *, timing: dict[str, float] | None = None) -> W
     settings = Settings(
         network=Network.MOCK, profile=Profile.TEST, netuid=netuid, timing_overrides=overrides,
         owner_hotkey=owner.hotkey_ss58, gateway_key=gateway_signer.ss58_address, buyback_coldkey=buyback.coldkey_ss58,
-        gateway_url="http://gateway.test", data_dir=tmp / "data", instance="test",
-        validator=ValidatorConfig(trust_anchors="sim", status_list="none", challenge_base_url="https://spare.test/c",
-                                  listen="127.0.0.1:0", public_url="http://127.0.0.1:18720"))
+        gateway_url="http://gateway.test", data_dir=tmp / "data", instance="test", trust_anchors="sim",
+        status_list="none", sim_root_spki_sha256=SIM_CA.root_spki_sha256,
+        validator=ValidatorConfig(challenge_base_url="https://spare.test/c", listen="127.0.0.1:0",
+                                  public_url="http://127.0.0.1:18720"))
     t = settings.timing
     gateway = StubGateway(chain=chain, netuid=netuid, owner=owner, gateway_signer=gateway_signer,
                           buyback_coldkey=buyback.coldkey_ss58, clock=clock, period_ms=t.ledger_period_ms,
@@ -183,10 +184,9 @@ async def build_world(tmp: Path, *, timing: dict[str, float] | None = None) -> W
 
 
 def validator_service(world: World, state_dir: Path, **options: object) -> ValidatorService:
-    defaults: dict[str, object] = dict(
-        chain=world.chain, signer=world.validator, sim_root_spki_sha256=SIM_CA.root_spki_sha256,
-        gateway_transport=httpx.ASGITransport(app=world.gateway.app), state_dir=state_dir, serve_http=False,
-        clock_ms=world.clock)
+    defaults: dict[str, object] = dict(  # the sim root pin comes from world.settings
+        chain=world.chain, signer=world.validator, gateway_transport=httpx.ASGITransport(app=world.gateway.app),
+        state_dir=state_dir, serve_http=False, clock_ms=world.clock)
     defaults.update(options)
     return ValidatorService(world.settings, ServiceOptions(**defaults))  # type: ignore[arg-type]
 
@@ -195,7 +195,7 @@ def validator_service(world: World, state_dir: Path, **options: object) -> Valid
 
 
 async def make_bundle(world: World, miner: Miner, phone: SimPhone, period: int) -> AttestationBundle:
-    anchor = period * world.apb
+    anchor = anchor_block(period, world.apb)
     anchor_hash = await world.chain.block_hash(anchor)
     identity = await phone.identity_chain(miner.hotkey)
     proof = await phone.serial_attestation(anchor_hash, miner.hotkey)

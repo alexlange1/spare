@@ -9,7 +9,6 @@ from spare.chain.fake import FakeChain, wall_clock_ms
 from spare.config import SimPhoneSpec
 from spare.miner.host import MinerHost
 from spare.phones.sim import SimAgent, SimPhone
-from spare.phones.sim.phone import _Session
 from spare.protocol.common import new_lease_id, new_nonce_hex
 from spare.protocol.hub import ActionCommand, ActionDone, LeaseEnded, LeaseReady, LeaseStart, LeaseStop, ReceiptPush
 from spare.protocol.leases import EndReason, TapAction
@@ -20,16 +19,11 @@ from .helpers import SIM_CA, FakeGateway, make_host, outbox_empty, sim_phones, u
 Net = tuple[FakeChain, int]
 
 
-class ResumableSimPhone(SimPhone):
-    """A SimPhone that can adopt a session still running on the phone (the optional transport extension)."""
+class NonResumingSimPhone(SimPhone):
+    """A SimPhone whose transport cannot adopt a session that survived a host restart."""
 
     async def resume_session(self, lease_id: str) -> bool:
-        health = await self.health()
-        if health.open_lease_id != lease_id:
-            return False
-        status = await self._status()
-        self._session = _Session(lease_id=lease_id, user_id=status.current_user, boot_id=status.boot_id)
-        return True
+        return False
 
 
 def first_pub(host: MinerHost) -> str:
@@ -138,8 +132,10 @@ async def test_restart_keeps_identity(tmp_path: Path, net: Net, gateway: FakeGat
         await host.stop()
 
 
-async def test_restart_ends_running_lease_with_end_receipt(tmp_path: Path, net: Net, gateway: FakeGateway) -> None:
-    phones = sim_phones(tmp_path / "phones", 1)
+async def test_restart_ends_a_lease_it_cannot_adopt_with_end_receipt(tmp_path: Path, net: Net,
+                                                                     gateway: FakeGateway) -> None:
+    agent = SimAgent(SimPhoneSpec(index=0, seed=7, action_latency_ms=5), SIM_CA, state_dir=tmp_path / "p0")
+    phones = [NonResumingSimPhone(agent)]
     host = await start_host(tmp_path, net, gateway, phones)
     start = await gateway.start_lease(first_pub(host))
     await gateway.wait_for(ReceiptPush, lambda m: m.lease_id == start.lease_id, count=2)
@@ -160,7 +156,7 @@ async def test_restart_ends_running_lease_with_end_receipt(tmp_path: Path, net: 
 
 async def test_restart_resumes_an_adoptable_session(tmp_path: Path, net: Net, gateway: FakeGateway) -> None:
     agent = SimAgent(SimPhoneSpec(index=0, seed=3, action_latency_ms=5), SIM_CA, state_dir=tmp_path / "p0")
-    phone = ResumableSimPhone(agent)
+    phone = SimPhone(agent)  # SimPhone.resume_session adopts the session the agent still runs
     host = await start_host(tmp_path, net, gateway, [phone])
     start = await gateway.start_lease(first_pub(host))
     await gateway.wait_for(ReceiptPush, lambda m: m.lease_id == start.lease_id, count=2)

@@ -13,11 +13,22 @@ from fastapi.responses import Response
 from ..protocol.common import CountryCode, Slug, b64d
 from ..protocol.devices import Offer
 from ..protocol.leases import Action, ActionResult, Lease, LeaseCreate, LeaseExtend
-from ..protocol.renter import AccountCreated, Balance, ErrorCode, LeaseClosed, Topup, TopupCreate, ViewTicket
+from ..protocol.renter import (
+    AccountCreated,
+    Balance,
+    ErrorCode,
+    GammaChallenge,
+    GammaLink,
+    GammaLinkRequest,
+    LeaseClosed,
+    Topup,
+    TopupCreate,
+    ViewTicket,
+)
 from .auth import Account
 from .context import Gateway
 from .errors import ApiError
-from .rails import GammaChallenge, GammaLink, GammaLinkRequest, load_topup
+from .rails import load_topup
 from .registry import DeviceFilter
 from .util import TokenBucket
 

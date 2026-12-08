@@ -161,7 +161,7 @@ class Stack:
     async def start_miner(self, name: str) -> MinerHost:
         settings = self.settings_for(name)
         signer = load_signer(settings.miner.key, settings)
-        options = host_options(settings, signer, static_validators={}, discover=True)
+        options = host_options(settings, signer)  # static probe links from SPARE_MINER__VALIDATORS, plus discovery
         options = dataclasses.replace(options, backoff_base_s=0.1, backoff_cap_s=0.5, probe_refresh_s=1.0,
                                       health_interval_s=0.5)
         host = MinerHost(options, self.chain, build_transports(settings, options.state_dir))
@@ -200,16 +200,17 @@ async def build_stack(tmp: Path, *, profile: Profile = Profile.TEST,
     ca = SimCA.from_seed(CA_SEED)
     run_dir = tmp / "run"
     env_files = write_run_dir(run_dir, settings, ids, plan, ports, ca=ca)
+    # Every process is configured by its env file alone: the sim root pin, the trust file and the probe links.
     gateway_settings = Settings(_env_file=env_files["gateway"])  # type: ignore[call-arg]
-    gateway = ServedGateway(gateway_settings, chain, {"sim_root_spki_sha256": ca.root_spki_sha256,
-                                                      "trust_file": run_dir / TRUST_FILE}, ports.gateway)
+    assert gateway_settings.sim_root_spki_sha256 == ca.root_spki_sha256
+    assert gateway_settings.gateway.trust_file == (run_dir / TRUST_FILE).resolve()
+    gateway = ServedGateway(gateway_settings, chain, {}, ports.gateway)
     stack = Stack(tmp, chain, ids, plan, ports, env_files, ca, gateway)
     assert SimCA.load(run_dir / SIMCA_DIR).root_spki_sha256 == ca.root_spki_sha256
     await gateway.start()
     for role in VALIDATORS:
         vs = stack.settings_for(role.name)
-        service = ValidatorService(vs, ServiceOptions(chain=chain, signer=signer_from_settings(vs),
-                                                      sim_root_spki_sha256=ca.root_spki_sha256, serve_http=True))
+        service = ValidatorService(vs, ServiceOptions(chain=chain, signer=signer_from_settings(vs), serve_http=True))
         validator = RunningValidator(service)
         await validator.start()
         stack.validators.append(validator)

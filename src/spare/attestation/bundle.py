@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from ..config import Settings
 from ..protocol.attest import (
     AttestationBundle,
+    anchor_block,
     bundle_preimage,
     device_id_from_attestation,
     device_pub_from_spki,
@@ -278,8 +279,8 @@ def verify_identity_chain(identity_chain: Sequence[bytes], *, miner_hotkey: str,
 def _anchor_findings(bundle: AttestationBundle, anchor: AnchorBlock, current_period: int,
                      attest_period_blocks: int) -> list[Violation]:
     out: list[Violation] = []
-    if bundle.anchor_block != bundle.attest_period * attest_period_blocks:
-        out.append(Violation(Rule.ANCHOR, "anchor block is not the attestation period's first block"))
+    if bundle.anchor_block != anchor_block(bundle.attest_period, attest_period_blocks):
+        out.append(Violation(Rule.ANCHOR, "anchor block is not the attestation period's anchor block"))
     if anchor.number != bundle.anchor_block:
         out.append(Violation(Rule.ANCHOR, "anchor read is for another block"))
     if anchor.block_hash.lower().removeprefix("0x") != bundle.anchor_block_hash:

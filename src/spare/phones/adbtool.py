@@ -17,14 +17,17 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+from .transport import PhoneError
+
 log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S = 15.0
 _GONE_MARKERS = ("not found", "device offline", "no devices/emulators found", "unauthorized", "device still")
 
 
-class AdbError(RuntimeError):
-    """An adb invocation failed (non-zero exit, or output that signals failure)."""
+class AdbError(PhoneError):
+    """An adb invocation failed (non-zero exit, or output that signals failure). A transport failure, so a
+    :class:`~spare.phones.transport.PhoneError` (and still a ``RuntimeError``)."""
 
     def __init__(self, message: str, *, returncode: int | None = None, stderr: str = "") -> None:
         super().__init__(message)

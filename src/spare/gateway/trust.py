@@ -1,9 +1,10 @@
 """``GET /v1/trust``: the owner's signed statement naming the gateway signing key and the buyback coldkey.
 
-Message: ``spare-trust:gateway_key:<ss58>:buyback:<ss58>:<rev>`` signed (sr25519) by the subnet owner COLDKEY,
-which validators read from the chain (``SubnetOwner``). On dev networks the gateway signs it with the dev owner
-coldkey (for a dev URI the owner bundle's coldkey); elsewhere the owner signs offline and the gateway loads
-``{"message": ..., "signature": ...}`` from a file and refuses a message that names other keys.
+The wire model and the message format live in :mod:`spare.protocol.trust`. The message is signed (sr25519) by the
+subnet owner COLDKEY, which validators read from the chain (``SubnetOwner``). On dev networks without a trust file
+the gateway signs it with the dev owner coldkey (for a dev URI the owner bundle's coldkey); elsewhere the owner
+signs offline and the gateway loads ``{"message": ..., "signature": ...}`` from ``GatewayConfig.trust_file`` (or
+the CLI's ``--trust-file``) and refuses a message that names other keys.
 """
 
 from __future__ import annotations
@@ -12,44 +13,14 @@ import json
 import logging
 from pathlib import Path
 
-from pydantic import Field
-
 from ..config import Settings
 from ..crypto import sr25519
-from ..protocol.common import SS58, WireModel
+from ..protocol.trust import TrustInfo, parse_trust_message, trust_message
 from .keys import GatewayConfigError, GatewayKeys
 
 log = logging.getLogger(__name__)
 
-TRUST_PREFIX = "spare-trust"
 DEFAULT_REVISION = 1
-
-
-class TrustInfo(WireModel):
-    """What ``GET /v1/trust`` serves."""
-
-    gateway_key: SS58
-    buyback_coldkey: SS58 | None
-    owner_hotkey: SS58
-    owner_coldkey: SS58 | None = Field(default=None, description="the signer, when the gateway knows it")
-    revision: int = Field(ge=0)
-    message: str
-    signature: str = Field(pattern=r"^[0-9a-f]{128}$")
-
-
-def trust_message(gateway_key: str, buyback_coldkey: str, revision: int) -> str:
-    return f"{TRUST_PREFIX}:gateway_key:{gateway_key}:buyback:{buyback_coldkey}:{revision}"
-
-
-def parse_trust_message(message: str) -> tuple[str, str, int] | None:
-    """``(gateway_key, buyback_coldkey, revision)`` or None if the text is not a trust message."""
-    parts = message.split(":")
-    if len(parts) != 6 or parts[0] != TRUST_PREFIX or parts[1] != "gateway_key" or parts[3] != "buyback":
-        return None
-    try:
-        return parts[2], parts[4], int(parts[5])
-    except ValueError:
-        return None
 
 
 def build_trust(settings: Settings, keys: GatewayKeys, trust_file: Path | None, *,

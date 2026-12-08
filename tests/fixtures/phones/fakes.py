@@ -153,6 +153,7 @@ class FakeAgent:
             "model": "Pixel 8a", "device": "akita", "product": "akita", "android_release": "16",
             "os_patch_level": "2026-11-05", "device_owner": True, "id_attestation": True, "strongbox": True,
             "boot_id": self.boot_id, "screen": {"width": 1080, "height": 2400, "density_dpi": 420},
+            "headless_system_user": False, "multi_user": True,
         }
 
     def _identity(self) -> dict[str, Any]:

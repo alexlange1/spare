@@ -28,6 +28,7 @@ from ..net.btauth import InMemoryNonceStore
 from ..obs import ops_router
 from ..protocol.hub import HUB_PATH
 from ..protocol.status import NetworkStats
+from ..protocol.trust import TrustInfo
 from .api import renter_router
 from .auth import Auth
 from .billing import Billing
@@ -46,8 +47,8 @@ from .rails import CardRail, FakeRail, GammaRail
 from .registry import Registry
 from .relay import relay_router
 from .stats import StatsService
-from .stream import StreamHub, origin_of
-from .trust import TrustInfo, build_trust
+from .stream import StreamHub, stream_origins
+from .trust import build_trust
 from .util import Clock, TaskSupervisor, wall_clock_ms
 
 log = logging.getLogger(__name__)
@@ -77,11 +78,11 @@ def create_app(
     """The gateway app.
 
     ``chain`` defaults to :func:`spare.chain.chain_from_settings`. ``anchors`` default to
-    ``TrustAnchors.from_settings`` with the chain's genesis (``sim_root_spki_sha256`` is needed when the settings
-    trust the simulation root). ``status_lists`` defaults to ``StatusListClient.from_settings``. ``allowed_origins``
-    for the live-screen socket default to the origin of ``GatewayConfig.public_url``. ``trust_file`` holds the
-    owner-signed trust message (required off dev networks). With ``manage_chain`` the app connects and closes
-    the chain itself.
+    ``TrustAnchors.from_settings`` with the chain's genesis (the sim root pin is ``sim_root_spki_sha256`` when given,
+    else ``Settings.sim_root_spki_sha256``). ``status_lists`` defaults to ``StatusListClient.from_settings``. The
+    live-screen socket accepts the origin of ``GatewayConfig.public_url``, ``GatewayConfig.allowed_origins`` and
+    ``allowed_origins``. ``trust_file`` (default ``GatewayConfig.trust_file``) holds the owner-signed trust
+    message (required off dev networks). With ``manage_chain`` the app connects and closes the chain itself.
 
     Raises:
         GatewayConfigError: keys, pepper or trust statement are missing or inconsistent.
@@ -89,6 +90,7 @@ def create_app(
     chain = chain if chain is not None else chain_from_settings(settings)
     keys = keys if keys is not None else load_keys(settings)
     state = state_dir if state_dir is not None else settings.state_dir("gateway")
+    trust_file = trust_file if trust_file is not None else settings.gateway.trust_file
     gw = _build(settings, chain, keys, clock, state, status_lists, stripe_transport, allowed_origins, trust_file)
     mcp = build_mcp(gw)
 
@@ -143,8 +145,8 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
     neurons = NeuronCache(chain, settings.netuid, refresh_s=max(2.0, timing.hub_ping_s * 3))
     hub = Hub(settings, registry, clock, owner_hotkey=keys.owner_hotkey, is_registered=neurons.is_registered,
               nonce_store=nonce_store)
-    streams = StreamHub(clock, allowed_origins if allowed_origins is not None
-                        else [origin_of(settings.gateway.public_url)])
+    streams = StreamHub(clock, stream_origins(settings.gateway.public_url,
+                                              [*settings.gateway.allowed_origins, *(allowed_origins or ())]))
     leases = LeaseService(settings, db, registry, hub, billing, streams, clock, pepper, supervisor)
     hub.bind(leases, streams.publish)
     streams.bind(leases.stream_control, leases.is_active)

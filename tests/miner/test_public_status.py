@@ -12,10 +12,10 @@ from pydantic import TypeAdapter
 
 from spare.attestation.bundle import verify_nonce_signature
 from spare.chain.fake import FakeChain
-from spare.config import MinerConfig, Network, Settings, SimPhoneSpec
+from spare.config import MinerConfig, Network, Settings, SimPhoneSpec, load_settings
 from spare.miner.attest import Attestor
 from spare.miner.fleet import Fleet
-from spare.miner.main import ConfigError, build_transports, load_signer, parse_validators
+from spare.miner.main import ConfigError, apply_cli, build_transports, host_options, load_signer, parse_validators
 from spare.miner.public_api import PermitCache, advertised_endpoint, create_public_app
 from spare.miner.store import MinerStore
 from spare.net.btauth import BtAuth
@@ -178,3 +178,27 @@ def test_cli_helpers(tmp_path: Path) -> None:
     sims = build_transports(Settings(network=Network.MOCK, miner=MinerConfig(
         phones=["adb:R58NTEST"], sim_phones=[SimPhoneSpec(index=0)])), tmp_path)
     assert [t.transport_id for t in sims] == ["adb:R58NTEST", "sim:0"]
+
+
+def test_validators_come_from_settings_and_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)  # no stray .env
+    monkeypatch.setenv("SPARE_NETWORK", "mock")
+    monkeypatch.setenv("SPARE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SPARE_MINER__KEY__DEV_URI", "//Spare/Miner/1")
+    monkeypatch.setenv("SPARE_MINER__VALIDATORS", json.dumps({VALIDATOR_A.hotkey_ss58: "ws://10.0.0.1:8721",
+                                                              VALIDATOR_B.hotkey_ss58: "10.0.0.2:8722"}))
+    settings = load_settings()
+    signer = load_signer(settings.miner.key, settings)
+    options = host_options(settings, signer)
+    assert dict(options.static_validators) == {VALIDATOR_A.hotkey_ss58: "ws://10.0.0.1:8721",
+                                               VALIDATOR_B.hotkey_ss58: "10.0.0.2:8722"}
+    assert options.discover_validators and apply_cli(settings) is settings
+    cli = apply_cli(settings, [f"{VALIDATOR_B.hotkey_ss58}=wss://v2.example", "hk3=http://10.0.0.3:8723"],
+                    no_discover=True)
+    options = host_options(cli, signer)
+    assert dict(options.static_validators) == {VALIDATOR_A.hotkey_ss58: "ws://10.0.0.1:8721",
+                                               VALIDATOR_B.hotkey_ss58: "wss://v2.example",
+                                               "hk3": "http://10.0.0.3:8723"}
+    assert not options.discover_validators and settings.miner.discover_validators  # the original is unchanged
+    monkeypatch.setenv("SPARE_MINER__DISCOVER_VALIDATORS", "false")
+    assert not host_options(load_settings(), signer).discover_validators

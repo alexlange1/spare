@@ -3,7 +3,8 @@
 Validators normally get bundles and nonce answers over their probe link. A host may also serve them directly:
 
 * ``GET /v1/bundles`` -> the host's current :class:`~spare.protocol.attest.AttestationBundle` list
-* ``POST /v1/nonce`` (:class:`~spare.protocol.attest.NonceRequest`) -> :class:`~spare.protocol.attest.NonceResponse`
+* ``POST /v1/nonce`` (:data:`~spare.protocol.hub.PUBLIC_NONCE_PATH`, :class:`~spare.protocol.attest.NonceRequest`)
+  -> :class:`~spare.protocol.attest.NonceResponse`
 
 Both are btauth-signed requests bound to the miner hotkey; the caller must hold a validator permit on the subnet
 (read from a cached metagraph) or be listed as a static validator. A nonce may only be bound to the caller's own
@@ -25,14 +26,13 @@ from ..chain import ChainError
 from ..chain.adapter import ChainAdapter, MetagraphView
 from ..net.btauth import NonceStore, btauth_dependency
 from ..protocol.attest import AttestationBundle, NonceRequest, NonceResponse
-from ..protocol.hub import SignNonce
+from ..protocol.hub import PUBLIC_NONCE_PATH, SignNonce
 from .asgi import split_listen
 from .fleet import Fleet
 
 log = logging.getLogger(__name__)
 
 BUNDLES_PATH = "/v1/bundles"
-NONCE_PATH = "/v1/nonce"
 
 
 class PermitCache:
@@ -80,7 +80,7 @@ def create_public_app(*, miner_hotkey: str, fleet: Fleet, bundles: Callable[[], 
         log.debug("bundles requested by %s", hotkey)
         return bundles()
 
-    @app.post(NONCE_PATH)
+    @app.post(PUBLIC_NONCE_PATH)
     async def sign_nonce(req: NonceRequest, hotkey: str = Depends(caller)) -> NonceResponse:
         if req.validator_hotkey != hotkey:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "a nonce may only be bound to the caller's hotkey")

@@ -91,7 +91,7 @@
       }
     },
     "additionalProperties": false,
-    "description": "One phone's proof for one attestation period.\n\n``identity_chain`` attests the persistent key ``K_id`` (verified ignoring certificate expiry, so\nevery validator reaches the same verdict whenever it first sees the key). ``serial_chain`` attests a\nfresh key ``K_ser`` created by the phone with challenge\n:func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the\nanchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over\n:func:`bundle_preimage`. Validators require ``anchor_block == attest_period * attest_period_blocks``,\n``anchor_block_hash`` equal to their own finalized read, and ``attest_period`` in {current, current-1}.",
+    "description": "One phone's proof for one attestation period.\n\n``identity_chain`` attests the persistent key ``K_id`` (verified ignoring certificate expiry, so\nevery validator reaches the same verdict whenever it first sees the key). ``serial_chain`` attests a\nfresh key ``K_ser`` created by the phone with challenge\n:func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the\nanchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over\n:func:`bundle_preimage`. Validators require ``anchor_block == anchor_block(attest_period,\nattest_period_blocks)`` (:func:`anchor_block`), ``anchor_block_hash`` equal to their own finalized read, and\n``attest_period`` in {current, current-1}.",
     "properties": {
       "anchor_block": {
         "minimum": 0,
@@ -1556,7 +1556,7 @@
     "$defs": {
       "AttestationBundle": {
         "additionalProperties": false,
-        "description": "One phone's proof for one attestation period.\n\n``identity_chain`` attests the persistent key ``K_id`` (verified ignoring certificate expiry, so\nevery validator reaches the same verdict whenever it first sees the key). ``serial_chain`` attests a\nfresh key ``K_ser`` created by the phone with challenge\n:func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the\nanchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over\n:func:`bundle_preimage`. Validators require ``anchor_block == attest_period * attest_period_blocks``,\n``anchor_block_hash`` equal to their own finalized read, and ``attest_period`` in {current, current-1}.",
+        "description": "One phone's proof for one attestation period.\n\n``identity_chain`` attests the persistent key ``K_id`` (verified ignoring certificate expiry, so\nevery validator reaches the same verdict whenever it first sees the key). ``serial_chain`` attests a\nfresh key ``K_ser`` created by the phone with challenge\n:func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the\nanchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over\n:func:`bundle_preimage`. Validators require ``anchor_block == anchor_block(attest_period,\nattest_period_blocks)`` (:func:`anchor_block`), ``anchor_block_hash`` equal to their own finalized read, and\n``attest_period`` in {current, current-1}.",
         "properties": {
           "anchor_block": {
             "minimum": 0,
@@ -3255,7 +3255,7 @@
       },
       "AttestationBundle": {
         "additionalProperties": false,
-        "description": "One phone's proof for one attestation period.\n\n``identity_chain`` attests the persistent key ``K_id`` (verified ignoring certificate expiry, so\nevery validator reaches the same verdict whenever it first sees the key). ``serial_chain`` attests a\nfresh key ``K_ser`` created by the phone with challenge\n:func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the\nanchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over\n:func:`bundle_preimage`. Validators require ``anchor_block == attest_period * attest_period_blocks``,\n``anchor_block_hash`` equal to their own finalized read, and ``attest_period`` in {current, current-1}.",
+        "description": "One phone's proof for one attestation period.\n\n``identity_chain`` attests the persistent key ``K_id`` (verified ignoring certificate expiry, so\nevery validator reaches the same verdict whenever it first sees the key). ``serial_chain`` attests a\nfresh key ``K_ser`` created by the phone with challenge\n:func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the\nanchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over\n:func:`bundle_preimage`. Validators require ``anchor_block == anchor_block(attest_period,\nattest_period_blocks)`` (:func:`anchor_block`), ``anchor_block_hash`` equal to their own finalized read, and\n``attest_period`` in {current, current-1}.",
         "properties": {
           "anchor_block": {
             "minimum": 0,
@@ -7918,6 +7918,136 @@
     "title": "Balance",
     "type": "object"
   },
+  "spare.protocol.renter.DeviceList": {
+    "$defs": {
+      "DeviceStatus": {
+        "enum": [
+          "available",
+          "leased",
+          "offline",
+          "maintenance"
+        ],
+        "title": "DeviceStatus",
+        "type": "string"
+      },
+      "Offer": {
+        "additionalProperties": false,
+        "description": "A rentable phone as shown to renters. Carries no miner hotkey (the public ledger maps device_pub to a\nminer, so this is a convenience, not anonymity).",
+        "properties": {
+          "android_release": {
+            "title": "Android Release",
+            "type": "string"
+          },
+          "country": {
+            "pattern": "^[A-Z]{2}$",
+            "title": "Country",
+            "type": "string"
+          },
+          "device_pub": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Device Pub",
+            "type": "string"
+          },
+          "idle_since_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Idle Since Ms"
+          },
+          "manufacturer": {
+            "title": "Manufacturer",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "model_slug": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "title": "Model Slug",
+            "type": "string"
+          },
+          "price_uusd_per_min": {
+            "exclusiveMinimum": 0,
+            "title": "Price Uusd Per Min",
+            "type": "integer"
+          },
+          "screen": {
+            "$ref": "#/$defs/ScreenInfo"
+          },
+          "status": {
+            "$ref": "#/$defs/DeviceStatus"
+          }
+        },
+        "required": [
+          "device_pub",
+          "manufacturer",
+          "model",
+          "model_slug",
+          "android_release",
+          "country",
+          "screen",
+          "price_uusd_per_min",
+          "status"
+        ],
+        "title": "Offer",
+        "type": "object"
+      },
+      "ScreenInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "density_dpi": {
+            "exclusiveMinimum": 0,
+            "maximum": 2000,
+            "title": "Density Dpi",
+            "type": "integer"
+          },
+          "height": {
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "title": "Height",
+            "type": "integer"
+          },
+          "width": {
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "width",
+          "height",
+          "density_dpi"
+        ],
+        "title": "ScreenInfo",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "Result of the MCP tool ``list_devices``.",
+    "properties": {
+      "devices": {
+        "items": {
+          "$ref": "#/$defs/Offer"
+        },
+        "title": "Devices",
+        "type": "array"
+      }
+    },
+    "required": [
+      "devices"
+    ],
+    "title": "DeviceList",
+    "type": "object"
+  },
   "spare.protocol.renter.ErrorBody": {
     "$defs": {
       "ErrorCode": {
@@ -7930,6 +8060,7 @@
           "lease_not_active",
           "rate_limited",
           "device_lost",
+          "device_refused",
           "action_timeout",
           "invalid_request",
           "rail_disabled",
@@ -7955,6 +8086,94 @@
       "message"
     ],
     "title": "ErrorBody",
+    "type": "object"
+  },
+  "spare.protocol.renter.GammaChallenge": {
+    "additionalProperties": false,
+    "description": "``POST /v1/rails/gamma/challenge``: sign ``challenge`` (UTF-8 bytes) with the hotkey to link.",
+    "properties": {
+      "challenge": {
+        "description": "spare-link:v1:<account_id>:<nonce>:<expires_ms>",
+        "title": "Challenge",
+        "type": "string"
+      },
+      "expires_ms": {
+        "title": "Expires Ms",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "challenge",
+      "expires_ms"
+    ],
+    "title": "GammaChallenge",
+    "type": "object"
+  },
+  "spare.protocol.renter.GammaLink": {
+    "additionalProperties": false,
+    "description": "A hotkey linked to the account: its gamma spends at ``service_hotkey`` on ``netuid`` are credited.",
+    "properties": {
+      "hotkey": {
+        "maxLength": 50,
+        "minLength": 46,
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+        "title": "Hotkey",
+        "type": "string"
+      },
+      "linked_ms": {
+        "title": "Linked Ms",
+        "type": "integer"
+      },
+      "netuid": {
+        "title": "Netuid",
+        "type": "integer"
+      },
+      "service_hotkey": {
+        "maxLength": 50,
+        "minLength": 46,
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+        "title": "Service Hotkey",
+        "type": "string"
+      }
+    },
+    "required": [
+      "hotkey",
+      "linked_ms",
+      "service_hotkey",
+      "netuid"
+    ],
+    "title": "GammaLink",
+    "type": "object"
+  },
+  "spare.protocol.renter.GammaLinkRequest": {
+    "additionalProperties": false,
+    "description": "``POST /v1/rails/gamma/link``: the challenge signed by the hotkey to link.",
+    "properties": {
+      "challenge": {
+        "maxLength": 200,
+        "title": "Challenge",
+        "type": "string"
+      },
+      "hotkey": {
+        "maxLength": 50,
+        "minLength": 46,
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+        "title": "Hotkey",
+        "type": "string"
+      },
+      "signature": {
+        "description": "sr25519 signature over the challenge, hex",
+        "pattern": "^[0-9a-f]{128}$",
+        "title": "Signature",
+        "type": "string"
+      }
+    },
+    "required": [
+      "hotkey",
+      "challenge",
+      "signature"
+    ],
+    "title": "GammaLinkRequest",
     "type": "object"
   },
   "spare.protocol.renter.LeaseClosed": {
@@ -8491,6 +8710,212 @@
       "lease"
     ],
     "title": "LeaseClosed",
+    "type": "object"
+  },
+  "spare.protocol.renter.LeaseResult": {
+    "$defs": {
+      "EndReason": {
+        "enum": [
+          "released",
+          "expired",
+          "insufficient_funds",
+          "device_lost",
+          "host_error",
+          "gateway_shutdown",
+          "provisioning_failed"
+        ],
+        "title": "EndReason",
+        "type": "string"
+      },
+      "Lease": {
+        "additionalProperties": false,
+        "properties": {
+          "billed_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Billed Ms"
+          },
+          "cost_uusd": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cost Uusd"
+          },
+          "country": {
+            "pattern": "^[A-Z]{2}$",
+            "title": "Country",
+            "type": "string"
+          },
+          "created_ms": {
+            "title": "Created Ms",
+            "type": "integer"
+          },
+          "device_pub": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Device Pub",
+            "type": "string"
+          },
+          "end_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EndReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "ended_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ended Ms"
+          },
+          "expires_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expires Ms"
+          },
+          "gateway_nonce": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Gateway Nonce",
+            "type": "string"
+          },
+          "lease_id": {
+            "pattern": "^ls_[0-9a-f]{24}$",
+            "title": "Lease Id",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "price_uusd_per_min": {
+            "title": "Price Uusd Per Min",
+            "type": "integer"
+          },
+          "reserved_uusd": {
+            "title": "Reserved Uusd",
+            "type": "integer"
+          },
+          "screen": {
+            "$ref": "#/$defs/ScreenInfo"
+          },
+          "started_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started Ms"
+          },
+          "status": {
+            "$ref": "#/$defs/LeaseStatus"
+          }
+        },
+        "required": [
+          "lease_id",
+          "status",
+          "device_pub",
+          "model",
+          "country",
+          "screen",
+          "price_uusd_per_min",
+          "reserved_uusd",
+          "gateway_nonce",
+          "created_ms"
+        ],
+        "title": "Lease",
+        "type": "object"
+      },
+      "LeaseStatus": {
+        "enum": [
+          "provisioning",
+          "active",
+          "ended",
+          "failed"
+        ],
+        "title": "LeaseStatus",
+        "type": "string"
+      },
+      "ScreenInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "density_dpi": {
+            "exclusiveMinimum": 0,
+            "maximum": 2000,
+            "title": "Density Dpi",
+            "type": "integer"
+          },
+          "height": {
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "title": "Height",
+            "type": "integer"
+          },
+          "width": {
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "width",
+          "height",
+          "density_dpi"
+        ],
+        "title": "ScreenInfo",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "Result of the MCP tools ``rent_device`` and ``extend_lease``: the lease and a cost footer.",
+    "properties": {
+      "footer": {
+        "title": "Footer",
+        "type": "string"
+      },
+      "lease": {
+        "$ref": "#/$defs/Lease"
+      }
+    },
+    "required": [
+      "lease",
+      "footer"
+    ],
+    "title": "LeaseResult",
     "type": "object"
   },
   "spare.protocol.renter.Topup": {
@@ -9409,6 +9834,85 @@
       "u_eff"
     ],
     "title": "ValidatorStatus",
+    "type": "object"
+  },
+  "spare.protocol.trust.TrustInfo": {
+    "additionalProperties": false,
+    "description": "What ``GET /v1/trust`` serves.",
+    "properties": {
+      "buyback_coldkey": {
+        "anyOf": [
+          {
+            "maxLength": 50,
+            "minLength": 46,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "the coldkey whose StakeBurn counts as card buyback",
+        "title": "Buyback Coldkey"
+      },
+      "gateway_key": {
+        "description": "the gateway signing key (signs ledger period headers)",
+        "maxLength": 50,
+        "minLength": 46,
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+        "title": "Gateway Key",
+        "type": "string"
+      },
+      "message": {
+        "description": "spare-trust:gateway_key:<ss58>:buyback:<ss58>:<rev>",
+        "title": "Message",
+        "type": "string"
+      },
+      "owner_coldkey": {
+        "anyOf": [
+          {
+            "maxLength": 50,
+            "minLength": 46,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "the signer, when the gateway knows it",
+        "title": "Owner Coldkey"
+      },
+      "owner_hotkey": {
+        "description": "the owner hotkey: btauth receiver of the hub and the relay",
+        "maxLength": 50,
+        "minLength": 46,
+        "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
+        "title": "Owner Hotkey",
+        "type": "string"
+      },
+      "revision": {
+        "minimum": 0,
+        "title": "Revision",
+        "type": "integer"
+      },
+      "signature": {
+        "description": "sr25519 signature of the owner coldkey over the message (UTF-8)",
+        "pattern": "^[0-9a-f]{128}$",
+        "title": "Signature",
+        "type": "string"
+      }
+    },
+    "required": [
+      "gateway_key",
+      "buyback_coldkey",
+      "owner_hotkey",
+      "revision",
+      "message",
+      "signature"
+    ],
+    "title": "TrustInfo",
     "type": "object"
   }
 }

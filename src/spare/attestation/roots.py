@@ -93,24 +93,26 @@ class TrustAnchors:
     @classmethod
     def from_settings(cls, settings: Settings, genesis_hash_hex: str, *,
                       sim_root_spki_sha256: str | None = None) -> TrustAnchors:
-        """Anchors for ``settings.validator.trust_anchors``.
+        """Anchors for ``settings.trust_anchors``.
 
         ``genesis_hash_hex`` must be read from the connected chain (block 0). Modes that include the sim root
         are refused unless :func:`spare.config.allow_sim_root` holds for it, and need the sim root's SPKI
-        SHA-256 (``SimCA.root_spki_sha256``).
+        SHA-256 (``SimCA.root_spki_sha256``): ``sim_root_spki_sha256`` when given (a CLI override), else
+        ``settings.sim_root_spki_sha256``.
         """
-        mode: AnchorMode = settings.validator.trust_anchors
+        mode: AnchorMode = settings.trust_anchors
         if mode == "google":
             return cls.google()
         if not allow_sim_root(settings, genesis_hash_hex):
             raise TrustAnchorError(
                 f"the simulation trust root is refused on network {settings.network.value} with this genesis")
-        if sim_root_spki_sha256 is None or not _SPKI_HEX.match(sim_root_spki_sha256):
+        pin = sim_root_spki_sha256 or settings.sim_root_spki_sha256
+        if pin is None or not _SPKI_HEX.match(pin):
             raise TrustAnchorError("trust anchors with the sim root need the sim root SPKI SHA-256 (64 hex)")
-        if sim_root_spki_sha256 in GOOGLE_ROOT_PINS:
+        if pin in GOOGLE_ROOT_PINS:
             raise TrustAnchorError("the sim root SPKI must differ from Google's roots")
         pins = dict(GOOGLE_ROOT_PINS) if mode == "google+sim" else {}
-        pins[sim_root_spki_sha256] = SIM_ROOT_LABEL
+        pins[pin] = SIM_ROOT_LABEL
         logger.warning("attestation trust anchors include the Spare simulation root (mode=%s)", mode)
         return cls(pins, mode, _CONSTRUCTION_TOKEN)
 

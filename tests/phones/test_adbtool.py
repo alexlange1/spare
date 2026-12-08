@@ -20,6 +20,7 @@ from spare.phones.adbtool import (
     quote_command,
     subprocess_runner,
 )
+from spare.phones.transport import PhoneError
 from tests.fixtures.phones.fakes import SERIAL, FakeAdb, fail, ok
 
 APK_PATH = "renter.apk"
@@ -83,6 +84,13 @@ async def test_nonzero_exit_raises_with_redacted_serial(adb: Adb, fake: FakeAdb)
     assert SERIAL not in str(gone.value) and SERIAL not in gone.value.stderr
     result = await adb.shell(["pm", "list"], check=False)
     assert result.returncode == 1 and result.error_text == "Error: unknown option"
+
+
+def test_adb_errors_are_phone_errors() -> None:
+    """Callers that handle transport failures (``PhoneError``) also handle adb failures."""
+    for cls in (AdbError, AdbDeviceGoneError, AdbTimeoutError):
+        assert issubclass(cls, PhoneError) and issubclass(cls, RuntimeError)
+    assert issubclass(AdbTimeoutError, TimeoutError)
 
 
 @pytest.mark.parametrize(

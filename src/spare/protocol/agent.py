@@ -35,7 +35,8 @@ hello              -                                           agent_version, sd
                                                                model, device, product, android_release,
                                                                os_patch_level, device_owner, id_attestation,
                                                                strongbox, boot_id, screen {width, height,
-                                                               density_dpi}
+                                                               density_dpi}, headless_system_user,
+                                                               multi_user (both required by hosts)
 enroll             miner_hotkey, force (bool, default false)   identity_chain_b64 [leaf first], device_pub.
                                                                Error ``already_enrolled`` if K_id exists and not
                                                                force; force deletes and recreates K_id (new

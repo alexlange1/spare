@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
+
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
-from spare.crypto import p256
+from spare.crypto import p256, sr25519
 from spare.ledger.leaves import Candidate, LeaseFacts, build_lease_leaf
 from spare.ledger.period import PeriodBuilder
 from spare.protocol.attest import device_pub_from_spki
 from spare.protocol.common import new_lease_id, new_nonce_hex
 from spare.protocol.ledger import AllocMode, Rail
 from spare.protocol.status import PeriodVerdict
+from spare.protocol.trust import TrustInfo, trust_message
+from spare.validator.gateway_client import GatewayProtocolError, TrustDocument
 from spare.validator.ledger_check import allocation_choice
 from spare.validator.service import ValidatorService
 
@@ -152,3 +156,22 @@ def test_allocation_rule_ties_break_by_hash() -> None:
     expected = min((a, b), key=lambda d: hashlib.sha256((lease_id + d).encode()).digest())
     assert allocation_choice(lease_id, [f"{a}|5", f"{b}|5"]) == expected
     assert allocation_choice(lease_id, [f"{a}|7", f"{b}|5"]) == b
+
+
+def test_trust_document_reads_only_the_signed_message() -> None:
+    owner = dev_bundle("//Spare/Owner/Cold", "//Spare/Owner", MOCK)
+    gateway_key = keypair_from_dev_uri("//Spare/Gateway", MOCK).ss58_address
+    buyback = dev_bundle("//Spare/Buyback", None, MOCK).coldkey_ss58
+    message = trust_message(gateway_key, buyback, 4)
+    info = TrustInfo(gateway_key=gateway_key, buyback_coldkey=buyback, owner_hotkey=owner.hotkey_ss58, revision=4,
+                     message=message, signature=sr25519.sign(owner.coldkey, message.encode()))
+    doc = TrustDocument.parse(info.model_dump(mode="json"))
+    assert (doc.gateway_key, doc.buyback_coldkey, doc.revision) == (gateway_key, buyback, 4)
+    assert doc.verify(owner.coldkey_ss58) and not doc.verify(owner.hotkey_ss58)
+    unsigned_fields = {**info.model_dump(mode="json"), "gateway_key": owner.hotkey_ss58}  # never trusted
+    assert TrustDocument.parse(unsigned_fields).gateway_key == gateway_key
+    without_buyback = trust_message(gateway_key, "", 4)
+    for bad in ({"message": without_buyback, "signature": info.signature},
+                {"message": message + "0", "signature": "zz" * 64}, {"message": "spare-trust:x"}, ["not a dict"]):
+        with pytest.raises(GatewayProtocolError):
+            TrustDocument.parse(bad)

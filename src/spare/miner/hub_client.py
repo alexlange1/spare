@@ -1,7 +1,8 @@
 """The host's hub link to the gateway (``WS /v1/hub``, docs/ARCHITECTURE.md D8, ``protocol/hub.py``).
 
-Handshake: the upgrade request carries btauth headers bound to the gateway's hotkey (``Settings.owner_hotkey``
-or, when unset, the hotkey published at the gateway's ``GET /v1/trust``). The host sends ``Hello`` (enrolled
+Handshake: the upgrade request carries btauth headers bound to the subnet owner hotkey, which the gateway answers
+for (``Settings.owner_hotkey`` or, when unset, ``TrustInfo.owner_hotkey`` from the gateway's ``GET /v1/trust``;
+the gateway has no hotkey of its own). The host sends ``Hello`` (enrolled
 phones, open leases, process start time) and waits for ``Welcome``. It then reconciles (sessions the gateway does
 not know are ended on the phone; buffered messages of leases the gateway dropped are discarded), replays the
 outbox, re-sends its current bundles and serves gateway commands.
@@ -46,6 +47,7 @@ from ..protocol.hub import (
     StreamControl,
     Welcome,
 )
+from ..protocol.trust import TrustInfo
 from .clock import GatewayClock
 from .fleet import Fleet
 from .link import Backoff, LinkError, TaskSet, WsLink, first_completed
@@ -57,7 +59,6 @@ log = logging.getLogger(__name__)
 
 _GATEWAY_MESSAGE: TypeAdapter[GatewayMessage] = TypeAdapter(GatewayMessage)
 TRUST_PATH = "/v1/trust"
-TRUST_HOTKEY_FIELDS = ("gateway_hotkey", "owner_hotkey", "hotkey")
 OUTBOX_BATCH = 64
 
 
@@ -73,19 +74,21 @@ def hub_url(gateway_url: str) -> str:
 
 async def fetch_gateway_hotkey(gateway_url: str, *, timeout_s: float = 10.0,
                                transport: httpx.AsyncBaseTransport | None = None) -> str:
-    """The gateway hotkey published at ``GET /v1/trust`` (field ``gateway_hotkey``, ``owner_hotkey`` or
-    ``hotkey``). Raises :class:`LinkError` when the document carries none."""
+    """The hub's btauth receiver: ``TrustInfo.owner_hotkey`` from the gateway's ``GET /v1/trust``.
+
+    Raises:
+        LinkError: the document is not a :class:`~spare.protocol.trust.TrustInfo`.
+    """
     base = gateway_url.replace("ws://", "http://", 1).replace("wss://", "https://", 1).rstrip("/")
     async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
         response = await client.get(base + TRUST_PATH)
         response.raise_for_status()
-        doc = response.json()
-    if isinstance(doc, dict):
-        for name in TRUST_HOTKEY_FIELDS:
-            value = doc.get(name)
-            if isinstance(value, str) and value:
-                return value
-    raise LinkError("the gateway trust document names no hotkey")
+        body = response.content
+    try:
+        trust = TrustInfo.model_validate_json(body)
+    except ValidationError as exc:
+        raise LinkError("the gateway trust document is not a TrustInfo") from exc
+    return trust.owner_hotkey
 
 
 class HubClient(WsLink):

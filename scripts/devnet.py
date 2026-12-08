@@ -75,13 +75,12 @@ class ProfilePlan:
                 "fake_block_time_s": self.fake_block_time_s}
 
 
-# The test profile's commit deadline (0.5 s) is shorter than its ledger grace (1 s), so every commitment would be
-# LATE_COMMIT (reported as a contract issue); these overrides keep the profile's speed with a consistent deadline,
-# and give probes a timeout a busy laptop meets.
-TEST_TIMING: dict[str, float] = {
-    "ledger_grace_s": 0.5, "end_receipt_timeout_s": 0.5, "commit_deadline_s": 1.4, "attest_period_blocks": 200,
-    "probe_interval_s": 2.0, "probe_timeout_s": 1.5,
-}
+# On top of the test profile: 20 s attestation periods (200 blocks of 0.1 s) instead of 4 s, so bundles do not churn
+# while separate processes start, and probes with a timeout a busy laptop meets.
+TEST_TIMING: dict[str, float] = {"attest_period_blocks": 200, "probe_interval_s": 2.0, "probe_timeout_s": 1.5}
+
+# The website's dev server (``npm run dev`` in web/): its console opens the gateway's live-stream WebSocket.
+WEB_ORIGINS: tuple[str, ...] = ("http://localhost:3400", "http://127.0.0.1:3400")
 
 PLANS: dict[Profile, ProfilePlan] = {
     Profile.TEST: ProfilePlan(Profile.TEST, TEST_TIMING, tempo=10, fake_block_time_s=0.1),
@@ -140,8 +139,10 @@ def _json(value: object) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
-def common_env(ids: Identities, plan: ProfilePlan, *, data_dir: Path, gateway_url: str) -> dict[str, str]:
-    """Settings shared by every process (``SPARE_*`` environment variables)."""
+def common_env(ids: Identities, plan: ProfilePlan, *, data_dir: Path, gateway_url: str,
+               sim_root_spki_sha256: str) -> dict[str, str]:
+    """Settings shared by every process (``SPARE_*`` environment variables), including the attestation trust: the
+    shared simulation CA's root (pinned by the gateway's admission and the validators) and no status list."""
     env = {
         "SPARE_NETWORK": ids.network.value,
         "SPARE_CHAIN_ENDPOINT": ids.chain_endpoint,
@@ -153,19 +154,21 @@ def common_env(ids: Identities, plan: ProfilePlan, *, data_dir: Path, gateway_ur
         "SPARE_BUYBACK_COLDKEY": ids.buyback_coldkey,
         "SPARE_GATEWAY_URL": gateway_url,
         "SPARE_FAKE_BLOCK_TIME_S": str(plan.fake_block_time_s),
-        "SPARE_VALIDATOR__TRUST_ANCHORS": "sim",
-        "SPARE_VALIDATOR__STATUS_LIST": "none",
+        "SPARE_TRUST_ANCHORS": "sim",
+        "SPARE_STATUS_LIST": "none",
+        "SPARE_SIM_ROOT_SPKI_SHA256": sim_root_spki_sha256,
     }
     if plan.timing_overrides:
         env["SPARE_TIMING_OVERRIDES"] = _json(dict(plan.timing_overrides))
     return env
 
 
-def gateway_env(ids: Identities, plan: ProfilePlan, *, data_dir: Path, ports: Ports,
-                rails: tuple[str, ...] = ("fake", "gamma")) -> dict[str, str]:
+def gateway_env(ids: Identities, plan: ProfilePlan, *, data_dir: Path, ports: Ports, sim_root_spki_sha256: str,
+                trust_file: Path, rails: tuple[str, ...] = ("fake", "gamma")) -> dict[str, str]:
+    """The gateway: its dev keys, the owner-signed trust file and the website's origins for the live stream."""
     url = f"http://127.0.0.1:{ports.gateway}"
     return {
-        **common_env(ids, plan, data_dir=data_dir, gateway_url=url),
+        **common_env(ids, plan, data_dir=data_dir, gateway_url=url, sim_root_spki_sha256=sim_root_spki_sha256),
         "SPARE_INSTANCE": "gw",
         "SPARE_GATEWAY__LISTEN": f"127.0.0.1:{ports.gateway}",
         "SPARE_GATEWAY__PUBLIC_URL": url,
@@ -173,14 +176,17 @@ def gateway_env(ids: Identities, plan: ProfilePlan, *, data_dir: Path, ports: Po
         "SPARE_GATEWAY__SIGNING_KEY__DEV_URI": GATEWAY_KEY_URI,
         "SPARE_GATEWAY__BUYBACK__DEV_URI": BUYBACK_URI,
         "SPARE_GATEWAY__RAILS": _json(list(rails)),
+        "SPARE_GATEWAY__TRUST_FILE": str(trust_file),
+        "SPARE_GATEWAY__ALLOWED_ORIGINS": _json(list(WEB_ORIGINS)),
     }
 
 
-def validator_env(ids: Identities, plan: ProfilePlan, role: Role, index: int, *, data_dir: Path,
-                  ports: Ports) -> dict[str, str]:
+def validator_env(ids: Identities, plan: ProfilePlan, role: Role, index: int, *, data_dir: Path, ports: Ports,
+                  sim_root_spki_sha256: str) -> dict[str, str]:
     port = ports.validator(index)
     return {
-        **common_env(ids, plan, data_dir=data_dir, gateway_url=f"http://127.0.0.1:{ports.gateway}"),
+        **common_env(ids, plan, data_dir=data_dir, gateway_url=f"http://127.0.0.1:{ports.gateway}",
+                     sim_root_spki_sha256=sim_root_spki_sha256),
         "SPARE_INSTANCE": f"v{index}",
         "SPARE_VALIDATOR__KEY__DEV_URI": role.hotkey_uri,
         "SPARE_VALIDATOR__LISTEN": f"127.0.0.1:{port}",
@@ -188,15 +194,23 @@ def validator_env(ids: Identities, plan: ProfilePlan, role: Role, index: int, *,
     }
 
 
+def validator_links(ids: Identities, ports: Ports) -> dict[str, str]:
+    """Static probe links for the miners: validator hotkey -> its probe base URL. A localnet refuses loopback axons
+    (``InvalidIpAddress``), so metagraph discovery finds no validator there."""
+    return {ids.validators[role.name]: f"ws://127.0.0.1:{ports.validator(i)}" for i, role in enumerate(VALIDATORS, 1)}
+
+
 def miner_env(ids: Identities, plan: ProfilePlan, role: Role, index: int, phones: tuple[SimPhoneSpec, ...], *,
-              data_dir: Path, ports: Ports) -> dict[str, str]:
+              data_dir: Path, ports: Ports, sim_root_spki_sha256: str) -> dict[str, str]:
     return {
-        **common_env(ids, plan, data_dir=data_dir, gateway_url=f"http://127.0.0.1:{ports.gateway}"),
+        **common_env(ids, plan, data_dir=data_dir, gateway_url=f"http://127.0.0.1:{ports.gateway}",
+                     sim_root_spki_sha256=sim_root_spki_sha256),
         "SPARE_INSTANCE": f"m{index}",
         "SPARE_MINER__KEY__DEV_URI": role.hotkey_uri,
         "SPARE_MINER__COUNTRY": ("DE", "US", "BR")[(index - 1) % 3],
         "SPARE_MINER__STATUS_LISTEN": f"127.0.0.1:{ports.miner(index)}",
         "SPARE_MINER__SIM_PHONES": _json([spec.model_dump(mode="json") for spec in phones]),
+        "SPARE_MINER__VALIDATORS": _json(validator_links(ids, ports)),
     }
 
 

@@ -20,7 +20,7 @@ from spare.attestation.bundle import AnchorBlock, BundleVerdict, VerifierConfig,
 from spare.attestation.roots import TrustAnchors
 from spare.attestation.simca import SimCA
 from spare.attestation.status import StatusList
-from spare.config import Network, Settings, SimPhoneSpec, ValidatorConfig
+from spare.config import Network, Settings, SimPhoneSpec
 from spare.crypto import p256
 from spare.phones.agent_client import AgentClient, AgentConnectionError, AgentError, AgentTimeoutError
 from spare.phones.sim import KeyStoreError, SimAgent, derive_serial
@@ -35,7 +35,7 @@ from spare.protocol.agent import (
     ERR_SESSION_OPEN,
     ERR_UNSUPPORTED,
 )
-from spare.protocol.attest import AttestationBundle, device_pub_from_spki, enroll_challenge
+from spare.protocol.attest import AttestationBundle, anchor_block, device_pub_from_spki, enroll_challenge
 from spare.protocol.common import b64e
 from spare.protocol.devices import HostInfo, SecurityLevel
 from spare.protocol.receipts import ReceiptKind, receipt_preimage
@@ -117,8 +117,7 @@ async def client(rig: Rig) -> AgentClient:
 
 
 def verifier(ca: SimCA) -> VerifierConfig:
-    validator = ValidatorConfig(trust_anchors="google+sim", status_list="none")
-    settings_ = Settings(network=Network.MOCK, validator=validator)
+    settings_ = Settings(network=Network.MOCK, trust_anchors="google+sim", status_list="none")
     anchors = TrustAnchors.from_settings(settings_, DEV_GENESIS, sim_root_spki_sha256=ca.root_spki_sha256)
     return VerifierConfig.from_settings(settings_, anchors)
 
@@ -127,7 +126,7 @@ async def bundle_verdict(client: AgentClient, ca: SimCA, hotkey: str = HOTKEY) -
     config = verifier(ca)
     identity = await client.enroll(hotkey)
     proof = await client.serial_attest(ANCHOR_HASH, hotkey)
-    block = PERIOD * config.attest_period_blocks
+    block = anchor_block(PERIOD, config.attest_period_blocks)
     bundle = AttestationBundle(
         miner_hotkey=hotkey, device_pub=identity.device_pub, attest_period=PERIOD, anchor_block=block,
         anchor_block_hash=ANCHOR_HASH, identity_chain=[b64e(c) for c in identity.identity_chain],
@@ -160,6 +159,7 @@ async def test_hello_reports_the_spec(rig: Rig) -> None:
     assert hello.boot_id == agent.boot_id
     assert (hello.screen.width, hello.screen.height, hello.screen.density_dpi) == (1080, 2400, 420)
     assert hello.device == hello.product == "galaxys24"
+    assert hello.headless_system_user is False and hello.multi_user is True
 
 
 async def test_identity_before_enrollment_is_not_enrolled(client: AgentClient) -> None:

@@ -1,6 +1,7 @@
 """Run the whole Spare demo on one machine as separate processes.
 
-Processes (each with its own env file from ``scripts/bootstrap.py`` and its own log under ``<run>/logs``):
+Processes (each configured only by its env file from ``scripts/bootstrap.py``, no CLI flags, and with its own log
+under ``<run>/logs``):
 
 * ``spare-fakechain`` (``--network mock``) or an existing subtensor localnet (``--network local``);
 * the gateway (REST, MCP, hub, ledger, buybacks);
@@ -40,7 +41,7 @@ if __package__ in (None, ""):  # run as a file: make ``scripts`` importable
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts import bootstrap  # noqa: E402
-from scripts.devnet import MINERS, PLANS, VALIDATORS, Identities, Ports, read_env_file  # noqa: E402
+from scripts.devnet import MINERS, PLANS, VALIDATORS, Ports, read_env_file  # noqa: E402
 from spare.chain import ChainError, chain_from_settings  # noqa: E402
 from spare.config import Network, Profile  # noqa: E402
 
@@ -154,26 +155,21 @@ class Stack:
                      self.logs / "fakechain.log", f"http://127.0.0.1:{self.ports.fakechain}/healthz")
 
     def gateway(self) -> Child:
-        args = ["--sim-ca-dir", str(self.run_dir / bootstrap.SIMCA_DIR),
-                "--trust-file", str(self.run_dir / bootstrap.TRUST_FILE)]
-        return Child("gateway", module("spare.gateway.main", *args), self._env("gateway"), self.logs / "gateway.log",
+        """The gateway; its env file names the trust file, the sim root pin and the website's origins."""
+        return Child("gateway", module("spare.gateway.main"), self._env("gateway"), self.logs / "gateway.log",
                      f"http://127.0.0.1:{self.ports.gateway}/healthz")
 
     def validator(self, index: int) -> Child:
+        """A validator; its env file pins the shared sim CA's root (``SPARE_SIM_ROOT_SPKI_SHA256``)."""
         name = VALIDATORS[index - 1].name
-        args = ["--sim-ca-dir", str(self.run_dir / bootstrap.SIMCA_DIR)]
-        return Child(name, module("spare.validator.main", *args), self._env(name), self.logs / f"{name}.log",
+        return Child(name, module("spare.validator.main"), self._env(name), self.logs / f"{name}.log",
                      f"http://127.0.0.1:{self.ports.validator(index)}/healthz")
 
     def miner(self, index: int) -> Child:
-        """A miner host. Validators are also given as static probe links: a localnet refuses loopback axons
-        (``InvalidIpAddress``), so metagraph discovery finds none there."""
+        """A miner host. Its env file lists both validators as static probe links (``SPARE_MINER__VALIDATORS``): a
+        localnet refuses loopback axons (``InvalidIpAddress``), so metagraph discovery finds none there."""
         name = MINERS[index - 1].name
-        ids = Identities.from_json((self.run_dir / bootstrap.IDENTITIES_FILE).read_text(encoding="utf-8"))
-        args: list[str] = []
-        for i, role in enumerate(VALIDATORS, start=1):
-            args += ["--validator", f"{ids.validators[role.name]}=ws://127.0.0.1:{self.ports.validator(i)}"]
-        return Child(name, module("spare.miner.main", *args), self._env(name), self.logs / f"{name}.log",
+        return Child(name, module("spare.miner.main"), self._env(name), self.logs / f"{name}.log",
                      f"http://127.0.0.1:{self.ports.miner(index)}/healthz")
 
     async def launch(self, child: Child) -> Child:
@@ -329,7 +325,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="local_stack", description="Run the Spare demo as local processes.")
     parser.add_argument("--network", choices=["mock", "local"], default="mock")
     parser.add_argument("--endpoint", help="localnet endpoint (default ws://127.0.0.1:9944)")
-    parser.add_argument("--profile", choices=["test", "demo"], default="test")
+    parser.add_argument("--profile", choices=[p.value for p in PLANS], default=Profile.TEST.value,
+                        help="timing plan of the dev network (scripts/devnet.py PLANS)")
     parser.add_argument("--run-dir", type=Path, default=Path(".spare-data/run"))
     parser.add_argument("--skip-bootstrap", action="store_true",
                         help="localnet only: reuse the chain state and run dir of an earlier bootstrap")

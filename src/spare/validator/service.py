@@ -27,7 +27,7 @@ from ..attestation.roots import TrustAnchorError, TrustAnchors
 from ..attestation.status import StatusListClient
 from ..chain import chain_from_settings
 from ..chain.adapter import ChainAdapter, ChainError
-from ..chain.keys import KeyBundle, dev_bundle, wallet_bundle
+from ..chain.keys import KeyBundle, bundle_from_spec
 from ..config import Settings
 from ..net.btauth import InMemoryNonceStore
 from ..protocol.status import ValidatorStatus
@@ -72,15 +72,12 @@ class ServiceOptions:
 
 
 def signer_from_settings(settings: Settings) -> KeyBundle:
-    """The validator hotkey from ``settings.validator.key`` (a dev URI on dev networks, or a wallet)."""
+    """The validator hotkey from ``settings.validator.key`` (:func:`~spare.chain.keys.bundle_from_spec`: a dev URI
+    on dev networks, or a wallet whose coldkey stays locked)."""
     spec = settings.validator.key
     if spec is None:
         raise ValidatorStartupError("set validator.key (SPARE_VALIDATOR__KEY__DEV_URI or a wallet)")
-    if spec.dev_uri is not None:
-        bundle = dev_bundle(spec.dev_uri, spec.dev_uri, settings)
-        return KeyBundle(coldkey=None, coldkeypub=bundle.coldkeypub, hotkey=bundle.hotkey)
-    assert spec.wallet is not None
-    return wallet_bundle(spec.wallet, spec.hotkey or "default", spec.path, settings, need_coldkey=False)
+    return bundle_from_spec(spec, settings)
 
 
 class ValidatorService:
@@ -138,7 +135,7 @@ class ValidatorService:
         self.hidden_jobs = HiddenJobRunner(
             self.store, self.gateway, api_key_file=key_file, current_attest_period=self.current_attest_period,
             excluded_hotkeys=lambda: frozenset(h for h in (self._owner_hotkey(),) if h), clock_ms=self.options.clock_ms,
-            settings=HiddenJobSettings(challenge_base_url=settings.validator.challenge_base_url,
+            settings=HiddenJobSettings(challenge_base_url=settings.validator.effective_challenge_base_url,
                                        interval_s=timing.hidden_job_interval_s,
                                        action_timeout_s=timing.action_timeout_s, dev_network=settings.is_dev_network))
         ledger_settings = LedgerCheckSettings(

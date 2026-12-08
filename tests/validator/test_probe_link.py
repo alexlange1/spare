@@ -14,9 +14,10 @@ from spare.config import SimPhoneSpec
 from spare.net.btauth import btauth_dependency, websocket_headers
 from spare.protocol.attest import NonceRequest, NonceResponse
 from spare.protocol.common import b64e
-from spare.protocol.hub import PROBE_PATH, DeviceGone
+from spare.protocol.hub import PROBE_PATH, PUBLIC_NONCE_PATH, DeviceGone
+from spare.protocol.renter import ErrorCode
 from spare.protocol.status import ProbeOutcome
-from spare.validator.probes import PUBLIC_NONCE_PATH, ProbeTarget
+from spare.validator.probes import ProbeTarget
 from spare.validator.service import ValidatorService
 
 from .helpers import MOCK, Miner, ProbeHost, World, eventually, make_bundle, serve
@@ -104,6 +105,22 @@ async def test_dropped_nonce_through_the_relay_is_a_timeout(world: World, servic
     await world.enter_attest_period(period)
     row = await service.prober.probe(await _target(service, world, miner, period))
     assert (row.outcome, row.path) == (ProbeOutcome.TIMEOUT.value, "relay")
+
+
+async def test_relay_refusal_fails_the_probe_and_a_lost_phone_is_unknown(world: World,
+                                                                         service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=9)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    target = await _target(service, world, miner, period)
+    world.gateway.relay_answer = ErrorCode.DEVICE_REFUSED  # the phone was reached but did not sign
+    refused = await service.prober.probe(target)
+    assert (refused.outcome, refused.path) == (ProbeOutcome.TIMEOUT.value, "relay")
+    world.gateway.relay_answer = ErrorCode.DEVICE_LOST  # its host is not on the gateway hub
+    lost = await service.prober.probe(target)
+    assert (lost.outcome, lost.path) == (ProbeOutcome.UNKNOWN.value, "none")
+    world.gateway.relay_answer = None
+    assert (await service.prober.probe(target)).outcome == ProbeOutcome.OK.value
 
 
 async def test_no_path_is_unknown(world: World, service: ValidatorService) -> None:

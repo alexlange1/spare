@@ -1,7 +1,8 @@
 """The gamma rail (D3): TAO renters mint gamma (an atomic buy-and-burn) and spend it at the owner's service hotkey.
 
 1. The renter links a hotkey to the account by signing a gateway challenge with it (sr25519):
-   ``spare-link:v1:<account_id>:<nonce>:<expires_ms>``.
+   ``spare-link:v1:<account_id>:<nonce>:<expires_ms>`` (wire models and the message builder in
+   :mod:`spare.protocol.renter`).
 2. The renter spends gamma at the service hotkey (``SpendGamma``).
 3. The gateway polls ``chain.gamma_spent(netuid, service_hotkey, hotkey, block)`` at finalized blocks and
    credits every increase: 1 gamma unit = 0.001 uusd (10^9 units per USD). Fractions of a uusd carry over.
@@ -18,14 +19,11 @@ import logging
 import secrets
 from dataclasses import dataclass
 
-from pydantic import Field
-
 from ...chain.adapter import ChainAdapter, ChainError
 from ...config import Settings
 from ...crypto import sr25519
-from ...protocol.common import SS58, WireModel
 from ...protocol.ledger import Rail
-from ...protocol.renter import ErrorCode, Topup
+from ...protocol.renter import ErrorCode, GammaChallenge, GammaLink, GammaLinkRequest, Topup, link_message
 from ..auth import Account
 from ..billing import Billing
 from ..db import Database
@@ -36,29 +34,8 @@ log = logging.getLogger(__name__)
 
 UNITS_PER_UUSD = 1_000  # 10^9 gamma units per USD, 10^6 uusd per USD
 CHALLENGE_TTL_MS = 10 * 60_000
-CHALLENGE_PREFIX = "spare-link:v1"
 META_SPENT_CUM = "gamma_spent_cum"
 META_SPENT_BLOCK = "gamma_block"
-
-
-class GammaChallenge(WireModel):
-    """``POST /v1/rails/gamma/challenge``: sign ``challenge`` (UTF-8 bytes) with the hotkey to link."""
-
-    challenge: str
-    expires_ms: int
-
-
-class GammaLinkRequest(WireModel):
-    hotkey: SS58
-    challenge: str = Field(max_length=200)
-    signature: str = Field(pattern=r"^[0-9a-f]{128}$", description="sr25519 signature over the challenge, hex")
-
-
-class GammaLink(WireModel):
-    hotkey: SS58
-    linked_ms: int
-    service_hotkey: SS58
-    netuid: int
 
 
 @dataclass(frozen=True)
@@ -108,7 +85,7 @@ class GammaRail:
         now = self._clock()
         self._pending = {k: v for k, v in self._pending.items() if v.expires_ms > now}
         expires = now + CHALLENGE_TTL_MS
-        text = f"{CHALLENGE_PREFIX}:{account.account_id}:{secrets.token_hex(16)}:{expires}"
+        text = link_message(account.account_id, secrets.token_hex(16), expires)
         self._pending[text] = _Pending(account.account_id, expires)
         return GammaChallenge(challenge=text, expires_ms=expires)
 

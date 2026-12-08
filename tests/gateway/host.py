@@ -21,7 +21,7 @@ from spare.chain.adapter import ChainAdapter
 from spare.chain.keys import KeyBundle
 from spare.net.btauth import websocket_headers
 from spare.phones.sim import SimPhone
-from spare.protocol.attest import AttestationBundle
+from spare.protocol.attest import AttestationBundle, anchor_block
 from spare.protocol.common import WireModel, b64d, b64e
 from spare.protocol.devices import DeviceAnnouncement, DeviceStatus, HostInfo
 from spare.protocol.hub import (
@@ -71,6 +71,7 @@ class Faults:
     refuse_sessions: bool = False  # answer LeaseStart with LeaseFailed
     ignore_actions: bool = False  # never answer ActionCommand
     stop_ticks: bool = False  # stop sending tick receipts
+    refuse_nonces: bool = False  # answer SignNonce without a signature (the phone refused)
 
 
 @dataclass
@@ -198,7 +199,7 @@ class TestHost:
     async def bundle(self, phone: SimPhone) -> AttestationBundle:
         head = await self.chain.current_block()
         period = head // self.attest_period_blocks
-        anchor = period * self.attest_period_blocks
+        anchor = anchor_block(period, self.attest_period_blocks)
         block_hash = await self.chain.block_hash(anchor)
         proof = await phone.serial_attestation(block_hash, self.hotkey)
         return AttestationBundle(
@@ -249,6 +250,10 @@ class TestHost:
             if message.lease_id in self.sessions:
                 self.sessions[message.lease_id].expires_ms = message.expires_ms
         elif isinstance(message, SignNonce):
+            if self.faults.refuse_nonces:
+                await self.send(NonceSigned(req_id=message.req_id, device_pub=message.device_pub, nonce=message.nonce,
+                                            error="device_error: refused by test"))
+                return
             phone = self.phone(message.device_pub)
             signature = await phone.sign_nonce(message.nonce, message.validator_hotkey)
             await self.send(NonceSigned(req_id=message.req_id, device_pub=message.device_pub, nonce=message.nonce,

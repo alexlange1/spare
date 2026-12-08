@@ -41,8 +41,9 @@ class AttestationBundle(WireModel):
     fresh key ``K_ser`` created by the phone with challenge
     :func:`serial_challenge` (anchor block hash, miner hotkey, SPKI(K_id), ID flags), verified as of the
     anchor block's timestamp. ``identity_sig`` is ``K_id``'s ECDSA-P256-SHA256 DER signature over
-    :func:`bundle_preimage`. Validators require ``anchor_block == attest_period * attest_period_blocks``,
-    ``anchor_block_hash`` equal to their own finalized read, and ``attest_period`` in {current, current-1}.
+    :func:`bundle_preimage`. Validators require ``anchor_block == anchor_block(attest_period,
+    attest_period_blocks)`` (:func:`anchor_block`), ``anchor_block_hash`` equal to their own finalized read, and
+    ``attest_period`` in {current, current-1}.
     """
 
     v: Literal[1] = 1
@@ -68,6 +69,13 @@ class NonceResponse(WireModel):
     device_pub: Hex64
     nonce: Hex64
     signature: B64 = Field(description="K_id ECDSA-P256-SHA256 DER signature over nonce_preimage()")
+
+
+def anchor_block(attest_period: int, attest_period_blocks: int) -> int:
+    """The block whose hash anchors attestation period ``attest_period``: the period's first block,
+    ``attest_period * attest_period_blocks``, except that period 0 anchors at block 1 because the genesis block
+    carries no timestamp (``K_ser`` is verified as of the anchor block's timestamp)."""
+    return max(1, attest_period * attest_period_blocks)
 
 
 def device_pub_from_spki(spki_der: bytes) -> str:

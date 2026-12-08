@@ -16,7 +16,7 @@ from spare.attestation.status import (
     normalize_key,
     serial_key,
 )
-from spare.config import Network, Settings, ValidatorConfig
+from spare.config import Network, Settings
 
 from .helpers import FIXTURES, NOW
 
@@ -123,10 +123,10 @@ async def test_file_url(tmp_path: Path) -> None:
 async def test_none_only_on_dev_networks() -> None:
     with pytest.raises(StatusListError, match="mock/local"):
         StatusListClient("none")
-    dev = Settings(network=Network.MOCK, validator=ValidatorConfig(status_list="none"))
+    dev = Settings(network=Network.MOCK, status_list="none")
     status = await StatusListClient.from_settings(dev).fetch()
     assert status.disabled and not status.entries
-    prod = Settings.model_construct(network=Network.FINNEY, validator=ValidatorConfig(status_list="none"))
+    prod = Settings.model_construct(network=Network.FINNEY, status_list="none")
     with pytest.raises(StatusListError):
         StatusListClient.from_settings(prod)
 

@@ -6,7 +6,9 @@ Settings come from ``SPARE_*`` environment variables (and ``.env``), e.g.::
     SPARE_MINER__KEY__DEV_URI=//Spare/Miner/1 \\
     SPARE_MINER__SIM_PHONES='[{"index": 0}, {"index": 1}]' spare-miner
 
-Extra validators to dial besides those found on the metagraph: ``--validator <hotkey>=<ws url or ip:port>``.
+Validators to dial besides those found on the metagraph: ``SPARE_MINER__VALIDATORS='{"<hotkey>": "<url>"}'``
+(``ws(s)://``, ``http(s)://`` or ``host:port``), extended on the CLI with ``--validator <hotkey>=<url>``;
+``--no-discover`` (``SPARE_MINER__DISCOVER_VALIDATORS=false``) dials only those.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ..chain import chain_from_settings
-from ..chain.keys import KeyBundle, check_not_forbidden, dev_bundle, wallet_bundle
+from ..chain.keys import KeyBundle, bundle_from_spec
 from ..config import KeySpec, Settings, load_settings
 from ..obs import setup_logging
 from ..phones.adb import AdbPhone, AdbPhoneTimeouts
@@ -40,19 +42,11 @@ class ConfigError(ValueError):
 
 
 def load_signer(spec: KeySpec | None, settings: Settings) -> KeyBundle:
-    """The miner hotkey bundle from ``MinerConfig.key``: a dev URI (mock/local only) or an on-disk wallet whose
-    coldkey stays locked. Never prints key material."""
+    """The miner hotkey bundle from ``MinerConfig.key`` (:func:`~spare.chain.keys.bundle_from_spec`: a dev URI on
+    mock/local, or an on-disk wallet whose coldkey stays locked). Never prints key material."""
     if spec is None:
         raise ConfigError("miner.key is required (dev_uri on mock/local, or wallet + hotkey)")
-    if spec.dev_uri is not None:
-        # dev_bundle needs a coldkey URI; the hotkey URI stands in for it (the coldkey never signs here).
-        full = dev_bundle(spec.dev_uri, spec.dev_uri, settings)
-        bundle = KeyBundle(coldkey=None, coldkeypub=full.coldkeypub, hotkey=full.hotkey)
-    else:
-        assert spec.wallet is not None
-        bundle = wallet_bundle(spec.wallet, spec.hotkey or "default", spec.path, settings, need_coldkey=False)
-    check_not_forbidden(bundle, settings)
-    return bundle
+    return bundle_from_spec(spec, settings)
 
 
 def build_transports(settings: Settings, state_dir: Path) -> list[PhoneTransport]:
@@ -86,21 +80,37 @@ def parse_validators(items: Sequence[str]) -> dict[str, str]:
     return validators
 
 
-def host_options(settings: Settings, signer: KeyBundle, *, static_validators: dict[str, str],
-                 discover: bool = True) -> HostOptions:
+def apply_cli(settings: Settings, validators: Sequence[str] = (), *, no_discover: bool = False) -> Settings:
+    """The CLI overrides on top of the settings: ``--validator`` entries are added to ``MinerConfig.validators``
+    (the CLI wins for a hotkey listed in both) and ``--no-discover`` turns ``discover_validators`` off."""
+    miner = settings.miner
+    update: dict[str, object] = {}
+    extra = parse_validators(validators)
+    if extra:
+        update["validators"] = {**miner.validators, **extra}
+    if no_discover:
+        update["discover_validators"] = False
+    if not update:
+        return settings
+    return settings.model_copy(update={"miner": miner.model_copy(update=update)})
+
+
+def host_options(settings: Settings, signer: KeyBundle) -> HostOptions:
+    """Host options from the settings (static probe links from ``MinerConfig.validators``)."""
     miner = settings.miner
     return HostOptions(
         signer=signer, netuid=settings.netuid, timing=settings.timing, gateway_url=settings.gateway_url,
         host=HostInfo(country=miner.country, network=miner.network), state_dir=settings.state_dir("miner"),
         gateway_hotkey=settings.owner_hotkey, status_listen=miner.status_listen, public_listen=miner.public_listen,
-        public_url=miner.public_url, static_validators=static_validators, discover_validators=discover,
+        public_url=miner.public_url, static_validators=dict(miner.validators),
+        discover_validators=miner.discover_validators,
     )
 
 
-async def run(settings: Settings, *, static_validators: dict[str, str], discover: bool = True) -> None:
+async def run(settings: Settings) -> None:
     """Run one host until SIGTERM or SIGINT."""
     signer = load_signer(settings.miner.key, settings)
-    options = host_options(settings, signer, static_validators=static_validators, discover=discover)
+    options = host_options(settings, signer)
     transports = build_transports(settings, options.state_dir)
     chain = chain_from_settings(settings)
     await chain.connect()
@@ -119,14 +129,15 @@ async def run(settings: Settings, *, static_validators: dict[str, str], discover
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="spare-miner", description="Spare miner host")
     parser.add_argument("--validator", action="append", default=[], metavar="HOTKEY=URL",
-                        help="extra validator probe link (repeatable)")
-    parser.add_argument("--no-discover", action="store_true", help="do not dial validators from the metagraph")
+                        help="extra validator probe link, added to SPARE_MINER__VALIDATORS (repeatable)")
+    parser.add_argument("--no-discover", action="store_true",
+                        help="do not dial validators from the metagraph (SPARE_MINER__DISCOVER_VALIDATORS=false)")
     parser.add_argument("--text-logs", action="store_true", help="human-readable logs instead of JSON lines")
     args = parser.parse_args(argv)
     settings = load_settings()
     setup_logging("miner", settings.instance, json=not args.text_logs)
     try:
-        asyncio.run(run(settings, static_validators=parse_validators(args.validator), discover=not args.no_discover))
+        asyncio.run(run(apply_cli(settings, args.validator, no_discover=args.no_discover)))
     except ConfigError as exc:
         log.error("configuration error: %s", exc, extra={"event": "config_error"})
         return 2

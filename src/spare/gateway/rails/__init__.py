@@ -3,14 +3,11 @@
 from .base import PaymentRail, load_topup
 from .card import CardRail, WebhookSignatureError, stripe_signature, verify_stripe_signature
 from .fake import FakeRail
-from .gamma import GammaChallenge, GammaLink, GammaLinkRequest, GammaRail
+from .gamma import GammaRail
 
 __all__ = [
     "CardRail",
     "FakeRail",
-    "GammaChallenge",
-    "GammaLink",
-    "GammaLinkRequest",
     "GammaRail",
     "PaymentRail",
     "WebhookSignatureError",

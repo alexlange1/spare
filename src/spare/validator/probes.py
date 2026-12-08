@@ -6,12 +6,15 @@ order, until one answers:
 
 1. the miner's probe link to this validator (``SignNonce`` / ``NonceSigned``);
 2. the gateway relay ``POST /v1/relay/nonce`` (btauth, validator permit);
-3. the miner's optional public endpoint from its on-chain axon (btauth, receiver = miner hotkey).
+3. the miner's optional public endpoint from its on-chain axon (btauth, receiver = miner hotkey,
+   :data:`~spare.protocol.hub.PUBLIC_NONCE_PATH`).
 
 Outcome: ``OK`` (a valid signature), ``BAD_SIG`` (an answer that does not verify), ``TIMEOUT`` (a path reached the
-host or phone but no signature came back in time), ``UNKNOWN`` (no path was reachable at all: excluded from
-uptime, so a gateway outage costs miners nothing). Each probe is stored with its ledger period; whether the
-device was in that period's available set is decided at scoring time from the verified ``available_root``.
+host or phone but no signature came back in time, or the phone answered without signing: ``NonceSigned`` without a
+signature on the link, ``DEVICE_REFUSED`` or ``ACTION_TIMEOUT`` from the relay), ``UNKNOWN`` (no path was reachable
+at all, e.g. the relay's ``DEVICE_LOST``: excluded from uptime, so a gateway outage costs miners nothing). Each probe
+is stored with its ledger period; whether the device was in that period's available set is decided at scoring time
+from the verified ``available_root``.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from ..net.btauth import BtAuth
 from ..obs import METRICS
 from ..protocol.attest import NonceRequest, NonceResponse
 from ..protocol.common import b64d, new_nonce_hex
+from ..protocol.hub import PUBLIC_NONCE_PATH
 from ..protocol.renter import ErrorCode
 from ..protocol.status import ProbeOutcome
 from .chainwatch import MetagraphCache
@@ -41,8 +45,10 @@ from .store import ProbeRow, ValidatorStore, VerdictRow
 
 logger = logging.getLogger(__name__)
 
-PUBLIC_NONCE_PATH = "/v1/nonce"
 DEFAULT_CONCURRENCY = 32
+# Relay answers that mean the phone was reached but gave no signature: a failed probe, like an unsigned answer on the
+# probe link. DEVICE_LOST (the host is not on the gateway hub) stays unreachable.
+RELAY_FAILED_PROBE = frozenset({ErrorCode.ACTION_TIMEOUT, ErrorCode.DEVICE_REFUSED})
 PROBES = METRICS.counter("spare_validator_probes_total", "Liveness probes by outcome and path.", ("outcome", "path"))
 
 
@@ -180,8 +186,8 @@ class Prober:
                 response = await self._gateway.relay_nonce(request)
         except TimeoutError:
             return _Reach.UNREACHABLE
-        except GatewayUnavailable as exc:
-            return _Reach.TIMEOUT if exc.code is ErrorCode.ACTION_TIMEOUT else _Reach.UNREACHABLE
+        except GatewayUnavailable as exc:  # DEVICE_REFUSED and ACTION_TIMEOUT: the phone failed the probe
+            return _Reach.TIMEOUT if exc.code in RELAY_FAILED_PROBE else _Reach.UNREACHABLE
         except GatewayRequestError:
             return _Reach.UNREACHABLE  # DEVICE_LOST: the host is not on the gateway hub either
         except Exception as exc:  # a malformed relay answer is the gateway's fault, never the miner's

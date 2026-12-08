@@ -1,8 +1,9 @@
 """``spare-validator``: run a Spare validator until SIGTERM or SIGINT.
 
 Settings come from the environment (``SPARE_*``, see :class:`spare.config.Settings`). On dev networks with the
-sim trust anchors the simulation root must be pinned with ``--sim-root-spki`` or ``--sim-ca-dir`` (the miner's
-``<state>/simca``); the validator refuses the sim root on any chain whose genesis is Finney's or testnet's.
+sim trust anchors (``SPARE_TRUST_ANCHORS``) the simulation root is pinned by ``SPARE_SIM_ROOT_SPKI_SHA256``;
+``--sim-root-spki`` or ``--sim-ca-dir`` (the miner's ``<state>/simca``) override it. The validator refuses the sim
+root on any chain whose genesis is Finney's or testnet's.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="spare-validator", description="Run a Spare validator.")
-    parser.add_argument("--sim-root-spki", help="SHA-256 (hex) of the simulation root SPKI to pin (dev only)")
+    parser.add_argument("--sim-root-spki", help="SHA-256 (hex) of the simulation root SPKI to pin (dev only; "
+                                                "default: SPARE_SIM_ROOT_SPKI_SHA256)")
     parser.add_argument("--sim-ca-dir", type=Path, help="directory of a Spare sim CA whose root to pin (dev only)")
     parser.add_argument("--text-logs", action="store_true", help="human-readable logs instead of JSON lines")
     parser.add_argument("--log-level", default="INFO")
@@ -34,7 +36,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def sim_root_from_args(args: argparse.Namespace) -> str | None:
-    """The sim root pin from the CLI, if any (the CA directory must already exist: nothing is created)."""
+    """The sim root pin from the CLI, if any (the CA directory must already exist: nothing is created). None leaves
+    the pin to ``Settings.sim_root_spki_sha256``."""
     if args.sim_root_spki:
         return str(args.sim_root_spki).strip().lower()
     if args.sim_ca_dir is not None:

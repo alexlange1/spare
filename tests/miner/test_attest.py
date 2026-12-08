@@ -12,7 +12,9 @@ from spare.miner.attest import Attestor
 from spare.miner.fleet import Fleet
 from spare.miner.store import MinerStore
 from spare.protocol.attest import AttestationBundle, parse_device_set_payload
+from spare.protocol.attest import anchor_block as anchor_block_of
 from spare.protocol.hub import BundlePush
+from spare.protocol.status import RejectReason
 
 from .helpers import (
     HOST_INFO,
@@ -21,6 +23,7 @@ from .helpers import (
     FakeGateway,
     FlakyPhone,
     anchor_block,
+    bootstrap_chain,
     make_host,
     sim_phones,
     sim_verifier,
@@ -41,7 +44,7 @@ async def verify_all(chain: FakeChain, bundles: list[AttestationBundle], fleet: 
                                 status_list=status, announced_spec=phone.spec)
         assert verdict.ok, (verdict.reasons, [v.detail for v in verdict.violations])
         assert verdict.device_id is not None and "sim_root" in verdict.flags
-        assert bundle.anchor_block == bundle.attest_period * APB
+        assert bundle.anchor_block == anchor_block_of(bundle.attest_period, APB)
 
 
 async def test_host_bundles_verify_and_device_set_is_committed(tmp_path: Path, net: Net,
@@ -161,3 +164,40 @@ async def test_no_phones_no_commit(tmp_path: Path, net: Net) -> None:
                             publish=publish)
         assert await attestor.run_period(await chain.current_block() // APB) == []
     assert await chain.get_commitment(netuid, MINER.hotkey_ss58) is None
+
+
+async def test_period_zero_anchors_at_block_one_and_verifies(tmp_path: Path) -> None:
+    """A real chain's genesis block has no timestamp, so attestation period 0 anchors at block 1."""
+    apb = 400  # 20 s of 0.05 s blocks: the whole test runs inside period 0
+    chain, netuid = await bootstrap_chain(validators=())
+    fleet = Fleet(sim_phones(None, 1), miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO)
+    await fleet.start()
+
+    async def publish(bundle: AttestationBundle) -> None:
+        return None
+
+    try:
+        async with MinerStore(tmp_path / "s.sqlite3") as store:
+            attestor = Attestor(chain, fleet, store, signer=MINER, netuid=netuid, attest_period_blocks=apb,
+                                publish=publish)
+            assert await chain.current_block() < apb
+            (bundle,) = await attestor.run_period(0)
+        assert (bundle.attest_period, bundle.anchor_block) == (0, 1) and anchor_block_of(0, apb) == 1
+        assert bundle.anchor_block_hash == await chain.block_hash(1)
+        config = await sim_verifier(chain, apb=apb)
+        phone = fleet.by_pub(bundle.device_pub)
+        assert phone is not None
+        status = StatusList.disabled_list()
+        verdict = verify_bundle(bundle, config=config, anchor=await anchor_block(chain, 1), current_attest_period=0,
+                                status_list=status, announced_spec=phone.spec)
+        assert verdict.ok, (verdict.reasons, [v.detail for v in verdict.violations])
+        commit = await chain.get_commitment(netuid, MINER.hotkey_ss58)
+        assert commit is not None and parse_device_set_payload(commit.data) == (0, 1, sorted_ascii_root(
+            [bundle.device_pub]))
+        genesis = bundle.model_copy(update={"anchor_block": 0})  # the old rule: period 0 at the genesis block
+        refused = verify_bundle(genesis, config=config, anchor=await anchor_block(chain, 0), current_attest_period=0,
+                                status_list=status, announced_spec=phone.spec)
+        assert RejectReason.ANCHOR in refused.reasons
+    finally:
+        await fleet.close()
+        await chain.close()

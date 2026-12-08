@@ -7,8 +7,9 @@ Three faces, one ``httpx.AsyncClient``:
 * **relay** (btauth, validator permit): the fallback path for liveness nonces and bundles (D8).
 
 Errors: :class:`GatewayUnavailable` for transport failures and 5xx answers (the gateway is down or withholding:
-never the miner's fault), :class:`GatewayRequestError` for other non-2xx answers, with the parsed ``ErrorBody``
-code when the gateway sent one. Nothing here logs the API key.
+never the miner's fault, except the relay's ``ACTION_TIMEOUT`` and ``DEVICE_REFUSED`` codes, which report the
+phone), :class:`GatewayRequestError` for other non-2xx answers, with the parsed ``ErrorBody`` code when the gateway
+sent one. Nothing here logs the API key.
 """
 
 from __future__ import annotations
@@ -31,12 +32,10 @@ from ..protocol.ledger import PeriodFile
 from ..protocol.receipts import Receipt
 from ..protocol.renter import AccountCreated, Balance, ErrorBody, ErrorCode, LeaseClosed, Topup, TopupCreate
 from ..protocol.status import LedgerHead
+from ..protocol.trust import parse_trust_message
 
 logger = logging.getLogger(__name__)
 
-TRUST_PREFIX = "spare-trust"
-_TRUST_RE = re.compile(r"^spare-trust:gateway_key:([1-9A-HJ-NP-Za-km-z]{46,50}):buyback:([1-9A-HJ-NP-Za-km-z]{46,50})"
-                       r":(\d{1,12})$")
 _SIG_RE = re.compile(r"^[0-9a-f]{128}$")
 _ACTION = TypeAdapter(Action)
 _OFFERS = TypeAdapter(list[Offer])
@@ -52,7 +51,8 @@ class GatewayError(Exception):
 
 
 class GatewayUnavailable(GatewayError):
-    """Transport failure, timeout or a 5xx answer (``status``/``code`` set for an HTTP answer)."""
+    """Transport failure, timeout or a 5xx answer (``status``/``code`` set for an HTTP answer). On the relay,
+    ``code`` tells the phone's own failures (``ACTION_TIMEOUT``, ``DEVICE_REFUSED``) apart from the gateway's."""
 
     def __init__(self, message: str, *, status: int | None = None, code: ErrorCode | None = None) -> None:
         super().__init__(message)
@@ -75,10 +75,12 @@ class GatewayProtocolError(GatewayError):
 
 @dataclass(frozen=True)
 class TrustDocument:
-    """``GET /v1/trust``: the owner-coldkey-signed message naming the gateway key and the buyback coldkey.
+    """``GET /v1/trust`` (:class:`~spare.protocol.trust.TrustInfo`): the owner-coldkey-signed message naming the
+    gateway key and the buyback coldkey.
 
     Only ``message`` and ``signature`` are trusted, after :meth:`verify`; the gateway key and buyback coldkey are
-    parsed from the signed message itself, never from unsigned fields of the response.
+    parsed from the signed message itself (:func:`~spare.protocol.trust.parse_trust_message`), never from unsigned
+    fields of the response. A message without a buyback coldkey is refused.
     """
 
     message: str
@@ -97,11 +99,12 @@ class TrustDocument:
         if not isinstance(message, str) or not isinstance(signature, str):
             raise GatewayProtocolError("trust document needs 'message' and 'signature'")
         signature = signature.lower().removeprefix("0x")
-        match = _TRUST_RE.match(message)
-        if match is None or not _SIG_RE.match(signature):
+        parsed = parse_trust_message(message)
+        if parsed is None or not parsed[1] or not _SIG_RE.match(signature):
             raise GatewayProtocolError("trust document message or signature is malformed")
-        return cls(message=message, signature=signature, gateway_key=match.group(1),
-                   buyback_coldkey=match.group(2), revision=int(match.group(3)))
+        gateway_key, buyback_coldkey, revision = parsed
+        return cls(message=message, signature=signature, gateway_key=gateway_key, buyback_coldkey=buyback_coldkey,
+                   revision=revision)
 
     def verify(self, owner_coldkey_ss58: str) -> bool:
         """True if the subnet owner coldkey signed ``message`` (sr25519 over the ASCII bytes)."""

@@ -17,14 +17,14 @@ from spare.attestation.bundle import AnchorBlock, VerifierConfig, verify_bundle,
 from spare.attestation.roots import TrustAnchors
 from spare.attestation.simca import SimCA
 from spare.attestation.status import StatusList
-from spare.config import Network, Settings, SimPhoneSpec, ValidatorConfig
+from spare.config import Network, Settings, SimPhoneSpec
 from spare.crypto import p256
 from spare.phones.agent_client import AgentError, AgentTimeoutError
 from spare.phones.sim import SimPhone, SimPhoneError, SimPhoneTimeouts, build_sim_phones
 from spare.phones.sim.phone import SIM_CA_DIR
 from spare.phones.transport import PhoneError, PhoneTransport
 from spare.protocol.agent import ERR_INTERNAL
-from spare.protocol.attest import AttestationBundle
+from spare.protocol.attest import AttestationBundle, anchor_block
 from spare.protocol.common import b64e
 from spare.protocol.devices import HostInfo
 from spare.protocol.leases import (
@@ -92,6 +92,7 @@ async def test_is_a_phone_transport(phones: Phones) -> None:
     caps = await phone.capabilities()
     assert caps.device_owner and caps.id_attestation and not caps.strongbox
     assert caps.extra["simulated"] == "true"
+    assert (caps.extra["headless_system_user"], caps.extra["multi_user"]) == ("false", "true")
 
 
 async def test_health_reports_status(phones: Phones) -> None:
@@ -106,10 +107,10 @@ async def test_announced_spec_and_bundle_verify(phones: Phones, ca: SimCA) -> No
     identity_chain = await phone.identity_chain(HOTKEY)
     assert await phone.identity_chain(HOTKEY) == identity_chain  # enrolls once
     proof = await phone.serial_attestation(ANCHOR_HASH, HOTKEY)
-    settings = Settings(network=Network.MOCK, validator=ValidatorConfig(trust_anchors="sim", status_list="none"))
-    config = VerifierConfig.from_settings(settings, TrustAnchors.from_settings(
-        settings, DEV_GENESIS, sim_root_spki_sha256=ca.root_spki_sha256))
-    block = 3 * config.attest_period_blocks
+    settings = Settings(network=Network.MOCK, trust_anchors="sim", status_list="none",
+                        sim_root_spki_sha256=ca.root_spki_sha256)
+    config = VerifierConfig.from_settings(settings, TrustAnchors.from_settings(settings, DEV_GENESIS))
+    block = anchor_block(3, config.attest_period_blocks)
     device_pub = phone.agent.device_pub
     assert device_pub is not None
     bundle = AttestationBundle(
@@ -168,6 +169,31 @@ async def test_full_session(phones: Phones) -> None:
     assert await phone.end_session(LEASE) is None  # idempotent
     assert (await phone.perform(ListElementsAction())).error_code is ActionError.NOT_IN_SESSION
     assert phone.screen.foreground_package is None
+
+
+async def test_resume_session_after_a_host_restart(phones: Phones) -> None:
+    phone = phones.one()
+    await in_session(phone)
+    await phone.close()  # the host stops; the phone keeps its key and the open session
+    assert phone.agent.open_lease_id == LEASE
+    assert (await phone.perform(TapAction(x=5, y=5))).error_code is ActionError.NOT_IN_SESSION
+    assert not await phone.resume_session("ls_" + "4" * 24)  # not the lease the phone runs
+    assert await phone.resume_session(LEASE)
+    assert (await phone.perform(TapAction(x=5, y=5))).ok
+    assert await phone.frame()
+    assert (await phone.tick(LEASE)).body.kind is ReceiptKind.TICK
+    end = await phone.end_session(LEASE)
+    assert end is not None and end.body.kind is ReceiptKind.END
+    assert not await phone.resume_session(LEASE)  # nothing is open any more
+
+
+async def test_resume_session_refuses_a_session_lost_to_a_reboot(phones: Phones) -> None:
+    phone = phones.one()
+    await in_session(phone)
+    await phone.close()
+    phone.agent.reboot()
+    assert not await phone.resume_session(LEASE)
+    assert (await phone.perform(TapAction(x=5, y=5))).error_code is ActionError.NOT_IN_SESSION
 
 
 async def test_each_session_starts_from_a_fresh_user(phones: Phones) -> None:
