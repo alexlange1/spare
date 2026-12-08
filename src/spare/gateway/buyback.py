@@ -70,7 +70,7 @@ class BuybackService:
         self._interval_s = interval_s
         timing = settings.timing
         self._every = timing.buyback_interval_periods
-        # a card leaf of period p is scored up to the window whose card periods end at p, i.e. last = p + this
+        # a card leaf of period p is scored up to the window whose card periods start at p: its last = p + this
         self._scored_until = card_usage_delay(self._every, timing.settlement_periods) + timing.window_periods - 1
         self._searched: dict[tuple[int, str], int] = {}  # pending burn -> last block searched for its event
         self._period_ms = settings.timing.ledger_period_ms

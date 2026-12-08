@@ -23,7 +23,6 @@ from spare.protocol.status import PeriodVerdict
 from spare.protocol.trust import TrustInfo, trust_message
 from spare.validator.gateway_client import GatewayProtocolError, TrustDocument
 from spare.validator.ledger_check import allocation_choice, sample_leaves, verified_available
-from spare.validator.runner import ScoringWindow
 from spare.validator.service import ValidatorService
 from spare.validator.store import META_FIRST_LEDGER_PERIOD, META_LEDGER_FROM, META_SAMPLE_KEY, ValidatorStore
 from tests.scoring.builders import hotkey, lease_leaf
@@ -232,15 +231,13 @@ async def test_scoring_periods_carry_up_time_only_with_a_verified_available_set(
     await world.advance(7)
     await _check(world, service)
     first = world.gateway.first_period
-    window = ScoringWindow(first_period=first, last_period=first + 2, start_block=0, end_block=0, start_ms=0,
-                           end_ms=0, current_attest_period=0)
-    periods, _headers, _ignored = await service.runner._periods(window)  # noqa: SLF001
+    periods, _headers = await service.runner._periods(first, first + 2)  # noqa: SLF001
     assert all(p.verdict is V.GOOD and p.up_ms == world.period_ms for p in periods)
     assert all(p.available == (AvailableEntry(phone_pub, world.period_ms),) for p in periods)
     async with service.store._lock:  # noqa: SLF001 - as if the available set of the second period never arrived
         await service.store._conn().execute("DELETE FROM period_available_checked WHERE period = ?", (first + 1,))
         await service.store._conn().commit()
-    periods, _headers, _ignored = await service.runner._periods(window)  # noqa: SLF001
+    periods, _headers = await service.runner._periods(first, first + 2)  # noqa: SLF001
     assert [(p.up_ms, len(p.available)) for p in periods] == [(world.period_ms, 1), (0, 0), (world.period_ms, 1)]
 
 

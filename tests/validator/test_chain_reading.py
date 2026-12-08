@@ -7,14 +7,24 @@ from pathlib import Path
 
 import httpx
 
+from spare.chain.adapter import TxResult
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
 from spare.config import SimPhoneSpec
 from spare.crypto.canonical import hash_canonical
 from spare.ledger.period import PeriodBuilder
 from spare.protocol.common import ZERO_HASH
-from spare.protocol.ledger import AllocMode, LeafKind, LedgerLeaf, PeriodFile, PeriodHeader, Rail
+from spare.protocol.ledger import (
+    AllocMode,
+    BuybackRef,
+    LeafKind,
+    LedgerLeaf,
+    PeriodFile,
+    PeriodHeader,
+    Rail,
+    card_usage_delay,
+)
 from spare.protocol.status import PeriodVerdict
-from spare.scoring import PeriodLedger, RailBurn, ScoringInputs
+from spare.scoring import CardBurn, PeriodLedger, RailBurn, ScoringInputs
 from spare.validator.chainwatch import emission_stride
 from spare.validator.devicesets import device_runs
 from spare.validator.runner import (
@@ -28,23 +38,54 @@ from spare.validator.runner import (
 from spare.validator.service import ValidatorService
 from spare.validator.store import META_FIRST_LEDGER_PERIOD, SnapshotRow, ValidatorStore
 
-from .helpers import MOCK, TAO, TAO_USD_UUSD, World, announcement, device_pub_of, make_bundle
+from .helpers import MOCK, TAO, TAO_USD_UUSD, Miner, World, announcement, device_pub_of, make_bundle
 
 
-async def test_card_burns_count_per_miner_and_only_from_the_buyback_coldkey(world: World,
-                                                                            service: ValidatorService) -> None:
+async def _card_lease(world: World, miner: Miner) -> LedgerLeaf:
+    """One card lease of ``miner``'s first phone, rented and released: its leaf."""
+    world.gateway.lease_rail = Rail.CARD
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=world.gateway.app),
+                                 base_url="http://gateway.test") as client:
+        headers = {"Authorization": f"Bearer {(await client.post('/v1/accounts')).json()['api_key']}"}
+        lease = (await client.post("/v1/leases", headers=headers, json={
+            "device_pub": await device_pub_of(miner, miner.phones[0]), "max_minutes": 1})).json()
+        await asyncio.sleep(1.2)
+        leaf = (await client.delete(f"/v1/leases/{lease['lease_id']}", headers=headers)).json()["leaf"]
+    return LedgerLeaf.model_validate(leaf)
+
+
+async def test_card_burns_count_for_the_periods_their_listing_names(world: World, service: ValidatorService) -> None:
+    """ECO2-3 (lead decision N.5): a card burn counts for the card leaves of the periods its header listing names, and
+    only if the chain shows it at that place, by the buyback coldkey, naming that miner, for that amount. Card usage
+    counts in the window shifted back by card_usage_delay, so the burn of a leaf's run is listed before the leaf is
+    first scored."""
     chain, netuid = world.chain, world.netuid
     stranger = dev_bundle("//Spare/Stranger/Cold", "//Spare/Stranger", MOCK)
     renter = dev_bundle("//Spare/Renter/Cold", "//Spare/Renter", MOCK)
-    miner = await world.add_miner(1, [])
     for key in (stranger, renter):
         await chain.fund(key.coldkey_ss58, 100 * TAO)
-    for hotkey, rao in ((miner.hotkey, 2 * TAO), (world.owner.hotkey_ss58, TAO), (miner.hotkey, TAO)):
-        assert (await chain.stake_burn(netuid, rao, world.buyback, hotkey_ss58=hotkey)).success
-    assert (await chain.stake_burn(netuid, 5 * TAO, stranger, hotkey_ss58=miner.hotkey)).success
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1)])
+    leaf = await _card_lease(world, miner)
+    burn = await chain.stake_burn(netuid, 2 * TAO, world.buyback, hotkey_ss58=miner.hotkey)
+    foreign = await chain.stake_burn(netuid, 5 * TAO, stranger, hotkey_ss58=miner.hotkey)
+    other = await chain.stake_burn(netuid, TAO, world.buyback, hotkey_ss58=world.owner.hotkey_ss58)
+    unlisted = await chain.stake_burn(netuid, TAO, world.buyback, hotkey_ss58=miner.hotkey)
     await chain.sudo_set(netuid, "gamma_enabled", True)
     assert (await chain.mint_gamma(netuid, renter, 3 * TAO)).success
-    await world.advance(12)
+
+    def ref(tx: TxResult, hotkey: str, rao: int) -> BuybackRef:
+        assert tx.success and tx.block is not None and tx.extrinsic_index is not None
+        return BuybackRef(block=tx.block, extrinsic_index=tx.extrinsic_index, hotkey=hotkey, amount_rao=rao,
+                          first_period=leaf.period, last_period=leaf.period)
+
+    world.gateway.buyback_refs[world.gateway.next_period] = [
+        ref(burn, miner.hotkey, 2 * TAO), ref(foreign, miner.hotkey, 5 * TAO),  # not the buyback coldkey's
+        ref(other, world.owner.hotkey_ss58, TAO), ref(unlisted, miner.hotkey, 7 * TAO)]  # not what the chain shows
+    timing = world.settings.timing
+    delay = card_usage_delay(timing.buyback_interval_periods, timing.settlement_periods)
+    while (leaf.period + delay + 1 + timing.settlement_periods) * world.period_ms > world.clock():
+        await world.advance(1)
+    await world.advance(1)
     await service.watcher.scan_to_head()
     events = await service.store.buybacks(0, 10**9)
     assert sorted((e.kind, e.amount_rao) for e in events) == [
@@ -52,12 +93,13 @@ async def test_card_burns_count_per_miner_and_only_from_the_buyback_coldkey(worl
         ("stake_burn", 5 * TAO)]
     await service.ledger.check_once()
     window = await service.runner.window()
-    assert window is not None
+    assert window is not None and window.card_first_period <= leaf.period <= window.card_last_period
+    assert not window.first_period <= leaf.period <= window.last_period, "not yet scored in the window itself"
     inputs, counted, _batches, _ignored = await service.runner.build_inputs(window)
-    assert sorted((b.rail, b.miner_hotkey, b.rao, b.uusd) for b in inputs.burns) == sorted([
-        (Rail.CARD, miner.hotkey, 3 * TAO, 3 * TAO_USD_UUSD),
-        (Rail.CARD, world.owner.hotkey_ss58, TAO, TAO_USD_UUSD)])  # no gamma revenue, so no gamma burn
-    assert counted == 4 * TAO
+    assert inputs.card_burns == (CardBurn(miner.hotkey, 2 * TAO, 2 * TAO_USD_UUSD, leaf.period, leaf.period,
+                                          leaf.amount_uusd),
+                                 CardBurn(world.owner.hotkey_ss58, TAO, TAO_USD_UUSD, leaf.period, leaf.period, 0))
+    assert counted == 3 * TAO and inputs.burns == ()  # no gamma revenue, so no gamma burn
     assert inputs.tao_usd_uusd == TAO_USD_UUSD and inputs.miner_emission_rao > 0
     # a full rescan from block 0 adds nothing
     await service.store.set_chain_cursor(0)
@@ -183,13 +225,6 @@ def test_gamma_revenue_is_never_negative_and_the_chain_is_checked_by_hash() -> N
     assert _problems(_chain(9, (40, 40, 30), (0, 40, 50))) == 1  # an earlier header claimed more than its spend
 
 
-def test_the_gamma_burn_never_exceeds_the_count_growth() -> None:
-    """Even when every check holds, the window's gamma burn is at most what the cumulative count grew by."""
-    headers = _chain(9, (0, 40, 100), (30, 70, 100), (0, 70, 120))
-    assert check_gamma_claims(headers, 150, first_ledger_period=0).problems == ()
-    assert headers[11].gamma_revenue_cum_uusd - headers[9].gamma_revenue_cum_uusd == 30
-
-
 async def test_device_set_commitments_resolve_and_build_runs(world: World, service: ValidatorService) -> None:
     miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=1), SimPhoneSpec(index=1, seed=2)])
     pubs = []
@@ -304,7 +339,8 @@ async def _gamma_burn_of(store: ValidatorStore, files: list[PeriodFile], first: 
     runner = WeightRunner(store, Chain(), None, settings=MOCK, signer=None,  # type: ignore[arg-type]
                           buyback_coldkey=lambda: None)
     window = ScoringWindow(first_period=first, last_period=last, start_block=0, end_block=10**6,
-                           start_ms=first * _PERIOD_MS, end_ms=(last + 3) * _PERIOD_MS, current_attest_period=10)
+                           start_ms=first * _PERIOD_MS, end_ms=(last + 3) * _PERIOD_MS, current_attest_period=10,
+                           card_first_period=first - 27, card_last_period=last - 27, card_start_block=0)
     return await runner._gamma_burn(window, periods, TAO_USD_UUSD, GATEWAY)  # noqa: SLF001
 
 

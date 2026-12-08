@@ -17,6 +17,7 @@ from spare.config import Economics
 from spare.protocol.ledger import AllocMode, AvailableEntry, DemandStat, LeafKind, LedgerLeaf, Rail
 from spare.protocol.status import PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
+    CardBurn,
     DeviceRecord,
     DeviceSetCommit,
     HiddenJobResult,
@@ -24,6 +25,7 @@ from spare.scoring import (
     PeriodLedger,
     ProbeResult,
     RailBurn,
+    Refund,
     ScoringInputs,
 )
 
@@ -93,6 +95,26 @@ def adjustment_leaf(n: int, *, period: int, uid: int, pub: int, amount: int, rai
         demand_class="pixel-8a", start_ms=0, end_ms=0, receipts_root=_hex("receipts", n), receipt_count=0,
         gateway_nonce=_hex("nonce", n), alloc=AllocMode.FILTER, candidate_count=1, candidates_root=_hex("cand", n),
     )
+
+
+def refund(n: int, *, period: int, uid: int, pub: int, amount: int, adj_seq: int = 1) -> Refund:
+    """A checked card refund (``amount <= 0``) of lease ``n`` on ``device_pub(pub)`` of ``hotkey(uid)``."""
+    return Refund(lease_id=lease_id(n), adj_seq=adj_seq, period=period, miner_hotkey=hotkey(uid),
+                  device_pub=device_pub(pub), amount_uusd=amount)
+
+
+def card_burn(uid: int, uusd: int, price: int, *, periods: tuple[int, int] = (0, 10**6),
+              revenue: int | None = None) -> CardBurn:
+    """The buyback coldkey's burn naming ``hotkey(uid)``, worth ``uusd`` at ``price``, for its card revenue of
+    ``periods`` (``revenue``: β × revenue = ``uusd`` by default, a burn that covers it exactly)."""
+    return CardBurn(miner_hotkey=hotkey(uid), rao=uusd * RAO // price, uusd=uusd, first_period=periods[0],
+                    last_period=periods[1], revenue_uusd=uusd * 5 // 4 if revenue is None else revenue)
+
+
+def card_revenue(leaves: list[LedgerLeaf] | tuple[LedgerLeaf, ...], uid: int) -> int:
+    """``hotkey(uid)``'s gross card lease revenue among ``leaves``."""
+    return sum(x.amount_uusd for x in leaves if x.rail is Rail.CARD and x.kind is LeafKind.LEASE
+               and x.miner_hotkey == hotkey(uid))
 
 
 def jobs(dev_id: int, outcomes: list[bool], start: int = 0) -> list[HiddenJobResult]:
@@ -172,6 +194,7 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
     pubs = list(range(len(devices)))
     lease_counter = itertools.count(1)
     periods = []
+    refunds = []
     for period in range(3):
         leaves = []
         for _ in range(draw(st.integers(0, 4))):
@@ -183,9 +206,10 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
             n = next(lease_counter)
             leaves.append(lease_leaf(n, period=period, uid=d.uid, pub=d_index, amount=draw(st.integers(0, 50_000_000)),
                                      rail=rail, cls=d.demand_class))
-            if draw(st.integers(0, 5)) == 0:
-                leaves.append(adjustment_leaf(n, period=period, uid=d.uid, pub=d_index,
-                                              amount=-draw(st.integers(0, 60_000_000)), rail=rail))
+            if draw(st.integers(0, 5)) == 0:  # a refund, sometimes of a hotkey nobody holds a uid for
+                owner = draw(st.sampled_from([d.uid, 97]))
+                refunds.append(refund(n, period=period, uid=owner, pub=d_index,
+                                      amount=-draw(st.integers(0, 60_000_000))))
         claims = {r.value: draw(st.integers(0, 100_000_000)) for r in Rail if draw(st.booleans())}
         up_ms = draw(st.integers(0, 10_000))
         entries = []
@@ -206,19 +230,25 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
         for k, (outcome, period) in enumerate(draw(st.lists(st.tuples(OUTCOMES, st.integers(0, 3)), max_size=6))):
             probe_list.extend(probes(i, [outcome], period=period, start=k))
     price = draw(st.sampled_from([None, 1_000_000, 400_000_000]) | st.integers(1_000_000, 1_000_000_000))
-    burns = [  # gamma and fake are pooled; card burns name a miner (sometimes one without devices)
+    burns = [  # gamma and fake are pooled
         RailBurn(r, draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)))
         for r in (Rail.FAKE, Rail.GAMMA)
         if draw(st.integers(0, 3)) > 0
     ]
-    burns += [
-        RailBurn(Rail.CARD, draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)), miner_hotkey=hk)
-        for hk in sorted({d.miner_hotkey for d in devices} | {hotkey(98)})
-        if draw(st.integers(0, 2)) > 0
-    ]
+    card_periods = tuple(periods)  # the card periods overlap the window (as on testnet)
+    card_burns = []  # card burns name a miner (sometimes one without devices) and the periods they cover
+    for uid in sorted({d.uid for d in devices} | {98}):
+        for _ in range(draw(st.integers(0, 2))):
+            first = draw(st.integers(0, 2))
+            last = draw(st.integers(first, 3))
+            shown = sum(card_revenue(p.leaves, uid) for p in card_periods
+                        if p.verdict is PeriodVerdict.GOOD and first <= p.period <= last)
+            card_burns.append(CardBurn(hotkey(uid), draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)),
+                                       first, last, shown + draw(st.integers(0, 50_000_000))))
     bindings = ()
     if devices and draw(st.integers(0, 4)) == 0:
         bindings = (KidBinding(devices[0].device_pub, device_id(99)),)
+    owner = draw(st.sampled_from([None, hotkey(3)]))
     return ScoringInputs(
         economics=ECON,
         dev_network=draw(st.booleans()) if dev_network is None else dev_network,
@@ -231,9 +261,14 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
         hidden_jobs=tuple(hidden),
         probes=tuple(probe_list),
         periods=tuple(periods),
+        card_periods=card_periods,
         burns=tuple(burns),
+        card_burns=tuple(card_burns),
+        refunds=tuple(refunds),
+        device_ids={device_pub(i): device_id(i) for i in range(len(devices) + 2)},  # two phones no longer seen
+        hotkey_uids={hotkey(uid): uid for uid in ({d.uid for d in devices} | {98})},
         demand=draw(demand_tables()),
-        owner_hotkey=draw(st.sampled_from([None, hotkey(3)])),
+        owner_hotkey=owner,
         gateway_fraud=draw(st.integers(0, 9)) == 0,
     )
 
@@ -252,6 +287,9 @@ def shuffled(inputs: ScoringInputs, draw: st.DrawFn) -> ScoringInputs:
         hidden_jobs=perm(inputs.hidden_jobs),
         probes=perm(inputs.probes),
         periods=tuple(replace(p, leaves=perm(p.leaves), available=perm(p.available)) for p in perm(inputs.periods)),
+        card_periods=tuple(replace(p, leaves=perm(p.leaves)) for p in perm(inputs.card_periods)),
         burns=perm(inputs.burns),
+        card_burns=perm(inputs.card_burns),
+        refunds=perm(inputs.refunds),
         demand={cls: perm(inputs.demand[cls]) for cls in reversed(sorted(inputs.demand))},
     )

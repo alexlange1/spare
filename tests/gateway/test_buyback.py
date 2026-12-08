@@ -4,6 +4,7 @@ amounts, and reconciliation that never burns twice (also when the node pruned th
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from fractions import Fraction
@@ -22,7 +23,20 @@ from spare.gateway.keys import GatewayKeys, load_keys
 from spare.ledger.leaves import build_adjustment_leaf
 from spare.ledger.period import PeriodBuilder
 from spare.protocol.common import RAO_PER_TAO, ZERO_HASH
-from spare.protocol.ledger import AllocMode, LeafKind, LedgerLeaf, PeriodFile, Rail
+from spare.protocol.ledger import (
+    AllocMode,
+    BuybackRef,
+    LeafKind,
+    LedgerLeaf,
+    PeriodFile,
+    Rail,
+    card_burn_span,
+    card_usage_delay,
+)
+from spare.protocol.status import PeriodVerdict
+from spare.scoring import PeriodLedger, UsageDevice, compute_usage
+from spare.validator.runner import card_burns
+from spare.validator.store import BuybackRow
 
 from .env import DEV, OWNER_URI, EnvFactory, make_settings, phone, until
 
@@ -124,8 +138,8 @@ class Rig:
             return [dict(r) for r in await tx.all("SELECT * FROM buyback_burns ORDER BY run_last_period, hotkey")]
 
 
-@pytest.fixture
-async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
+@contextlib.asynccontextmanager
+async def _rig(tmp_path: Path, timing: dict[str, float] | None = None) -> AsyncIterator[Rig]:
     chain = FakeChain()  # instant seal
     owner = dev_bundle(OWNER_URI, OWNER_URI, DEV)
     await chain.fund(owner.coldkey_ss58, 2_000 * RAO_PER_TAO)
@@ -134,9 +148,9 @@ async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
     for miner in miners:
         await chain.fund(miner.coldkey_ss58, 10 * RAO_PER_TAO)
         await chain.register(netuid, miner)
-    settings = make_settings(tmp_path / "data", 1)
+    settings = make_settings(tmp_path / "data", 1, timing=timing)
     keys = load_keys(settings)
-    await chain.fund(keys.buyback_coldkey or "", 100 * RAO_PER_TAO)
+    await chain.fund(keys.buyback_coldkey or "", 1_000 * RAO_PER_TAO)
     await chain.set_tao_usd(PRICE)
     db = Database(tmp_path / "buyback.sqlite3")
     await db.open()
@@ -144,6 +158,12 @@ async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
         yield Rig(chain, settings, keys, db, netuid, miners)
     finally:
         await db.close()
+
+
+@pytest.fixture
+async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
+    async with _rig(tmp_path) as made:
+        yield made
 
 
 async def test_one_burn_per_miner_for_gross_revenue(rig: Rig) -> None:
@@ -397,3 +417,73 @@ async def test_a_refused_burn_is_owed_again(rig: Rig) -> None:
     assert [(e.hotkey, e.amount_rao) for e in await rig.burns()] == [(rig.miners[0].hotkey_ss58, 16_000_000)]
     assert [(r["status"], r["first_period"], r["run_last_period"]) for r in await rig.rows()] == [
         ("failed", FIRST, last), ("done", FIRST, nxt)]
+
+
+# ---------------------------------------------------------------------------------------------- what miners are paid
+
+
+PROD_RUNS = {"window_periods": 24, "buyback_interval_periods": 24, "settlement_periods": 2}  # the prod profile's
+
+
+async def _pay_fraction(rig: Rig, revenue: dict[int, int]) -> Fraction:
+    """Miner 0 earns ``revenue`` (period offset from FIRST -> one card lease worth that many uusd). The real
+    BuybackService plans and sends the burns after every close; each is listed in the header of the period after its
+    run. Every window that pays one of the leaves is then scored as validators do (validator.runner.card_burns over
+    the listings up to its last period, then the usage pay), and its pay counts for one period of the window (one
+    weight set per period). Returns what the miner was paid over κ × β × its revenue."""
+    timing = rig.settings.timing
+    width = timing.window_periods
+    delay = card_usage_delay(timing.buyback_interval_periods, timing.settlement_periods)
+    span = card_burn_span(timing.buyback_interval_periods, timing.settlement_periods, width)
+    service, hotkey = rig.service(), rig.miners[0].hotkey_ss58
+    leaves: dict[int, LedgerLeaf] = {}
+    for offset in range(max(revenue) + 4 * timing.buyback_interval_periods):
+        if revenue.get(offset):
+            leaves[rig.next_period] = rig.leaf(offset + 1, 0, revenue[offset])
+        closed = await rig.close([leaves[rig.next_period]] if rig.next_period in leaves else [])
+        await service.plan(closed)
+        await service.step()
+    events = {(e.block, e.extrinsic_index): BuybackRow(e.block, e.extrinsic_index, e.kind, e.signer_coldkey, e.hotkey,
+                                                       e.amount_rao) for e in await rig.burns()}
+    listings = [(row["run_last_period"] + 1, BuybackRef(
+        block=row["block"], extrinsic_index=row["extrinsic_index"], hotkey=row["hotkey"], amount_rao=row["amount_rao"],
+        first_period=row["first_period"], last_period=row["run_last_period"]))
+        for row in await rig.rows() if row["status"] == "done"]
+    paid = Fraction(0)
+    for last in range(min(leaves) + delay, max(leaves) + delay + width):
+        first_card, last_card = last - width + 1 - delay, last - delay
+        burns = card_burns([ref for listed, ref in listings if listed <= last], events, first_period=first_card,
+                           last_period=last_card, span=span, known_from=FIRST, tao_usd=PRICE,
+                           revenue=lambda key, p: leaves[p].amount_uusd if p in leaves and key == hotkey else 0)
+        card = [PeriodLedger(p, PeriodVerdict.GOOD, (leaves[p],) if p in leaves else ())
+                for p in range(first_card, last_card + 1)]
+        usage = compute_usage(periods=[], card_periods=card, devices={HEX: UsageDevice(1, hotkey, "pixel-8a")}, dw={},
+                              burns=[], card_burns=burns, debts_uusd={}, economics=rig.settings.economics,
+                              dev_network=False, emission_rao=10**18, tao_usd_uusd=PRICE, gateway_fraud=False)
+        paid += usage.alloc_rao.get(1, Fraction(0)) * PRICE / RAO_PER_TAO / width
+    return paid / (Fraction(19, 25) * sum(revenue.values()))
+
+
+@pytest.mark.parametrize("offset", [0, 6, 12, 18, 23])
+async def test_a_one_off_rental_is_paid_in_full_wherever_it_falls_in_a_run(tmp_path: Path, offset: int) -> None:
+    """ECO2-3: a $30 rental used to be paid 8 %, 33 %, 58 %, 83 % or 100 % by its place in the 24-period buyback run,
+    because windows that held it before its burn got nothing. Card usage now counts card_usage_delay periods behind
+    the window, so every window that pays it sees the burn covering it."""
+    async with _rig(tmp_path, PROD_RUNS) as prod:
+        assert await _pay_fraction(prod, {offset: 30_000_000}) == 1
+
+
+async def test_steady_card_revenue_is_paid_in_full(tmp_path: Path) -> None:
+    async with _rig(tmp_path, PROD_RUNS) as prod:
+        assert await _pay_fraction(prod, {p: 1_800_000 for p in range(24 * 4)}) == 1
+
+
+async def test_a_small_miner_is_paid_most_of_its_revenue(tmp_path: Path) -> None:
+    """ECO2-3: $0.30 of card rentals a day is β x revenue below the chain's minimum burn, so it is carried to the next
+    run and burned at the minimum before it would leave the card window (lead decision N.5): a day's revenue is paid
+    in full when its run burns it, the revenue carried a run only in the windows after that burn (77 % in all for
+    rentals 10 periods into the run). It was paid 22 % when the burns of every run were matched to whatever the
+    window held."""
+    async with _rig(tmp_path, PROD_RUNS) as prod:
+        frac = await _pay_fraction(prod, {24 * d + 10: 300_000 for d in range(8)})
+    assert Fraction(3, 4) < frac < 1

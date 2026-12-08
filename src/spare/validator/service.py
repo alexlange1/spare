@@ -33,6 +33,7 @@ from ..chain.adapter import ChainAdapter, ChainError
 from ..chain.keys import KeyBundle, bundle_from_spec
 from ..config import NetworkMismatch, Settings, check_chain_matches_network
 from ..net.btauth import InMemoryNonceStore
+from ..protocol.ledger import card_usage_delay
 from ..protocol.status import ValidatorStatus
 from .bundles import BundleService
 from .chainwatch import MIN_MISS_REFRESH_S, ChainWatcher, MetagraphCache
@@ -158,6 +159,7 @@ class ValidatorService:
             commit_deadline_ms=int(timing.commit_deadline_s * 1000),
             receipt_interval_ms=int(timing.receipt_interval_s * 1000), tolerance_ms=timing.clock_skew_tolerance_ms,
             settlement_periods=timing.settlement_periods, window_periods=timing.window_periods,
+            buyback_interval_periods=timing.buyback_interval_periods,
             dev_network=settings.is_dev_network, expected_gateway_key=settings.gateway_key,
             expected_buyback_coldkey=settings.buyback_coldkey)
         self.ledger = LedgerChecker(self.store, self.gateway, self.metagraph, settings=ledger_settings,
@@ -177,9 +179,11 @@ class ValidatorService:
                                        metrics_token=settings.validator.metrics_token)
 
     def _backfill_blocks(self, block_s: float) -> int:
-        """Blocks to scan back on a first start: the scoring window plus two attestation periods."""
+        """Blocks to scan back on a first start: the scoring window, the card periods behind it (their burns) and two
+        attestation periods."""
         timing = self.timing
-        window_s = (timing.window_periods + timing.settlement_periods + 2) * timing.ledger_period_s
+        card_delay = card_usage_delay(timing.buyback_interval_periods, timing.settlement_periods)
+        window_s = (timing.window_periods + timing.settlement_periods + 2 + card_delay) * timing.ledger_period_s
         return int(window_s / max(block_s, 0.001)) + 2 * timing.attest_period_blocks
 
     # ------------------------------------------------------------------ helpers used by components

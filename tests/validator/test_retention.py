@@ -101,7 +101,7 @@ async def test_prune_drops_only_what_is_below_the_floors(store: ValidatorStore) 
 
 async def test_the_pruner_follows_the_window_and_nothing_pruned_comes_back(
         world: World, service: ValidatorService, monkeypatch: pytest.MonkeyPatch) -> None:
-    for _ in range(5):
+    for _ in range(8):  # longer than the periods a window keeps: its card periods and their burns' ranges too
         await world.advance(10)
         await service.watcher.scan_to_head()
         await service.ledger.check_once()

@@ -59,6 +59,8 @@ from ..protocol.ledger import (
     PeriodFile,
     PeriodHeader,
     available_problems,
+    card_burn_span,
+    card_usage_delay,
     commitment_payload,
 )
 from ..protocol.renter import LeaseClosed
@@ -94,6 +96,21 @@ WITHHELD = METRICS.counter("spare_validator_withheld_audits_total", "Leaf audits
                            ("kind",))
 
 
+def lookback_periods(window_periods: int, settlement_periods: int, buyback_interval_periods: int) -> int:
+    """Periods of ledger history scoring reads, counted back from the gateway's head: the window, its settlement and two
+    more (the gamma check reads the period before the window), the card periods ``card_usage_delay`` behind the window
+    and the ranges of the burns that cover them (``card_burn_span``)."""
+    return (window_periods + settlement_periods + 2 + card_usage_delay(buyback_interval_periods, settlement_periods)
+            + card_burn_span(buyback_interval_periods, settlement_periods, window_periods))
+
+
+def kept_periods(window_periods: int, settlement_periods: int, buyback_interval_periods: int) -> int:
+    """Periods behind the newest that are still judged again and kept: the history scoring reads plus one more window
+    with its settlement, so a verdict can still change while the period is read."""
+    return lookback_periods(window_periods, settlement_periods, buyback_interval_periods) + window_periods \
+        + settlement_periods + 2
+
+
 @dataclass(frozen=True)
 class LedgerCheckSettings:
     netuid: int
@@ -103,6 +120,7 @@ class LedgerCheckSettings:
     tolerance_ms: int
     settlement_periods: int
     window_periods: int
+    buyback_interval_periods: int
     dev_network: bool
     sample_size: int = DEFAULT_SAMPLE_SIZE
     expected_gateway_key: str | None = None
@@ -110,9 +128,13 @@ class LedgerCheckSettings:
 
     @property
     def lookback_periods(self) -> int:
-        """Periods checked back from the gateway's head on a first start: the window, its settlement and two more
-        (the gamma check reads the period before the window)."""
-        return self.window_periods + self.settlement_periods + 2
+        """Periods checked back from the gateway's head on a first start (:func:`lookback_periods`)."""
+        return lookback_periods(self.window_periods, self.settlement_periods, self.buyback_interval_periods)
+
+    @property
+    def kept_periods(self) -> int:
+        """Periods behind the newest stored file that are still judged again (:func:`kept_periods`)."""
+        return kept_periods(self.window_periods, self.settlement_periods, self.buyback_interval_periods)
 
     def settled_ms(self, period: int) -> int:
         """When ``period`` settles (gateway clock): from then on it is in the scoring window."""
@@ -302,11 +324,11 @@ class LedgerChecker:
         return tracker
 
     async def _horizon(self) -> int:
-        """Oldest period still re-checked: twice the lookback behind the newest stored period file, and never before
+        """Oldest period still re-checked: ``kept_periods`` behind the newest stored period file, and never before
         the first period the checks keep (older verdicts are final and stay as persisted, or are pruned)."""
         newest = await self._store.newest_period_file()
         start = await self._store.meta_int(META_LEDGER_FROM) or 0
-        return max(start, (newest or 0) - 2 * self._settings.lookback_periods)
+        return max(start, (newest or 0) - self._settings.kept_periods)
 
     async def _update_verdicts(self, head_period: int | None) -> dict[int, PeriodVerdict]:
         if await self._store.get_meta(META_LEDGER_FROM) is None:

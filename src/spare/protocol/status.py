@@ -122,9 +122,11 @@ class MinerScore(WireModel):
     burn_scales: dict[str, float] = Field(
         default_factory=dict,
         description="per rail the miner earned on, the share of its revenue verified as bought back and burned "
-                    "(s; card: the burns naming its hotkey)")
-    usage_debt_uusd: int = Field(default=0, ge=0, description="refunds of its leases beyond its revenue in the "
-                                                              "window, deducted from its weight")
+                    "(s; card: the burns naming its hotkey for the periods of its card leaves)")
+    usage_debt_uusd: int = Field(
+        default=0, ge=0, description="the refunds charged to it in the window (each refund of the debt lookback "
+                                     "charges a seventh of itself to whoever holds its phone now), deducted from its "
+                                     "weight")
 
 
 class FactoryBatch(WireModel):
@@ -162,6 +164,10 @@ class ValidatorStatus(WireModel):
     factory_batches: list[FactoryBatch] = Field(default_factory=list, description="flagged first, at most 100")
     ignored_adjustments: dict[str, int] = Field(
         default_factory=dict,
-        description="adjustment (refund) leaves of the window's GOOD periods not counted, by reason: not_card, "
-                    "no_lease (no card lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner "
-                    "hotkey or device), exceeds_lease (more refunded than the lease's amount)")
+        description="card adjustment (refund) leaves of the debt lookback not counted, by reason: no_lease (no card "
+                    "lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner hotkey or device), "
+                    "exceeds_lease (more refunded than the lease's amount)")
+    unrecovered_refunds: int = Field(
+        default=0, ge=0, description="refunds of the debt lookback nobody can be charged for: no scored phone is "
+                                     "theirs and their miner hotkey holds no uid")
+    unrecovered_refunds_uusd: int = Field(default=0, ge=0, description="the amount of those refunds")

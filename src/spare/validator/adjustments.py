@@ -1,12 +1,12 @@
 """Refunds (adjustment leaves) checked against the card leases they correct (lead decision H.1).
 
 The gateway takes a refund back as an adjustment leaf on a card lease leaf it published earlier (ARCHITECTURE §7
-"Refunds"), and the scorer charges it to that lease's miner whatever the miner's phones do now, so a gateway could
-grief a miner with invented refunds. Validators therefore keep an index of the card lease leaves and card adjustments
-of GOOD periods for :data:`CARD_INDEX_DAYS` days (``card_leases``, ``card_adjustments``), and an adjustment of a GOOD
-period counts only if
+"Refunds"), and the scorer charges it as a debt to whoever holds that lease's phone now (else to the lease's miner,
+:mod:`spare.scoring.refunds`), so a gateway could grief a miner with invented refunds. Validators therefore keep an
+index of the card lease leaves and card adjustments of GOOD periods for :data:`CARD_INDEX_DAYS` days (``card_leases``,
+``card_adjustments``; an adjustment on another rail makes its period ``BAD_LEAF``), and an indexed adjustment counts
+only if
 
-* it is on the card rail (only card payments are refunded): else ``not_card``;
 * it names a card lease leaf of a GOOD period at its ``ref_period``: else ``no_lease``;
 * with that lease's ``miner_hotkey`` and ``device_pub``: else ``lease_mismatch``;
 * and the lease's adjustments, in ledger order (period, then ``adj_seq``), never take back more than its amount:
@@ -23,7 +23,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 
-from ..protocol.ledger import LedgerLeaf, Rail
+from ..protocol.ledger import LedgerLeaf
 from .store import CardAdjustmentRow, CardLeaseRow
 
 CARD_INDEX_DAYS = 180
@@ -33,7 +33,6 @@ DAY_MS = 86_400_000
 class IgnoredAdjustment(StrEnum):
     """Why an adjustment leaf does not count (the status API's ``ignored_adjustments`` keys)."""
 
-    NOT_CARD = "not_card"
     NO_LEASE = "no_lease"
     LEASE_MISMATCH = "lease_mismatch"
     EXCEEDS_LEASE = "exceeds_lease"
@@ -56,30 +55,27 @@ def lease_row(leaf: LedgerLeaf) -> CardLeaseRow:
     return CardLeaseRow(leaf.lease_id, leaf.period, leaf.miner_hotkey, leaf.device_pub, leaf.amount_uusd)
 
 
-def check_adjustments(adjustments: Iterable[LedgerLeaf], leases: Mapping[str, CardLeaseRow],
+def check_adjustments(adjustments: Iterable[CardAdjustmentRow], leases: Mapping[str, CardLeaseRow],
                       history: Iterable[CardAdjustmentRow], *, floor: int
                       ) -> dict[tuple[str, int], IgnoredAdjustment]:
-    """The ``(lease_id, adj_seq)`` of every adjustment in ``adjustments`` (those of the window's GOOD periods) that
-    does not count, with the reason (see the module docstring).
+    """The ``(lease_id, adj_seq)`` of every adjustment in ``adjustments`` (those of GOOD periods being scored) that does
+    not count, with the reason (see the module docstring).
 
     ``leases`` holds the indexed card lease leaves by ``lease_id``, ``history`` every indexed card adjustment of those
-    leases (the window's own may be among them), and ``floor`` is the oldest lease period this validator can check.
+    leases (the scored ones may be among them), and ``floor`` is the oldest lease period this validator can check.
     """
     ignored: dict[tuple[str, int], IgnoredAdjustment] = {}
     checked: set[CardAdjustmentRow] = set()
-    for leaf in adjustments:
-        key = (leaf.lease_id, leaf.adj_seq)
-        lease = leases.get(leaf.lease_id)
-        if leaf.rail is not Rail.CARD:
-            ignored[key] = IgnoredAdjustment.NOT_CARD
-        elif (leaf.ref_period or 0) < floor:
+    for row in adjustments:
+        lease = leases.get(row.lease_id)
+        if row.ref_period < floor:
             continue  # its lease is older than anything this validator can check: it counts as published
-        elif lease is None or lease.period != leaf.ref_period:
-            ignored[key] = IgnoredAdjustment.NO_LEASE
-        elif (lease.miner_hotkey, lease.device_pub) != (leaf.miner_hotkey, leaf.device_pub):
-            ignored[key] = IgnoredAdjustment.LEASE_MISMATCH
+        if lease is None or lease.period != row.ref_period:
+            ignored[(row.lease_id, row.adj_seq)] = IgnoredAdjustment.NO_LEASE
+        elif (lease.miner_hotkey, lease.device_pub) != (row.miner_hotkey, row.device_pub):
+            ignored[(row.lease_id, row.adj_seq)] = IgnoredAdjustment.LEASE_MISMATCH
         else:
-            checked.add(adjustment_row(leaf))
+            checked.add(row)
     refunds: dict[str, set[CardAdjustmentRow]] = defaultdict(set)  # every adjustment of a lease, each copy once
     for row in (*history, *checked):
         lease = leases.get(row.lease_id)

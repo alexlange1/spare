@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 from spare.protocol.ledger import DemandStat, Rail
 from spare.protocol.status import PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
+    CardBurn,
     DeviceRecord,
     HiddenJobResult,
     PeriodLedger,
@@ -35,7 +36,8 @@ def economic_view(result: ScoringResult) -> tuple:  # type: ignore[type-arg]
 
 def counted_burn(inputs: ScoringInputs, unit: str) -> int:
     rails = counted_rails(inputs.economics, inputs.dev_network)
-    return sum(getattr(b, unit) for b in inputs.burns if b.rail.value in rails)
+    card = sum(getattr(b, unit) for b in inputs.card_burns) if Rail.CARD.value in rails else 0
+    return card + sum(getattr(b, unit) for b in inputs.burns if b.rail.value in rails)
 
 
 @PROPS
@@ -87,8 +89,9 @@ def test_usage_allocation_is_bounded_by_burn_and_emission(inputs: ScoringInputs)
 @given(scoring_inputs(), st.data())
 def test_any_coalition_gets_less_than_its_burn(inputs: ScoringInputs, data: st.DataObject) -> None:
     """Card burns name the miner they were made for; the owner makes every pooled burn, so a coalition of the
-    owner and any miners 'owns' those. Its usage reward is at most κ × the card burns naming its own hotkeys plus
-    the pooled burns (κ = 0.95 on every rail), and so below that burn: a coalition nobody burned for gets nothing."""
+    owner and any miners 'owns' those. Its usage reward is at most κ × the card burns naming its own hotkeys (whatever
+    periods they cover) plus the pooled burns (κ = 0.95 on every rail), and so below that burn: a coalition nobody
+    burned for gets nothing."""
     result = score(inputs)
     uids = [m.uid for m in result.miners]
     coalition = data.draw(st.sets(st.sampled_from(uids)) if uids else st.just(set()))
@@ -98,8 +101,8 @@ def test_any_coalition_gets_less_than_its_burn(inputs: ScoringInputs, data: st.D
         return
     hotkeys = {m.hotkey for m in result.miners if m.uid in coalition}
     rails = counted_rails(inputs.economics, inputs.dev_network)
-    own_burn = sum(b.uusd for b in inputs.burns
-                   if b.rail.value in rails and (b.miner_hotkey is None or b.miner_hotkey in hotkeys))
+    own_burn = sum(b.uusd for b in inputs.burns if b.rail.value in rails)
+    own_burn += sum(b.uusd for b in inputs.card_burns if b.miner_hotkey in hotkeys)
     worth = paid * inputs.tao_usd_uusd / RAO
     assert worth <= Fraction(19, 20) * own_burn
     assert paid == 0 or worth < own_burn
@@ -191,19 +194,19 @@ def test_fabricated_revenue_never_pays_back_its_burn(
     devices += [record(2 + i, uid=2 + i) for i in range(len(honest))]
     passes = tuple(HiddenJobResult(lease_id(500 + i), device_id(d), True) for i, d in enumerate(range(1, 6)))
     coalition_burn = beta * x if coalition_burns or rail is Rail.FAKE else Fraction(0)
+    burns, card_burns = [], []
     if rail is Rail.CARD:
-        burns = [RailBurn(rail, int(coalition_burn) * RAO // price, int(coalition_burn), miner_hotkey=hotkey(1))]
-        burns += [RailBurn(rail, int(beta * a * honest_burn_share) * RAO // price, int(beta * a * honest_burn_share),
-                           miner_hotkey=hotkey(2 + i)) for i, a in enumerate(honest)]
+        card_burns = [CardBurn(hotkey(1), int(coalition_burn) * RAO // price, int(coalition_burn), 1, 1, x)]
+        card_burns += [CardBurn(hotkey(2 + i), int(beta * a * honest_burn_share) * RAO // price,
+                                int(beta * a * honest_burn_share), 1, 1, a) for i, a in enumerate(honest)]
     else:
         burn_uusd = int(coalition_burn) + int(beta * sum(honest) * honest_burn_share)
         burns = [RailBurn(rail, burn_uusd * RAO // price, burn_uusd)]
+    period = PeriodLedger(1, PeriodVerdict.GOOD, tuple(leaves), {rail.value: int((x + sum(honest)) * claim_factor)})
     inputs = ScoringInputs(
         economics=ECON, dev_network=True, current_attest_period=CUR, miner_emission_rao=emission,
-        tao_usd_uusd=price, devices=tuple(devices), hidden_jobs=passes,
-        periods=(PeriodLedger(1, PeriodVerdict.GOOD, tuple(leaves),
-                              {rail.value: int((x + sum(honest)) * claim_factor)}),),
-        burns=tuple(burns),
+        tao_usd_uusd=price, devices=tuple(devices), hidden_jobs=passes, periods=(period,), card_periods=(period,),
+        burns=tuple(burns), card_burns=tuple(card_burns),
         demand={"pixel-9": (DemandStat(served_renters=3, unmet_renters=unmet),)},
         owner_hotkey=hotkey(999),
     )

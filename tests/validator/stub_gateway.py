@@ -35,7 +35,15 @@ from spare.protocol.leases import (
     LeaseStatus,
     ScreenshotAction,
 )
-from spare.protocol.ledger import AllocMode, AvailableEntry, LedgerLeaf, PeriodFile, Rail, commitment_payload
+from spare.protocol.ledger import (
+    AllocMode,
+    AvailableEntry,
+    BuybackRef,
+    LedgerLeaf,
+    PeriodFile,
+    Rail,
+    commitment_payload,
+)
 from spare.protocol.receipts import Receipt
 from spare.protocol.renter import (
     ERROR_STATUS,
@@ -119,6 +127,7 @@ class StubGateway:
         self.gamma_revenue_cum = 0
         self.gamma_cum_reset: set[int] = set()  # periods whose cumulative gamma revenue starts over (a lie)
         self.restart_at: set[int] = set()  # periods that start the hash chain over (prev = zeros), as after a reset
+        self.buyback_refs: dict[int, list[BuybackRef]] = {}  # burns the header of a period lists
         self.extra_candidates: dict[str, list[str]] = {}
         self.relay_up = True
         self.relay_answer: ErrorCode | None = None  # answer every relayed nonce with this error (as the gateway would)
@@ -147,8 +156,8 @@ class StubGateway:
             restart = period in self.restart_at
             before = 0 if period in self.gamma_cum_reset or restart else self.gamma_revenue_cum
             pf = self.builder.build(period, leaves, ZERO_HASH if restart else self.prev_hash, available=entries,
-                                    up_ms=self.period_ms, gamma_spent_cum_uusd=self.gamma_spent_cum_uusd,
-                                    prev_gamma_revenue_cum_uusd=before)
+                                    up_ms=self.period_ms, buybacks=self.buyback_refs.pop(period, []),
+                                    gamma_spent_cum_uusd=self.gamma_spent_cum_uusd, prev_gamma_revenue_cum_uusd=before)
             self.gamma_revenue_cum = pf.header.gamma_revenue_cum_uusd
             self.files[period] = pf
             self.available[period] = [e.entry for e in entries]

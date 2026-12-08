@@ -10,6 +10,7 @@ import pytest
 from spare.protocol.ledger import DemandStat, Rail
 from spare.protocol.status import MinerScore, PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
+    DEBT_LOOKBACK_WINDOWS,
     DeviceSetCommit,
     HiddenJobResult,
     PeriodLedger,
@@ -24,8 +25,8 @@ from .builders import (
     ECON,
     HOUR_MS,
     RAO,
-    adjustment_leaf,
     admitted,
+    card_burn,
     device_id,
     device_pub,
     hotkey,
@@ -33,6 +34,7 @@ from .builders import (
     lease_leaf,
     probes,
     record,
+    refund,
 )
 
 OK, BAD, TIMEOUT, UNKNOWN = ProbeOutcome.OK, ProbeOutcome.BAD_SIG, ProbeOutcome.TIMEOUT, ProbeOutcome.UNKNOWN
@@ -46,8 +48,8 @@ def worked_inputs() -> ScoringInputs:
     Every phone is admitted for all of the GOOD period 100 (time 1); probes count only there.
 
     uid 1: device 1 (pixel-8a), 1 passed job (r = 10/11), probes 3/4, earned $10 by card in a GOOD period
-           and $50 in a LATE period.
-    uid 2: device 2 (pixel-9), 1 pass + 1 fail (r = 5/6 < 0.9: gated), probes 2/2, earned $5.
+           and $50 in a LATE period; a burn of $4 names it for its $10 of period 100 (coverage 1/2).
+    uid 2: device 2 (pixel-9), 1 pass + 1 fail (r = 5/6 < 0.9: gated), probes 2/2, earned $5 (burned $2 for it).
     uid 3: device 3 (pixel-9), no jobs (r = 9/10, new-device factor 1/2), probes 1/2.
     uid 4: device 4 is the same phone as device 1 with a shorter commitment run (duplicate) and device 5
            has a stale bundle.
@@ -90,7 +92,9 @@ def worked_inputs() -> ScoringInputs:
         hidden_jobs=tuple(jobs(1, [True]) + jobs(2, [True, False])),
         probes=tuple(probe_list),
         periods=periods,
-        burns=(RailBurn(Rail.CARD, rao=15_000_000, uusd=6_000_000),),
+        card_periods=periods,
+        card_burns=(card_burn(1, 4_000_000, PRICE, periods=(100, 100), revenue=10_000_000),
+                    card_burn(2, 2_000_000, PRICE, periods=(100, 100), revenue=5_000_000)),
         demand={
             "pixel-8a": (DemandStat(served_renters=2, unmet_renters=1), DemandStat(served_renters=1, unmet_renters=1)),
             "pixel-9": (DemandStat(served_renters=1, unmet_renters=0),),
@@ -103,8 +107,9 @@ def test_worked_example_economics() -> None:
     result = score(worked_inputs())
     # Demand: pixel-8a has 3 renters in one period; 3 served + 2 unmet -> 1 + 0.5 * 2/5.
     assert result.demand_weights == {"pixel-8a": Fraction(6, 5), "pixel-9": 1}
-    # Card: claimed $15 in GOOD periods, burned $6 -> s = 6 / (0.8 * 15) = 1/2.
-    assert result.rail_scales == {"card": Fraction(1, 2), "gamma": 0}
+    # Card: uid 1's burn of $4 covers its $10 of period 100 -> coverage 4 / (0.8 * 10) = 1/2.
+    assert result.rail_scales == {"gamma": 0}
+    assert {m.uid: m.burn_scales for m in result.miners}[1] == {"card": Fraction(1, 2)}
     # Pool = min(15e6 rao burned, 0.9 * 1e9) = 15e6. uid 1 cap = 0.95*0.8*0.5*$10 = $3.80 = 9.5e6 rao.
     assert result.usage_pool_rao == 15_000_000
     assert result.usage_alloc_rao == {1: 9_500_000}
@@ -217,9 +222,14 @@ def test_nothing_eligible_sets_no_weights() -> None:
 def test_bad_period_zeroes_only_itself() -> None:
     base = worked_inputs()
     good_late = replace(base.periods[1], verdict=PeriodVerdict.GOOD)
-    both = score(replace(base, periods=(base.periods[0], good_late)))
+    burns = (card_burn(1, 48_000_000, PRICE, periods=(100, 101)),)  # covers both periods' $60 exactly
+
+    def with_periods(*periods: PeriodLedger) -> ScoringInputs:
+        return replace(base, periods=periods, card_periods=periods, card_burns=burns)
+
+    both = score(with_periods(base.periods[0], good_late))
     assert both.usage_alloc_rao[1] > 9_500_000, "the second period adds usage once it is GOOD"
-    first_bad = score(replace(base, periods=(replace(base.periods[0], verdict=PeriodVerdict.FORKED), good_late)))
+    first_bad = score(with_periods(replace(base.periods[0], verdict=PeriodVerdict.FORKED), good_late))
     assert first_bad.usage_alloc_rao[1] > 0, "a bad period does not zero the rest of the window"
 
 
@@ -229,10 +239,17 @@ def test_bad_period_zeroes_only_itself() -> None:
         (lambda i: replace(i, devices=(*i.devices, i.devices[1])), "duplicate device_pub"),
         (lambda i: replace(i, hidden_jobs=(*i.hidden_jobs, i.hidden_jobs[0])), "hidden-job lease_id"),
         (lambda i: replace(i, probes=(*i.probes, i.probes[0])), "probe nonce"),
-        (lambda i: replace(i, burns=(*i.burns, i.burns[0])), "burn rail"),
-        (lambda i: replace(i, burns=(*i.burns, RailBurn(Rail.CARD, 1, 1, miner_hotkey=hotkey(1)))),
-         "both a pooled burn and burns for miners"),
-        (lambda i: replace(i, burns=(RailBurn(Rail.CARD, -1, 0),)), "negative burn"),
+        (lambda i: replace(i, burns=(RailBurn(Rail.GAMMA, 1, 1),) * 2), "burn rail"),
+        (lambda i: replace(i, burns=(RailBurn(Rail.CARD, 1, 1),)), "card burns name the miner"),
+        (lambda i: replace(i, burns=(RailBurn(Rail.GAMMA, -1, 0),)), "negative burn"),
+        (lambda i: replace(i, card_burns=(card_burn(1, 4_000_000, PRICE, periods=(100, 100), revenue=9_999_999),)),
+         "counts less revenue than its periods show"),
+        (lambda i: replace(i, card_burns=(card_burn(1, 1, PRICE, periods=(5, 4)),)), "malformed card burn"),
+        (lambda i: replace(i, refunds=(refund(1, period=1, uid=1, pub=1, amount=-1),) * 2), "duplicate refund"),
+        (lambda i: replace(i, refunds=(refund(1, period=1, uid=1, pub=1, amount=1),)), "non-positive amount"),
+        (lambda i: replace(i, hotkey_uids={hotkey(1): 9}), "another uid among the registered hotkeys"),
+        (lambda i: replace(i, hotkey_uids={hotkey(77): 1}), "another uid among the registered hotkeys"),
+        (lambda i: replace(i, hotkey_uids={hotkey(50): 50, hotkey(51): 50}), "duplicate registered uid"),
         (lambda i: replace(i, miner_emission_rao=-1), "emission"),
         (lambda i: replace(i, tao_usd_uusd=-5), "TAO/USD"),
         (lambda i: replace(i, current_attest_period=-1), "attestation period"),
@@ -273,27 +290,27 @@ def test_hidden_jobs_follow_the_phone_across_hotkeys() -> None:
 # --- refunds -------------------------------------------------------------------------------------------------
 
 
-def refund_window(*, refund: bool, honest_burn_uusd: int = 80_000_000) -> ScoringInputs:
-    """Honest miner 1 earns $100 by card and the owner burns $80 naming it. Miner 2 earns nothing in the window;
-    with ``refund`` a $50 chargeback of one of its earlier leases lands here. Both phones are admitted all period."""
-    leaves = [lease_leaf(1, period=1, uid=1, pub=1, amount=50_000_000),
-              lease_leaf(2, period=1, uid=1, pub=1, amount=50_000_000)]
-    if refund:
-        leaves.append(adjustment_leaf(7, period=1, uid=2, pub=2, amount=-50_000_000))
-    return ScoringInputs(
+def refund_window(*, refund_uusd: int = 0, honest_burn_uusd: int = 80_000_000, **changes: object) -> ScoringInputs:
+    """Honest miner 1 earns $100 by card and the owner burns $80 naming it. Miner 2 earns nothing in the window; with
+    ``refund_uusd`` a chargeback of one of its earlier leases on its phone 2 lies in the debt lookback. Both phones are
+    admitted all period."""
+    leaves = (lease_leaf(1, period=1, uid=1, pub=1, amount=50_000_000),
+              lease_leaf(2, period=1, uid=1, pub=1, amount=50_000_000))
+    period = PeriodLedger(1, PeriodVerdict.GOOD, leaves, {"card": 100_000_000}, HOUR_MS, (admitted(1), admitted(2)))
+    inputs = ScoringInputs(
         economics=ECON, dev_network=False, current_attest_period=CUR, miner_emission_rao=10**15, tao_usd_uusd=PRICE,
         devices=(record(1, uid=1), record(2, uid=2)), hidden_jobs=tuple(jobs(1, [True]) + jobs(2, [True])),
-        probes=tuple(probes(1, [OK], period=1) + probes(2, [OK], period=1)),
-        periods=(PeriodLedger(1, PeriodVerdict.GOOD, tuple(leaves), {"card": sum(x.amount_uusd for x in leaves)},
-                              HOUR_MS, (admitted(1), admitted(2))),),
-        burns=(RailBurn(Rail.CARD, honest_burn_uusd * RAO // PRICE, honest_burn_uusd, miner_hotkey=hotkey(1)),),
+        probes=tuple(probes(1, [OK], period=1) + probes(2, [OK], period=1)), periods=(period,), card_periods=(period,),
+        card_burns=(card_burn(1, honest_burn_uusd, PRICE),),
+        refunds=(refund(7, period=1, uid=2, pub=2, amount=-refund_uusd),) if refund_uusd else (),
     )
+    return replace(inputs, **changes)
 
 
 def test_a_refund_of_one_miner_never_costs_another() -> None:
-    """Buybacks burn gross revenue per miner, so another miner's chargeback in the window neither lowers the honest
-    miner's burn nor its usage pay: it keeps $76 (it fell to $38 when the refund diluted one pooled scale)."""
-    clean, refunded = score(refund_window(refund=False)), score(refund_window(refund=True))
+    """Buybacks burn gross revenue per miner, so another miner's chargeback neither lowers the honest miner's burn
+    nor its usage pay: it keeps $76."""
+    clean, refunded = score(refund_window()), score(refund_window(refund_uusd=50_000_000))
     paid = {m.uid: m.usage_alloc_rao * PRICE / RAO for m in refunded.miners}
     assert paid[1] == 76_000_000 and paid[2] == 0
     assert refunded.usage_alloc_rao == clean.usage_alloc_rao
@@ -301,13 +318,54 @@ def test_a_refund_of_one_miner_never_costs_another() -> None:
 
 
 def test_a_refunded_miner_pays_it_back_from_its_weight() -> None:
-    """Miner 2 has no revenue in the refund window: the refund is a debt of 0.95 × 0.8 × $50 = $38 (as usage pay at
-    $400 per TAO) taken from its weight; miner 1 gets what miner 2 loses."""
-    clean, refunded = score(refund_window(refund=False)), score(refund_window(refund=True))
+    """Each refund of the debt lookback charges 1/7 of itself per window (N.2): $50 charges miner 2 $50/7, a debt of
+    0.95 × 0.8 × $50/7 as usage pay at $400 per TAO taken from its weight; miner 1 gets what miner 2 loses."""
+    clean, refunded = score(refund_window()), score(refund_window(refund_uusd=50_000_000))
     assert clean.weights is not None and refunded.weights is not None
     two = {m.uid: m for m in refunded.miners}[2]
-    assert (two.usage_debt_uusd, two.usage_debt_rao) == (50_000_000, Fraction(38_000_000) * RAO / PRICE)
+    debt = Fraction(50_000_000, DEBT_LOOKBACK_WINDOWS)
+    assert (two.usage_debt_uusd, two.usage_debt_rao) == (debt, Fraction(19, 25) * debt * RAO / PRICE)
     lost = float(two.usage_debt_rao / 10**15)
     assert refunded.weights[2] == pytest.approx(clean.weights[2] - lost, rel=1e-9)
     assert refunded.weights[1] == pytest.approx(clean.weights[1] + lost, rel=1e-9)
-    assert two.to_miner_score().usage_debt_uusd == 50_000_000
+    assert two.to_miner_score().usage_debt_uusd == 50_000_000 // 7
+
+
+def test_a_refund_follows_its_phone_to_another_hotkey() -> None:
+    """INC-ECO-6 (lead decision N.1): F earned with stolen cards on its phone, then moved the phone to a fresh hotkey F2
+    (same device_id, new device_pub) before the chargebacks came; F no longer has a scored device. The refund is
+    charged to F2, which holds the phone now: F2's weight falls by the debt and the honest miner gets it."""
+    phone = device_id(5)
+    honest, f2 = record(1, uid=1), record(3, uid=3, dev_id=5)  # F2 attests the phone as device_pub(3)
+    base = refund_window(devices=(honest, f2), hidden_jobs=tuple(jobs(1, [True]) + jobs(5, [True])),
+                         probes=tuple(probes(1, [OK], period=1) + probes(3, [OK], period=1)),
+                         periods=(replace(refund_window().periods[0], available=(admitted(1), admitted(3))),),
+                         hotkey_uids={hotkey(1): 1, hotkey(2): 2, hotkey(3): 3})
+    chargeback = refund(7, period=1, uid=2, pub=2, amount=-40_000_000)  # names F (uid 2) and its old device_pub(2)
+    clean = score(base)
+    moved = score(replace(base, refunds=(chargeback,), device_ids={device_pub(2): phone}))
+    rows = {m.uid: m for m in moved.miners}
+    assert rows[3].usage_debt_uusd == Fraction(40_000_000, 7) and 2 not in rows
+    assert clean.weights is not None and moved.weights is not None
+    assert moved.weights[3] == pytest.approx(clean.weights[3] - float(rows[3].usage_debt_rao / 10**15), rel=1e-9)
+    assert moved.weights[1] > clean.weights[1]
+    unplugged = score(replace(base, refunds=(chargeback,)))  # nobody holds the phone: F's uid owes it (no weight)
+    assert unplugged.weights == clean.weights and unplugged.unrecovered_refunds == 0
+    gone = score(replace(base, refunds=(chargeback,), hotkey_uids={hotkey(1): 1, hotkey(3): 3}))
+    assert (gone.unrecovered_refunds, gone.unrecovered_refunds_uusd) == (1, 40_000_000)
+
+
+def test_a_debt_beyond_one_windows_weight_is_repaid_over_the_lookback() -> None:
+    """N.2: a refund worth more usage pay than the miner's weight in one window is charged 1/7 per window, so a miner
+    with that weight in every window of the lookback repays all of it instead of having the rest forgiven."""
+    refund_uusd, emission = 300_000_000, RAO  # one TAO of miner emission in the window
+    clean = score(refund_window(miner_emission_rao=emission))
+    owing = score(refund_window(refund_uusd=refund_uusd, miner_emission_rao=emission))
+    assert clean.weights is not None and owing.weights is not None
+    two = {m.uid: m for m in owing.miners}[2]
+    whole = Fraction(19, 25) * refund_uusd * RAO / PRICE / emission  # the whole debt as a share of the window's pay
+    assert whole > Fraction(clean.weights[2]), "the whole debt is more than one window's weight"
+    taken = clean.weights[2] - owing.weights[2]
+    assert taken == pytest.approx(float(whole / DEBT_LOOKBACK_WINDOWS), rel=1e-9)
+    assert DEBT_LOOKBACK_WINDOWS * taken == pytest.approx(float(whole), rel=1e-9), "repaid in full over 7 windows"
+    assert two.usage_debt_rao == whole * emission / DEBT_LOOKBACK_WINDOWS

@@ -29,6 +29,7 @@ from .dedupe import DedupeResult, dedupe
 from .demand import demand_weights, weight_of
 from .exact import ZERO, ratio
 from .inputs import DeviceRecord, MinerBreakdown, ScoringInputs, ScoringResult, validate_inputs
+from .refunds import RefundCharges, charge_refunds, phone_holders
 from .reliability import Reliability, pooled_reliability, reliability_by_device_id, reliability_for, usage_gate_open
 from .usage import UsageDevice, UsageResult, compute_usage
 from .weights import WeightResult, combine_weights, to_float_weights
@@ -69,17 +70,20 @@ def score(inputs: ScoringInputs) -> ScoringResult:
     reliabilities = reliability_by_device_id(inputs.hidden_jobs, econ, _real_leases(devices, time))
     rel = {d.device_pub: reliability_for(d.device_id, reliabilities, econ) for d in devices}
     dw = demand_weights(inputs.demand, econ)
+    charges = _refund_charges(inputs, devices, verdicts.eligible)
 
     usage = compute_usage(
         periods=inputs.periods,
+        card_periods=inputs.card_periods,
         devices={
             d.device_pub: UsageDevice(d.uid, d.miner_hotkey, d.demand_class)
             for d in eligible
             if usage_gate_open(rel[d.device_pub], econ)
         },
-        uids={d.miner_hotkey: d.uid for d in devices},
         dw=dw,
         burns=inputs.burns,
+        card_burns=inputs.card_burns,
+        debts_uusd=charges.debts_uusd,
         economics=econ,
         dev_network=inputs.dev_network,
         emission_rao=inputs.miner_emission_rao,
@@ -126,7 +130,19 @@ def score(inputs: ScoringInputs) -> ScoringResult:
         rail_scales=usage.rail_scales,
         demand_weights=dw,
         notes=tuple(notes),
+        unrecovered_refunds=charges.unrecovered,
+        unrecovered_refunds_uusd=charges.unrecovered_uusd,
     )
+
+
+def _refund_charges(inputs: ScoringInputs, devices: tuple[DeviceRecord, ...], eligible: frozenset[str]
+                    ) -> RefundCharges:
+    """The refunds as debts of the uids holding their phones now, else of their miner hotkeys' uids (never the
+    owner's: its devices are not scored)."""
+    device_ids = {**inputs.device_ids, **{d.device_pub: d.device_id for d in devices if d.verified_attest_periods}}
+    uids = {hotkey: uid for hotkey, uid in {**inputs.hotkey_uids, **{d.miner_hotkey: d.uid for d in devices}}.items()
+            if hotkey != inputs.owner_hotkey}
+    return charge_refunds(inputs.refunds, device_ids=device_ids, holders=phone_holders(devices, eligible), uids=uids)
 
 
 def _real_leases(devices: tuple[DeviceRecord, ...], time: WindowTime) -> dict[str, tuple[int, int]]:
@@ -192,7 +208,7 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
         availability_frac=w.combined.availability_frac.get(uid, ZERO),
         weight=0.0 if w.float_weights is None else w.float_weights.get(uid, 0.0),
         burn_scales=w.usage.miner_scales.get(uid, {}),
-        usage_debt_uusd=w.usage.debts_uusd.get(uid, 0),
+        usage_debt_uusd=w.usage.debts_uusd.get(uid, ZERO),
         usage_debt_rao=w.usage.debts_rao.get(uid, ZERO),
     )
 

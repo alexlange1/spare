@@ -930,6 +930,20 @@ class ValidatorStore:
                               "FROM card_adjustments WHERE lease_id IN ({})", lease_ids)
         return [CardAdjustmentRow(*row) for row in rows]
 
+    async def card_adjustments_between(self, first_period: int, last_period: int) -> list[CardAdjustmentRow]:
+        """The indexed card adjustments of the periods ``[first_period, last_period]``."""
+        rows = await self._all("SELECT lease_id, adj_seq, period, ref_period, miner_hotkey, device_pub, amount_uusd "
+                               "FROM card_adjustments WHERE period BETWEEN ? AND ? ORDER BY period, lease_id, adj_seq",
+                               (first_period, last_period))
+        return [CardAdjustmentRow(*row) for row in rows]
+
+    async def card_revenue(self, first_period: int, last_period: int) -> dict[tuple[str, int], int]:
+        """``(miner_hotkey, period) → gross card lease revenue`` of the indexed periods in ``[first_period,
+        last_period]``."""
+        rows = await self._all("SELECT miner_hotkey, period, SUM(amount_uusd) FROM card_leases WHERE period BETWEEN ? "
+                               "AND ? GROUP BY miner_hotkey, period", (first_period, last_period))
+        return {(str(hotkey), int(period)): int(amount) for hotkey, period, amount in rows}
+
     async def _in(self, sql: str, values: Iterable[str]) -> list[tuple[Any, ...]]:
         """``sql`` with its ``IN ({})`` list filled with ``values``, in chunks."""
         values = sorted(set(values))

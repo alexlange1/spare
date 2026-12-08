@@ -10,10 +10,11 @@ import httpx
 from spare.config import SimPhoneSpec
 from spare.ledger.leaves import build_adjustment_leaf
 from spare.protocol.common import new_lease_id
-from spare.protocol.ledger import LeafKind, LedgerLeaf, Rail
+from spare.protocol.ledger import LedgerLeaf, Rail, card_usage_delay
 from spare.validator.adjustments import IgnoredAdjustment, adjustment_row, card_floor, check_adjustments, lease_row
 from spare.validator.runner import Round
 from spare.validator.service import ValidatorService
+from spare.validator.store import CardAdjustmentRow
 from tests.scoring.builders import adjustment_leaf, lease_id, lease_leaf
 
 from .helpers import Miner, World, announcement, device_pub_of, make_bundle
@@ -21,40 +22,38 @@ from .helpers import Miner, World, announcement, device_pub_of, make_bundle
 Why = IgnoredAdjustment
 
 
-def _refund(n: int, *, seq: int, period: int, ref: int, amount: int, uid: int = 1, pub: int = 1,
-            rail: Rail = Rail.CARD) -> LedgerLeaf:
-    return adjustment_leaf(n, period=period, uid=uid, pub=pub, amount=amount, rail=rail).model_copy(
-        update={"adj_seq": seq, "ref_period": ref})
+def _refund(n: int, *, seq: int, period: int, ref: int, amount: int, uid: int = 1, pub: int = 1) -> CardAdjustmentRow:
+    return adjustment_row(adjustment_leaf(n, period=period, uid=uid, pub=pub, amount=amount).model_copy(
+        update={"adj_seq": seq, "ref_period": ref}))
 
 
 def test_an_adjustment_counts_only_against_its_own_card_lease() -> None:
     lease = lease_row(lease_leaf(1, period=5, uid=1, pub=1, amount=1_000))
     leases = {lease.lease_id: lease}
     honest = _refund(1, seq=1, period=6, ref=5, amount=-400)
-    window = [
+    scored = [
         honest,
-        _refund(1, seq=2, period=6, ref=5, amount=-1, rail=Rail.GAMMA),  # only card payments are refunded
         _refund(2, seq=1, period=6, ref=5, amount=-50),  # no such lease
         _refund(1, seq=3, period=6, ref=4, amount=-50),  # the lease is not in that period
         _refund(1, seq=4, period=6, ref=5, amount=-50, uid=2),  # another miner's hotkey
         _refund(1, seq=5, period=6, ref=5, amount=-50, pub=2),  # another phone
         _refund(9, seq=1, period=6, ref=2, amount=-70),  # a lease older than this validator checks: published
     ]
-    assert check_adjustments(window, leases, [], floor=3) == {
-        (lease_id(1), 2): Why.NOT_CARD, (lease_id(2), 1): Why.NO_LEASE, (lease_id(1), 3): Why.NO_LEASE,
+    assert check_adjustments(scored, leases, [], floor=3) == {
+        (lease_id(2), 1): Why.NO_LEASE, (lease_id(1), 3): Why.NO_LEASE,
         (lease_id(1), 4): Why.LEASE_MISMATCH, (lease_id(1), 5): Why.LEASE_MISMATCH}
 
 
 def test_the_refunds_of_a_lease_never_exceed_its_amount() -> None:
     lease = lease_row(lease_leaf(1, period=5, uid=1, pub=1, amount=1_000))
-    earlier = adjustment_row(_refund(1, seq=1, period=6, ref=5, amount=-700))  # indexed before the window
-    window = [_refund(1, seq=2, period=8, ref=5, amount=-200), _refund(1, seq=3, period=9, ref=5, amount=-200)]
-    ignored = check_adjustments(window, {lease.lease_id: lease}, [earlier], floor=0)
+    earlier = _refund(1, seq=1, period=6, ref=5, amount=-700)  # indexed before
+    scored = [_refund(1, seq=2, period=8, ref=5, amount=-200), _refund(1, seq=3, period=9, ref=5, amount=-200)]
+    ignored = check_adjustments(scored, {lease.lease_id: lease}, [earlier], floor=0)
     assert ignored == {(lease.lease_id, 3): Why.EXCEEDS_LEASE}  # 700 + 200 fit, the next 200 does not
-    repeat = [*window[:1], window[0]]  # the same leaf seen twice (also in the index) takes from the lease once
-    assert check_adjustments(repeat, {lease.lease_id: lease}, [earlier, adjustment_row(window[0])], floor=0) == {}
-    mismatched = adjustment_row(_refund(1, seq=1, period=6, ref=5, amount=-700, uid=2))  # not this lease's refund
-    assert check_adjustments(window, {lease.lease_id: lease}, [mismatched], floor=0) == {}
+    repeat = [*scored[:1], scored[0]]  # the same row seen twice (also in the index) takes from the lease once
+    assert check_adjustments(repeat, {lease.lease_id: lease}, [earlier, scored[0]], floor=0) == {}
+    mismatched = _refund(1, seq=1, period=6, ref=5, amount=-700, uid=2)  # not this lease's refund
+    assert check_adjustments(scored, {lease.lease_id: lease}, [mismatched], floor=0) == {}
 
 
 def test_the_card_index_horizon_is_180_days() -> None:
@@ -82,14 +81,17 @@ async def _card_lease(world: World, service: ValidatorService, miner: Miner) -> 
 
 
 async def _score_after(world: World, service: ValidatorService, period: int) -> Round:
-    """Close, commit and settle ``period``, then run one validator round over a window that holds it."""
-    while (period + 1 + world.settings.timing.settlement_periods) * world.period_ms > world.clock():
+    """Close, commit and settle ``period``, then run one validator round whose card periods (the window shifted back by
+    card_usage_delay) hold it: its refunds are then in the debt lookback."""
+    timing = world.settings.timing
+    delay = card_usage_delay(timing.buyback_interval_periods, timing.settlement_periods)
+    while (period + delay + 1 + timing.settlement_periods) * world.period_ms > world.clock():
         await world.advance(1)
     await world.advance(1)
     await service.watcher.scan_to_head()
     await service.ledger.check_once()
     current = await service.runner.score_round()
-    assert current is not None and current.window.first_period <= period <= current.window.last_period
+    assert current is not None and current.window.card_first_period <= period <= current.window.card_last_period
     return current
 
 
@@ -106,10 +108,9 @@ async def test_invented_refunds_are_left_out_and_counted(world: World, service: 
         honest.model_copy(update={"lease_id": new_lease_id()}),  # a lease that never was
     ]
     current = await _score_after(world, service, later)
-    assert current.window.first_period <= original.period
+    assert current.window.card_first_period <= original.period
     assert current.ignored_adjustments == {"exceeds_lease": 1, "lease_mismatch": 1, "no_lease": 1}
-    kept = [leaf for p in current.inputs.periods for leaf in p.leaves if leaf.kind is LeafKind.ADJUSTMENT]
-    assert kept == [honest]
+    assert [(r.lease_id, r.adj_seq, r.amount_uusd) for r in current.inputs.refunds] == [(original.lease_id, 1, -10)]
     assert (await service.runner.status()).ignored_adjustments == current.ignored_adjustments
 
 
@@ -125,5 +126,7 @@ async def test_an_unpaid_charge_taken_back_in_its_lease_s_own_period_counts(worl
     world.gateway.extra_leaves[original.period] = [clawback]
     current = await _score_after(world, service, original.period)
     assert current.ignored_adjustments == {}
-    kept = [leaf for p in current.inputs.periods for leaf in p.leaves if leaf.lease_id == original.lease_id]
-    assert sorted(kept, key=lambda leaf: leaf.adj_seq) == [original, clawback]
+    leases = [leaf for p in current.inputs.card_periods for leaf in p.leaves if leaf.lease_id == original.lease_id]
+    assert sorted(leases, key=lambda leaf: leaf.adj_seq) == [original, clawback]
+    assert [(r.lease_id, r.adj_seq, r.amount_uusd) for r in current.inputs.refunds] == [
+        (original.lease_id, 1, -original.amount_uusd)]

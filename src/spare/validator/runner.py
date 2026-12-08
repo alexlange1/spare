@@ -12,19 +12,24 @@ Factory fan-out (shadow only): a factory (keybox) batch key behind more than ``V
 phones of one hotkey, or under several hotkeys, gives its phones the shadow reason ``factory_fanout`` (a leaked
 keybox mints any number of phones); the status document lists the batch keys with their counts.
 
-Burns: card burns are attributed to miners, one :class:`~spare.scoring.RailBurn` per hotkey that the window's
-``AddStakeBurn`` s by the published buyback coldkey name. Gamma is pooled: every gamma unit a renter spent at the
-gateway's service hotkey was burned when it was minted, so the window's gamma revenue counts as burned at β, provided
-the gateway's cumulative gamma claims hold (:func:`check_gamma_claims`): from the period before the window to its end
-the headers form one hash chain whose ``gamma_revenue_cum_uusd`` only grows by each period's gamma revenue (never
-negative, restarted only at the gateway's first ledger period) and never exceeds the gamma the linked renters spent
-(``gamma_spent_cum_uusd``), which never exceeds what the chain shows spent at the service at the window-end block. A
-broken claim is gateway fraud for the window; a missing file leaves the gamma claims unchecked and unpaid. The gamma
-burn never exceeds what the count grew by over the window.
+Card usage counts the card periods, the window shifted back by ``card_usage_delay`` (lead decision N.5): every card
+leaf is scored only once the burn of the buyback run that covers it is on chain and listed. Card burns are attributed
+to miners and periods (:func:`card_burns`): an ``AddStakeBurn`` by the published buyback coldkey counts as the
+:class:`~spare.scoring.CardBurn` a verified header lists at its place, naming that miner and amount, for the periods it
+covers, with the miner's gross card lease revenue there (the scorer scales each card leaf by the best burn covering its
+period). Gamma is pooled: every gamma unit a renter spent at the gateway's service hotkey was burned when it was
+minted, so the window's gamma revenue counts as burned at β, provided the gateway's cumulative gamma claims hold
+(:func:`check_gamma_claims`): from the period before the window to its end the headers form one hash chain whose
+``gamma_revenue_cum_uusd`` only grows by each period's gamma revenue (never negative, restarted only at the gateway's
+first ledger period, never below the highest count this validator verified) and never exceeds the gamma the linked
+renters spent (``gamma_spent_cum_uusd``), which never exceeds what the chain shows spent at the service at the
+window-end block. A broken claim is gateway fraud for the window; a missing file leaves the gamma claims unchecked and
+unpaid. The gamma burn never exceeds what the count grew by over the window.
 
-Refunds: an adjustment leaf counts only if it checks out against the card lease index
-(:mod:`spare.validator.adjustments`); the others are left out of the window's leaves and counted by reason in the
-status document.
+Refunds are debts (:mod:`spare.scoring.refunds`): the card adjustments of the debt lookback (seven windows of periods
+ending with the card periods, read from the card lease index) that check out against it
+(:mod:`spare.validator.adjustments`; the others are counted by reason in the status document), charged to whoever holds
+the refunded phone now (:func:`phone_ids` maps every ``device_pub`` the validator verified to its phone).
 
 Realized emission ``E`` integrates emission snapshots at fixed blocks only, the window's start and end blocks and the
 stride blocks between them, so it is a function of finalized chain state and every validator computes the same.
@@ -36,7 +41,7 @@ import logging
 import math
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 
@@ -46,28 +51,41 @@ from ..config import Settings
 from ..crypto.canonical import hash_canonical
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO, ZERO_HASH
-from ..protocol.ledger import DemandStat, LeafKind, PeriodFile, PeriodHeader, Rail
+from ..protocol.ledger import (
+    BuybackRef,
+    DemandStat,
+    LeafKind,
+    PeriodFile,
+    PeriodHeader,
+    Rail,
+    card_burn_span,
+    card_usage_delay,
+)
 from ..protocol.status import FactoryBatch, PeriodVerdict, ProbeOutcome, RejectReason, ValidatorStatus
 from ..scoring import (
+    DEBT_LOOKBACK_WINDOWS,
+    CardBurn,
     DeviceRecord,
     HiddenJobResult,
     KidBinding,
     PeriodLedger,
     ProbeResult,
     RailBurn,
+    Refund,
     ScoringInputs,
     ScoringResult,
     score,
     to_fraction,
     window_demand,
 )
-from .adjustments import IgnoredAdjustment, card_floor, check_adjustments, lease_row
+from .adjustments import adjustment_row, card_floor, check_adjustments, lease_row
 from .chainwatch import block_timestamp, emission_stride, last_block_at_or_before, store_snapshot
 from .devicesets import DeviceSetResolver
 from .store import (
     META_FIRST_LEDGER_PERIOD,
     META_FIRST_VERIFIED_PERIOD,
     META_LAST_STATUS,
+    BuybackRow,
     JobOutcome,
     SnapshotRow,
     ValidatorStore,
@@ -89,7 +107,9 @@ GAMMA_CLAIMS = METRICS.counter("spare_validator_gamma_claims_total", "Scoring ro
 
 @dataclass(frozen=True)
 class ScoringWindow:
-    """The settled ledger periods ``[first_period, last_period]`` and the blocks the reads are pinned to."""
+    """The settled ledger periods ``[first_period, last_period]`` and the blocks the reads are pinned to; card usage
+    counts the periods ``[card_first_period, card_last_period]`` (the window shifted back by ``card_usage_delay``),
+    whose burns lie from ``card_start_block`` on."""
 
     first_period: int
     last_period: int
@@ -98,6 +118,9 @@ class ScoringWindow:
     start_ms: int
     end_ms: int
     current_attest_period: int
+    card_first_period: int
+    card_last_period: int
+    card_start_block: int
 
 
 @dataclass(frozen=True)
@@ -319,9 +342,14 @@ class WeightRunner:
             return None
         start_ms = first * period_ms
         start_block = await last_block_at_or_before(self._chain, self._store, start_ms, end_block) or 0
+        delay = card_usage_delay(self._timing.buyback_interval_periods, self._timing.settlement_periods)
+        card_start_ms = max(0, first - delay) * period_ms
+        card_start_block = await last_block_at_or_before(self._chain, self._store, card_start_ms, start_block) or 0
         return ScoringWindow(first_period=first, last_period=last, start_block=start_block, end_block=end_block,
                              start_ms=start_ms, end_ms=end_ms,
-                             current_attest_period=end_block // self._timing.attest_period_blocks)
+                             current_attest_period=end_block // self._timing.attest_period_blocks,
+                             card_first_period=first - delay, card_last_period=last - delay,
+                             card_start_block=card_start_block)
 
     # ------------------------------------------------------------------ inputs
 
@@ -335,11 +363,15 @@ class WeightRunner:
         batches = factory_batches(rows, self._settings.validator.factory_fanout_max)
         devices = device_records(rows, metagraph, window.current_attest_period,
                                  flagged_batches=frozenset(b.batch for b in batches if b.flagged))
-        periods, headers, ignored = await self._periods(window)
+        ledgers, headers = await self._periods(min(window.card_first_period, window.first_period), window.last_period)
+        periods = tuple(p for p in ledgers if p.period >= window.first_period)
+        card_periods = tuple(p for p in ledgers if window.card_first_period <= p.period <= window.card_last_period)
+        refunds, ignored = await self._refunds(window, card_periods)
         snapshots = await self._snapshots(window)
         tao_usd = snapshots[-1].tao_usd_uusd if snapshots and snapshots[-1].block == window.end_block else None
-        burns, buyback_rao, gamma_fraud = await self._burns(window, periods, tao_usd,
-                                                            self._settings.service_hotkey or metagraph.owner_hotkey)
+        card_burns = await self._card_burns(window, ledgers, tao_usd)
+        burns, gamma_rao, gamma_fraud = await self._burns(window, periods, tao_usd,
+                                                          self._settings.service_hotkey or metagraph.owner_hotkey)
         inputs = ScoringInputs(
             economics=self._settings.economics, dev_network=self._settings.is_dev_network,
             current_attest_period=window.current_attest_period,
@@ -348,9 +380,11 @@ class WeightRunner:
             device_set_commits=await self._devicesets.commits(up_to_block=window.end_block),
             kid_bindings=tuple(KidBinding(p, i) for p, i in await self._store.kid_bindings()),
             hidden_jobs=await self._hidden_jobs(window), probes=await self._probes(window), periods=periods,
-            burns=burns, demand=self._demand(headers, periods), owner_hotkey=metagraph.owner_hotkey,
+            card_periods=card_periods, burns=burns, card_burns=card_burns, refunds=refunds,
+            device_ids=phone_ids(rows), hotkey_uids={n.hotkey: n.uid for n in metagraph.neurons},
+            demand=self._demand(headers, periods), owner_hotkey=metagraph.owner_hotkey,
             gateway_fraud=gamma_fraud or await self._gateway_fraud(window))
-        return inputs, buyback_rao, batches, ignored
+        return inputs, gamma_rao + sum(b.rao for b in card_burns), batches, ignored
 
     async def _snapshots(self, window: ScoringWindow) -> list[SnapshotRow]:
         """The emission snapshots at the window's start and end blocks and at every stride block between them (fixed
@@ -375,79 +409,95 @@ class WeightRunner:
                 snapshots.append(row)
         return snapshots
 
-    async def _periods(self, window: ScoringWindow
-                       ) -> tuple[tuple[PeriodLedger, ...], dict[int, PeriodHeader], dict[str, int]]:
-        """The window's periods with verdict, leaves, claims and, where the available set verified, ``up_ms`` and
-        each phone's entry (a GOOD period whose set is not verified yet adds no time). Adjustments that do not check
-        out against the card lease index are left out; their count per reason comes with them."""
-        verdicts = await self._store.period_verdicts(window.first_period, window.last_period)
-        available = await self._store.verified_available(window.first_period, window.last_period)
-        files: dict[int, PeriodFile] = {}
-        for period, verdict in verdicts.items():
-            stored = await self._store.period_file(period) if verdict == PeriodVerdict.GOOD.value else None
-            if stored is not None:
-                files[period] = PeriodFile.model_validate_json(stored[1])
-        ignored = await self._ignored_adjustments(window, files)
+    async def _periods(self, first: int, last: int) -> tuple[tuple[PeriodLedger, ...], dict[int, PeriodHeader]]:
+        """The periods ``[first, last]`` (none before period 0) with verdict, leaves, claims and, where the available
+        set verified, ``up_ms`` and each phone's entry (a GOOD period whose set is not verified yet adds no time); also
+        the headers of the GOOD ones."""
+        first = max(0, first)
+        verdicts = await self._store.period_verdicts(first, last)
+        available = await self._store.verified_available(first, last)
         ledgers, headers = [], {}
-        for period in range(window.first_period, window.last_period + 1):
-            pf = files.get(period)
-            if pf is not None:
-                headers[period] = pf.header
-                entries = available.get(period)
-                ledgers.append(PeriodLedger(period, PeriodVerdict.GOOD,
-                                            tuple(leaf for leaf in pf.leaves
-                                                  if (leaf.lease_id, leaf.adj_seq) not in ignored),
-                                            {rail: max(0, amount) for rail, amount in pf.header.revenue_uusd.items()},
-                                            up_ms=pf.header.up_ms if entries is not None else 0,
-                                            available=entries or ()))
-            else:
-                verdict = PeriodVerdict(verdicts.get(period, PeriodVerdict.FILE_UNAVAILABLE.value))
+        for period in range(first, last + 1):
+            verdict = PeriodVerdict(verdicts.get(period, PeriodVerdict.FILE_UNAVAILABLE.value))
+            stored = await self._store.period_file(period) if verdict is PeriodVerdict.GOOD else None
+            if stored is None:
                 ledgers.append(PeriodLedger(period, verdict if verdict is not PeriodVerdict.GOOD
                                             else PeriodVerdict.FILE_UNAVAILABLE))
-        return tuple(ledgers), headers, dict(sorted(Counter(r.value for r in ignored.values()).items()))
+                continue
+            pf = PeriodFile.model_validate_json(stored[1])
+            headers[period] = pf.header
+            entries = available.get(period)
+            ledgers.append(PeriodLedger(period, PeriodVerdict.GOOD, tuple(pf.leaves),
+                                        {rail: max(0, amount) for rail, amount in pf.header.revenue_uusd.items()},
+                                        up_ms=pf.header.up_ms if entries is not None else 0, available=entries or ()))
+        return tuple(ledgers), headers
 
-    async def _ignored_adjustments(self, window: ScoringWindow, files: dict[int, PeriodFile]
-                                   ) -> dict[tuple[str, int], IgnoredAdjustment]:
-        """The adjustments of the window's GOOD periods that do not check out against the card lease index."""
-        adjustments = [leaf for pf in files.values() for leaf in pf.leaves if leaf.kind is LeafKind.ADJUSTMENT]
-        if not adjustments:
-            return {}
-        lease_ids = {leaf.lease_id for leaf in adjustments}
+    async def _refunds(self, window: ScoringWindow, card_periods: tuple[PeriodLedger, ...]
+                       ) -> tuple[tuple[Refund, ...], dict[str, int]]:
+        """The card refunds of the debt lookback (the ``DEBT_LOOKBACK_WINDOWS`` windows of periods ending with the card
+        periods) that check out against the card lease index, and how many did not, by reason."""
+        last = window.card_last_period
+        rows = {(r.lease_id, r.adj_seq): r for r in await self._store.card_adjustments_between(
+            last - DEBT_LOOKBACK_WINDOWS * self._timing.window_periods + 1, last)}
+        good = [p for p in card_periods if p.verdict is PeriodVerdict.GOOD]
+        for leaf in (leaf for p in good for leaf in p.leaves):  # in case their periods are not indexed yet
+            if leaf.kind is LeafKind.ADJUSTMENT and leaf.rail is Rail.CARD:
+                rows.setdefault((leaf.lease_id, leaf.adj_seq), adjustment_row(leaf))
+        if not rows:
+            return (), {}
+        lease_ids = {lease_id for lease_id, _ in rows}
         leases = await self._store.card_leases(lease_ids)
-        for period in sorted(files):  # the window's own card leases, in case their periods are not indexed yet
-            for leaf in files[period].leaves:
-                if leaf.kind is LeafKind.LEASE and leaf.rail is Rail.CARD and leaf.lease_id in lease_ids:
-                    leases.setdefault(leaf.lease_id, lease_row(leaf))
+        for leaf in (leaf for p in good for leaf in p.leaves):
+            if leaf.kind is LeafKind.LEASE and leaf.rail is Rail.CARD and leaf.lease_id in lease_ids:
+                leases.setdefault(leaf.lease_id, lease_row(leaf))
         floor = max(await self._store.meta_int(META_FIRST_VERIFIED_PERIOD) or 0,
                     card_floor(window.last_period, self._timing.ledger_period_ms))
-        ignored = check_adjustments(adjustments, leases, await self._store.card_adjustments(lease_ids), floor=floor)
+        ignored = check_adjustments(rows.values(), leases, await self._store.card_adjustments(lease_ids), floor=floor)
         if ignored:
             logger.warning("%d adjustment leaves do not check out against the card leases and are not counted",
                            len(ignored), extra={"event": "adjustments_ignored", "period": window.last_period,
                                                 "reason": ",".join(sorted({r.value for r in ignored.values()}))})
-        return ignored
+        refunds = tuple(Refund(r.lease_id, r.adj_seq, r.period, r.miner_hotkey, r.device_pub, r.amount_uusd)
+                        for key, r in sorted(rows.items()) if key not in ignored)
+        return refunds, dict(sorted(Counter(r.value for r in ignored.values()).items()))
 
     def _demand(self, headers: dict[int, PeriodHeader], periods: tuple[PeriodLedger, ...]
                 ) -> dict[str, tuple[DemandStat, ...]]:
         good = [headers[p.period] for p in periods if p.verdict is PeriodVerdict.GOOD and p.period in headers]
         return window_demand(good[-self._timing.demand_window_periods:])
 
+    async def _card_burns(self, window: ScoringWindow, ledgers: tuple[PeriodLedger, ...], tao_usd: int | None
+                          ) -> tuple[CardBurn, ...]:
+        """The burns naming miners for the card periods (:func:`card_burns`): listed in the verified headers of the
+        periods after the card periods' start, shown on chain up to the window-end block, with the miners' revenue
+        from ``ledgers`` (the card periods on) or else from the card lease index."""
+        buyback = self._buyback_coldkey()
+        known_from = await self._store.meta_int(META_FIRST_VERIFIED_PERIOD)
+        if buyback is None or known_from is None or window.card_last_period < 0:
+            return ()
+        events = {(e.block, e.idx): e for e in await self._store.buybacks(window.card_start_block, window.end_block)
+                  if e.kind == "stake_burn" and e.signer_coldkey == buyback}
+        listed = []
+        for period in range(max(0, window.card_first_period + 1), window.last_period + 1):
+            header = await self._verified_header(period)
+            listed.extend(header.buybacks if header is not None else ())
+        span = card_burn_span(self._timing.buyback_interval_periods, self._timing.settlement_periods,
+                              self._timing.window_periods)
+        loaded = {p.period: p for p in ledgers}
+        indexed = await self._store.card_revenue(max(known_from, window.card_first_period - span + 1),
+                                                 window.card_first_period - 1)  # as far back as a burn reaches
+        return card_burns(listed, events, first_period=window.card_first_period, last_period=window.card_last_period,
+                          span=span, known_from=known_from, tao_usd=tao_usd,
+                          revenue=lambda hotkey, p: _card_revenue(loaded[p], hotkey) if p in loaded
+                          else indexed.get((hotkey, p), 0))
+
     async def _burns(self, window: ScoringWindow, periods: tuple[PeriodLedger, ...], tao_usd: int | None,
                      service_hotkey: str) -> tuple[tuple[RailBurn, ...], int, bool]:
-        """The window's verified burns (card per miner hotkey, gamma and fake pooled), the counted buyback rao and
-        whether the gateway's gamma claims prove fraud (see the module docstring)."""
-        buyback = self._buyback_coldkey()
-        card: dict[str, int] = defaultdict(int)
-        for event in await self._store.buybacks(window.start_block, window.end_block):
-            if event.kind == "stake_burn" and buyback and event.signer_coldkey == buyback:
-                card[event.hotkey] += event.amount_rao
-        burns = [RailBurn(Rail.CARD, rao, _uusd(rao, tao_usd), miner_hotkey=hotkey)
-                 for hotkey, rao in sorted(card.items())]
+        """The window's verified pooled burns (gamma; fake on dev networks), the gamma burn's rao and whether the
+        gateway's gamma claims prove fraud (see the module docstring)."""
         gamma, fraud = await self._gamma_burn(window, periods, tao_usd, service_hotkey)
-        for burn in (gamma, self._fake_burn(periods, tao_usd)):
-            if burn is not None:
-                burns.append(burn)
-        return tuple(burns), sum(card.values()) + (gamma.rao if gamma is not None else 0), fraud
+        burns = tuple(burn for burn in (gamma, self._fake_burn(periods, tao_usd)) if burn is not None)
+        return burns, gamma.rao if gamma is not None else 0, fraud
 
     async def _gamma_burn(self, window: ScoringWindow, periods: tuple[PeriodLedger, ...], tao_usd: int | None,
                           service_hotkey: str) -> tuple[RailBurn | None, bool]:
@@ -601,8 +651,53 @@ class WeightRunner:
             gateway_reachable=self._gateway_reachable(), gateway_fraud=fraud, periods=verdicts,
             buybacks_rao=buybacks, emission_rao=emission, u_eff=u_eff, miners=miners,
             factory_batches=list(current.factory_batches[:MAX_STATUS_BATCHES]) if current is not None else [],
-            ignored_adjustments=dict(current.ignored_adjustments) if current is not None else {})
+            ignored_adjustments=dict(current.ignored_adjustments) if current is not None else {},
+            unrecovered_refunds=current.result.unrecovered_refunds if current is not None else 0,
+            unrecovered_refunds_uusd=current.result.unrecovered_refunds_uusd if current is not None else 0)
 
 
 def _uusd(rao: int, tao_usd: int | None) -> int:
     return rao * tao_usd // RAO_PER_TAO if tao_usd else 0
+
+
+def card_burns(listed: Iterable[BuybackRef], events: Mapping[tuple[int, int], BuybackRow], *, first_period: int,
+               last_period: int, span: int, known_from: int, tao_usd: int | None,
+               revenue: Callable[[str, int], int]) -> tuple[CardBurn, ...]:
+    """The card burns that count for the card periods ``[first_period, last_period]`` (lead decision N.5).
+
+    A burn counts when one of the header listings ``listed`` names it and ``events`` (the buyback coldkey's stake burns
+    by ``(block, extrinsic index)``) shows it there, naming that miner, for that amount; it covers its listed range, at
+    most ``span`` periods up to its last, and counts if that reaches into the card periods and starts no earlier than
+    ``known_from``, the oldest period whose revenue this validator knows. Its revenue is the miner's gross card lease
+    revenue of those periods (``revenue(hotkey, period)``, nothing for a period that is not GOOD). A burn listed twice
+    counts once."""
+    burns: dict[tuple[int, int], CardBurn] = {}
+    for ref in listed:
+        key = (ref.block, ref.extrinsic_index)
+        event = events.get(key)
+        first = max(ref.first_period, ref.last_period - span + 1)
+        if key in burns or event is None or (event.hotkey, event.amount_rao) != (ref.hotkey, ref.amount_rao):
+            continue  # counted already, not on chain by the window's end, or not the burn it says
+        if not first_period <= ref.last_period or first > last_period or first < known_from:
+            continue  # none of the card periods, or revenue this validator does not know
+        burns[key] = CardBurn(ref.hotkey, event.amount_rao, _uusd(event.amount_rao, tao_usd), first, ref.last_period,
+                              sum(revenue(ref.hotkey, p) for p in range(first, ref.last_period + 1)))
+    return tuple(burn for _, burn in sorted(burns.items()))
+
+
+def _card_revenue(period: PeriodLedger, hotkey: str) -> int:
+    """``hotkey``'s gross card lease revenue in ``period`` (nothing unless it is GOOD)."""
+    if period.verdict is not PeriodVerdict.GOOD:
+        return 0
+    return sum(leaf.amount_uusd for leaf in period.leaves
+               if leaf.kind is LeafKind.LEASE and leaf.rail is Rail.CARD and leaf.miner_hotkey == hotkey)
+
+
+def phone_ids(rows: Sequence[VerdictRow]) -> dict[str, str]:
+    """``device_pub → device_id`` of every phone with an ``ok`` verdict in ``rows`` (its newest one's), so a refund of
+    a ``device_pub`` no longer attesting still finds the phone (lead decision N.1)."""
+    ids: dict[str, str] = {}
+    for row in sorted(rows, key=lambda r: r.attest_period):
+        if row.ok and row.device_id is not None:
+            ids[row.device_pub] = row.device_id
+    return ids

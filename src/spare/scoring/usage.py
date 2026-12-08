@@ -1,25 +1,27 @@
 """Usage pay: score, per-miner caps, the usage pool, water-filling and refund debts (docs/ARCHITECTURE.md §10.3-6).
 
-* Score ``S_m = Σ amount × dw(class)`` over leaves of GOOD periods: lease leaves of eligible, ungated devices,
-  and every adjustment (refund) of the miner's leases, whatever its device's state.
-* Scale of a rail whose burns name miners (card): ``s_rail,m = min(1, burn_rail,m / (β_rail × claimed_rail,m))``
-  with ``claimed_rail,m`` the net of all of ``m``'s leaves on the rail, eligible or not. Pooled rails (gamma, fake):
-  ``s_rail = min(1, verified_burn_rail / (β_rail × claimed_rail))``.
-* Cap ``C_m = Σ_rail κ_rail × β_rail × s × amount_m,rail`` (micro-USD, converted to rao at TAO/USD), where
-  ``amount_m,rail`` is the miner's net amount, at least 0.
+* Score ``S_m = Σ amount × dw(class)`` over the lease leaves of eligible, ungated devices in GOOD periods: card leaves
+  of the card periods (the window shifted back by :func:`~spare.protocol.ledger.card_usage_delay`), the other rails'
+  leaves of the window.
+* Card is scaled leaf by leaf (lead decision N.5): every burn naming a miner covers the periods its header listing
+  names, with coverage ``min(1, burn / (β × the miner's gross card lease revenue in the GOOD periods of its range))``;
+  a card leaf earns ``coverage × amount`` of the best burn covering its period (none: nothing). Pooled rails (gamma,
+  fake): ``s_rail = min(1, verified_burn_rail / (β_rail × claimed_rail))``.
+* Cap ``C_m = Σ_pooled κ_rail × β_rail × s_rail × amount_m,rail + κ_card × β_card × Σ_card leaves coverage × amount``
+  (micro-USD, converted to rao at TAO/USD).
 * Pool ``U = min(Σ verified burn in rao, u_max × E)``.
 * ``U`` is water-filled by ``S`` under the caps. What no cap can absorb stays unallocated: usage is never
   normalized up.
-* A miner whose net amount on a rail is negative (refunds of earlier leases beyond its revenue in the window)
-  owes it: ``κ_rail × β_rail × |net|`` (the most that revenue could have earned) is a debt deducted from its
-  weight (:func:`spare.scoring.weights.combine_weights`).
+* Refunds are debts (:mod:`spare.scoring.refunds`): ``κ_card × β_card × debt`` is deducted from the debtor's weight
+  (:func:`spare.scoring.weights.combine_weights`).
 
-Why a coalition cannot profit: on a rail whose burns name miners, ``claimed_rail,m`` is never below the amount the
-scorer pays ``m`` on (lease amounts are never negative), so ``β × s_rail,m × amount_m ≤ burn_rail,m``: any set of
-miners is paid at most ``κ ×`` the burns naming its own hotkeys, and a miner nobody burned for earns nothing there.
-On a pooled rail ``claimed_rail`` is never below the amounts paid on, so any set of miners gets at most
-``κ × verified_burn_rail``. Either way the usage reward stays below ``κ × burn < burn`` in USD terms. Demand weights
-only move pay *within* those caps.
+Why a coalition cannot profit: a card burn's coverage times the revenue of its range is at most what it burned
+divided by β, and the card leaves it scales are part of that revenue (the inputs are refused otherwise), so each
+leaf counted under the best burn covering it still leaves ``β × Σ coverage × amount ≤`` the burns naming the miner:
+any set of miners is paid at most ``κ ×`` the card burns naming its own hotkeys, and a miner nobody burned for earns
+nothing on card. On a pooled rail ``claimed_rail`` is never below the amounts paid on, so any set of miners gets at
+most ``κ × verified_burn_rail``. Either way the usage reward stays below ``κ × burn < burn`` in USD terms. Demand
+weights only move pay *within* those caps.
 """
 
 from __future__ import annotations
@@ -38,11 +40,12 @@ from ..protocol.ledger import LeafKind, LedgerLeaf, Rail, leaf_sort_key
 from ..protocol.status import PeriodVerdict
 from .demand import weight_of
 from .exact import ONE, ZERO, to_fraction
-from .inputs import PeriodLedger, RailBurn
+from .inputs import CardBurn, PeriodLedger, RailBurn
 
 logger = logging.getLogger(__name__)
 
 K = TypeVar("K", int, str)
+CARD = Rail.CARD.value
 
 
 @dataclass(frozen=True)
@@ -58,8 +61,9 @@ class UsageDevice:
 class UsageResult:
     """Usage pay for the window. Every mapping is keyed by uid (or rail name) and sorted.
 
-    ``rail_scales`` holds the pooled rails' scales, ``miner_scales`` each miner's scale per rail it has an amount
-    on. ``debts_uusd`` are the miners' net-negative amounts and ``debts_rao`` what they owe as usage pay.
+    ``rail_scales`` holds the pooled rails' scales, ``miner_scales`` each miner's scale per rail it has an amount on
+    (card: its card pay over its card amount). ``debts_uusd`` are the refunds charged to each miner in the window and
+    ``debts_rao`` what they cost it as usage pay.
     """
 
     pool_rao: Fraction
@@ -69,7 +73,7 @@ class UsageResult:
     amounts_uusd: Mapping[int, int]
     rail_scales: Mapping[str, Fraction]
     miner_scales: Mapping[int, Mapping[str, Fraction]]
-    debts_uusd: Mapping[int, int]
+    debts_uusd: Mapping[int, Fraction]
     debts_rao: Mapping[int, Fraction]
     notes: tuple[str, ...]
 
@@ -150,31 +154,36 @@ def claimed_revenue(periods: Iterable[PeriodLedger], rails: Iterable[str]) -> di
     return {rail: sum(p.revenue_uusd.get(rail, 0) for p in good) for rail in sorted(rails)}
 
 
+def card_coverage(burns: Iterable[CardBurn], beta: Fraction) -> dict[str, list[tuple[int, int, Fraction]]]:
+    """Per miner hotkey, ``(first_period, last_period, coverage)`` of every burn naming it, coverage
+    ``min(1, uusd / (β × revenue_uusd))``."""
+    ranges: dict[str, list[tuple[int, int, Fraction]]] = defaultdict(list)
+    for burn in sorted(burns, key=lambda b: (b.miner_hotkey, b.first_period, b.last_period, b.uusd, b.revenue_uusd)):
+        ranges[burn.miner_hotkey].append((burn.first_period, burn.last_period,
+                                          rail_scale(burn.uusd, burn.revenue_uusd, beta)))
+    return dict(ranges)
+
+
+def _covered(ranges: Mapping[str, list[tuple[int, int, Fraction]]], hotkey: str, period: int) -> Fraction:
+    """The coverage of the best burn naming ``hotkey`` whose range holds ``period`` (zero without one)."""
+    return max((cov for first, last, cov in ranges.get(hotkey, ()) if first <= period <= last), default=ZERO)
+
+
 @dataclass(frozen=True)
 class _Tally:
-    net: dict[tuple[int, str], int]  # (uid, rail) → net amount paid on
+    amounts: dict[tuple[int, str], int]  # (uid, rail) → the lease amounts paid on
+    card_pay: dict[int, Fraction]  # uid → Σ coverage × amount of its card leaves
     scores: dict[int, Fraction]
-    claimed: dict[tuple[str, str], int]  # (hotkey, rail) → net of all the hotkey's leaves on the rail
     notes: list[str]
-
-    @property
-    def amounts(self) -> dict[tuple[int, str], int]:
-        """(uid, rail) → the net amount, at least 0 (what caps are computed on)."""
-        return {key: max(0, amount) for key, amount in self.net.items()}
-
-    @property
-    def debts(self) -> dict[tuple[int, str], int]:
-        """(uid, rail) → how far the net amount is below 0 (refunds beyond the revenue)."""
-        return {key: -amount for key, amount in self.net.items() if amount < 0}
 
 
 def _tally(
-    leaves: Iterable[LedgerLeaf], devices: Mapping[str, UsageDevice], uids: Mapping[str, int],
-    dw: Mapping[str, Fraction], rails: tuple[str, ...],
+    leaves: Iterable[LedgerLeaf], devices: Mapping[str, UsageDevice], dw: Mapping[str, Fraction],
+    rails: tuple[str, ...], coverage: Mapping[str, list[tuple[int, int, Fraction]]],
 ) -> _Tally:
-    net: dict[tuple[int, str], int] = defaultdict(int)
+    amounts: dict[tuple[int, str], int] = defaultdict(int)
+    card_pay: dict[int, Fraction] = defaultdict(Fraction)
     weighted: dict[int, Fraction] = defaultdict(Fraction)
-    claimed: dict[tuple[str, str], int] = defaultdict(int)
     ignored_rails: set[str] = set()
     notes: list[str] = []
     for leaf in leaves:
@@ -182,29 +191,19 @@ def _tally(
         if rail not in rails:
             ignored_rails.add(rail)
             continue
-        claimed[(leaf.miner_hotkey, rail)] += leaf.amount_uusd
         dev = devices.get(leaf.device_pub)
-        if leaf.kind is LeafKind.ADJUSTMENT:  # a refund counts against the miner whatever its device's state
-            uid = uids.get(leaf.miner_hotkey)
-            if uid is None:
-                continue
-            cls = dev.demand_class if dev is not None and dev.miner_hotkey == leaf.miner_hotkey else leaf.demand_class
-        else:
-            if dev is None:
-                continue
-            if leaf.miner_hotkey != dev.miner_hotkey:
-                notes.append(f"leaf {leaf.lease_id} names hotkey {leaf.miner_hotkey}, device is bound elsewhere")
-                continue
-            uid, cls = dev.uid, dev.demand_class
-        net[(uid, rail)] += leaf.amount_uusd
-        weighted[uid] += leaf.amount_uusd * weight_of(cls, dw)
+        if dev is None:
+            continue
+        if leaf.miner_hotkey != dev.miner_hotkey:
+            notes.append(f"leaf {leaf.lease_id} names hotkey {leaf.miner_hotkey}, device is bound elsewhere")
+            continue
+        amounts[(dev.uid, rail)] += leaf.amount_uusd
+        if rail == CARD:
+            card_pay[dev.uid] += _covered(coverage, leaf.miner_hotkey, leaf.period) * leaf.amount_uusd
+        weighted[dev.uid] += leaf.amount_uusd * weight_of(dev.demand_class, dw)
     notes.extend(f"leaves on rail {rail} not counted" for rail in sorted(ignored_rails))
-    return _Tally(
-        net=dict(sorted(net.items())),
-        scores={uid: max(ZERO, score) for uid, score in sorted(weighted.items())},
-        claimed=dict(claimed),
-        notes=notes,
-    )
+    return _Tally(amounts=dict(sorted(amounts.items())), card_pay=dict(sorted(card_pay.items())),
+                  scores=dict(sorted(weighted.items())), notes=notes)
 
 
 def _pooled_scales(
@@ -220,52 +219,41 @@ def _pooled_scales(
     return scales
 
 
-def _miner_scales(
-    tally: _Tally, hotkeys: Mapping[int, str], pooled_scales: Mapping[str, Fraction],
-    attributed: Mapping[tuple[str, str], RailBurn], economics: Economics,
-) -> dict[int, dict[str, Fraction]]:
-    """uid → rail → scale, for every rail the miner has an amount on."""
-    attributed_rails = {rail for _, rail in attributed}
-    scales: dict[int, dict[str, Fraction]] = defaultdict(dict)
-    for uid, rail in tally.net:
-        if rail in attributed_rails:
-            hotkey = hotkeys[uid]
-            burn = attributed[(hotkey, rail)].uusd if (hotkey, rail) in attributed else 0
-            claimed = tally.claimed.get((hotkey, rail), 0)
-            scales[uid][rail] = rail_scale(burn, claimed, to_fraction(economics.rails[rail].beta))
-        else:
-            scales[uid][rail] = pooled_scales[rail]
-    return dict(scales)
-
-
 def _kappa_beta(economics: Economics, rail: str) -> Fraction:
     rail_econ = economics.rails[rail]
     return to_fraction(rail_econ.kappa) * to_fraction(rail_econ.beta)
 
 
-def _caps_uusd(tally: _Tally, scales: Mapping[int, Mapping[str, Fraction]], economics: Economics,
-               ) -> dict[int, Fraction]:
+def _caps_uusd(tally: _Tally, pooled_scales: Mapping[str, Fraction], economics: Economics) -> dict[int, Fraction]:
     caps: dict[int, Fraction] = defaultdict(Fraction)
     for (uid, rail), amount in tally.amounts.items():
-        caps[uid] += _kappa_beta(economics, rail) * scales[uid][rail] * amount
+        if rail != CARD:
+            caps[uid] += _kappa_beta(economics, rail) * pooled_scales[rail] * amount
+    for uid, pay in tally.card_pay.items():
+        caps[uid] += _kappa_beta(economics, CARD) * pay
     return dict(sorted(caps.items()))
 
 
-def _debt_pay_uusd(tally: _Tally, economics: Economics) -> dict[int, Fraction]:
-    """uid → the usage pay its refunds beyond its revenue could have earned: ``Σ_rail κ × β × debt``."""
-    pay: dict[int, Fraction] = defaultdict(Fraction)
-    for (uid, rail), debt in tally.debts.items():
-        pay[uid] += _kappa_beta(economics, rail) * debt
-    return dict(sorted(pay.items()))
+def _miner_scales(tally: _Tally, pooled_scales: Mapping[str, Fraction]) -> dict[int, dict[str, Fraction]]:
+    """uid → rail → scale, for every rail the miner has an amount on (card: its card pay over its card amount)."""
+    scales: dict[int, dict[str, Fraction]] = defaultdict(dict)
+    for (uid, rail), amount in tally.amounts.items():
+        if rail != CARD:
+            scales[uid][rail] = pooled_scales[rail]
+        elif amount > 0:
+            scales[uid][rail] = tally.card_pay.get(uid, ZERO) / amount
+    return dict(scales)
 
 
 def compute_usage(
     *,
     periods: Iterable[PeriodLedger],
+    card_periods: Iterable[PeriodLedger],
     devices: Mapping[str, UsageDevice],
-    uids: Mapping[str, int],
     dw: Mapping[str, Fraction],
     burns: Iterable[RailBurn],
+    card_burns: Iterable[CardBurn],
+    debts_uusd: Mapping[int, Fraction],
     economics: Economics,
     dev_network: bool,
     emission_rao: int,
@@ -274,34 +262,35 @@ def compute_usage(
 ) -> UsageResult:
     """Usage pay for the window (steps 3-6 of §10).
 
-    ``devices`` maps ``device_pub`` to the devices that may earn usage (eligible and past the gate), ``uids`` every
-    scored miner's hotkey to its uid (refunds are charged to the miner by hotkey).
+    ``devices`` maps ``device_pub`` to the devices that may earn usage (eligible and past the gate). ``periods`` give
+    the window's leaves of every rail but card, ``card_periods`` the card leaves (scaled by ``card_burns``).
+    ``debts_uusd`` are the refunds charged to each uid in the window (:func:`spare.scoring.refunds.charge_refunds`).
     """
     periods = tuple(periods)
     rails = counted_rails(economics, dev_network)
+    pooled_rails = [r for r in rails if r != CARD]
     burns = tuple(burns)
+    card_burns = tuple(card_burns) if CARD in rails else ()
     notes: list[str] = [f"burn on rail {r} not counted"
-                        for r in sorted({b.rail.value for b in burns}) if r not in rails]
-    counted = [b for b in burns if b.rail.value in rails]
-    pooled = {b.rail.value: b for b in counted if b.miner_hotkey is None}
-    attributed = {(b.miner_hotkey, b.rail.value): b for b in counted if b.miner_hotkey is not None}
+                        for r in sorted({b.rail.value for b in burns}) if r not in pooled_rails]
+    pooled = {b.rail.value: b for b in burns if b.rail.value in pooled_rails}
 
-    leaves, leaf_notes = good_period_leaves(periods)
+    window_leaves, leaf_notes = good_period_leaves(periods)
+    card_leaves, card_notes = good_period_leaves(card_periods)
     notes.extend(leaf_notes)
-    tally = _tally(leaves, devices, uids, dw, rails)
+    notes.extend(f"card {note}" for note in card_notes)
+    leaves = [leaf for leaf in window_leaves if leaf.kind is LeafKind.LEASE and leaf.rail is not Rail.CARD]
+    leaves += [leaf for leaf in card_leaves if leaf.kind is LeafKind.LEASE and leaf.rail is Rail.CARD]
+    coverage = card_coverage(card_burns, to_fraction(economics.rails[CARD].beta)) if CARD in rails else {}
+    tally = _tally(leaves, devices, dw, rails, coverage)
     notes.extend(tally.notes)
 
-    attributed_rails = {rail for _, rail in attributed}
-    pooled_scales = _pooled_scales(tally, claimed_revenue(periods, rails), pooled, economics,
-                                   [r for r in rails if r not in attributed_rails])
-    hotkeys = {uid: hotkey for hotkey, uid in uids.items()}
-    hotkeys.update({dev.uid: dev.miner_hotkey for dev in devices.values()})
-    scales = _miner_scales(tally, hotkeys, pooled_scales, attributed, economics)
-    caps_uusd = _caps_uusd(tally, scales, economics)
-    debt_pay = _debt_pay_uusd(tally, economics)
+    pooled_scales = _pooled_scales(tally, claimed_revenue(periods, pooled_rails), pooled, economics, pooled_rails)
+    caps_uusd = _caps_uusd(tally, pooled_scales, economics)
+    debts = {uid: d for uid, d in sorted(debts_uusd.items()) if d > 0} if CARD in rails else {}
     if tao_usd_uusd:
         caps_rao = {uid: cap * RAO_PER_TAO / tao_usd_uusd for uid, cap in caps_uusd.items()}
-        debts_rao = {uid: pay * RAO_PER_TAO / tao_usd_uusd for uid, pay in debt_pay.items()}
+        debts_rao = {uid: _kappa_beta(economics, CARD) * d * RAO_PER_TAO / tao_usd_uusd for uid, d in debts.items()}
     else:
         notes.append("no TAO/USD price: usage caps and debts are zero")
         caps_rao = {uid: ZERO for uid in caps_uusd}
@@ -312,15 +301,13 @@ def compute_usage(
         pool = ZERO
         debts_rao = {}
     else:
-        pool = usage_pool(sum(b.rao for b in counted), emission_rao, to_fraction(economics.u_max))
+        burned = sum(b.rao for b in pooled.values()) + sum(b.rao for b in card_burns)
+        pool = usage_pool(burned, emission_rao, to_fraction(economics.u_max))
 
     alloc = water_fill(pool, tally.scores, caps_rao)
     amounts: dict[int, int] = defaultdict(int)
-    debts: dict[int, int] = defaultdict(int)
     for (uid, _), amount in tally.amounts.items():
         amounts[uid] += amount
-    for (uid, _), debt in tally.debts.items():
-        debts[uid] += debt
     logger.debug("usage pool %s rao, allocated %s rao", pool, sum(alloc.values(), ZERO))
     return UsageResult(
         pool_rao=pool,
@@ -329,8 +316,8 @@ def compute_usage(
         alloc_rao={uid: a for uid, a in sorted(alloc.items())},
         amounts_uusd=dict(sorted(amounts.items())),
         rail_scales=pooled_scales,
-        miner_scales=scales,
-        debts_uusd=dict(sorted(debts.items())),
-        debts_rao={uid: d for uid, d in debts_rao.items() if d > 0},
+        miner_scales=_miner_scales(tally, pooled_scales),
+        debts_uusd=debts,
+        debts_rao=debts_rao,
         notes=tuple(notes),
     )

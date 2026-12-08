@@ -114,6 +114,8 @@ export const ValidatorStatusSchema = z.object({
   miners: z.array(MinerScoreSchema).default([]),
   factory_batches: z.array(FactoryBatchSchema).default([]),
   ignored_adjustments: z.record(z.string(), nonNegInt()).default({}),
+  unrecovered_refunds: nonNegInt().default(0),
+  unrecovered_refunds_uusd: nonNegInt().default(0),
 });
 export type ValidatorStatus = z.infer<typeof ValidatorStatusSchema>;
 

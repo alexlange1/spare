@@ -9636,7 +9636,7 @@
         "additionalProperties": {
           "type": "number"
         },
-        "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey)",
+        "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey for the periods of its card leaves)",
         "title": "Burn Scales",
         "type": "object"
       },
@@ -9712,7 +9712,7 @@
       },
       "usage_debt_uusd": {
         "default": 0,
-        "description": "refunds of its leases beyond its revenue in the window, deducted from its weight",
+        "description": "the refunds charged to it in the window (each refund of the debt lookback charges a seventh of itself to whoever holds its phone now), deducted from its weight",
         "minimum": 0,
         "title": "Usage Debt Uusd",
         "type": "integer"
@@ -9986,7 +9986,7 @@
             "additionalProperties": {
               "type": "number"
             },
-            "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey)",
+            "description": "per rail the miner earned on, the share of its revenue verified as bought back and burned (s; card: the burns naming its hotkey for the periods of its card leaves)",
             "title": "Burn Scales",
             "type": "object"
           },
@@ -10062,7 +10062,7 @@
           },
           "usage_debt_uusd": {
             "default": 0,
-            "description": "refunds of its leases beyond its revenue in the window, deducted from its weight",
+            "description": "the refunds charged to it in the window (each refund of the debt lookback charges a seventh of itself to whoever holds its phone now), deducted from its weight",
             "minimum": 0,
             "title": "Usage Debt Uusd",
             "type": "integer"
@@ -10202,7 +10202,7 @@
         "additionalProperties": {
           "type": "integer"
         },
-        "description": "adjustment (refund) leaves of the window's GOOD periods not counted, by reason: not_card, no_lease (no card lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner hotkey or device), exceeds_lease (more refunded than the lease's amount)",
+        "description": "card adjustment (refund) leaves of the debt lookback not counted, by reason: no_lease (no card lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner hotkey or device), exceeds_lease (more refunded than the lease's amount)",
         "title": "Ignored Adjustments",
         "type": "object"
       },
@@ -10257,6 +10257,20 @@
         "minimum": 0,
         "title": "U Eff",
         "type": "number"
+      },
+      "unrecovered_refunds": {
+        "default": 0,
+        "description": "refunds of the debt lookback nobody can be charged for: no scored phone is theirs and their miner hotkey holds no uid",
+        "minimum": 0,
+        "title": "Unrecovered Refunds",
+        "type": "integer"
+      },
+      "unrecovered_refunds_uusd": {
+        "default": 0,
+        "description": "the amount of those refunds",
+        "minimum": 0,
+        "title": "Unrecovered Refunds Uusd",
+        "type": "integer"
       },
       "validator_hotkey": {
         "maxLength": 50,
