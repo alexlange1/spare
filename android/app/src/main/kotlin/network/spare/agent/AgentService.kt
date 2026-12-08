@@ -10,15 +10,22 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
-import java.io.IOException
+import network.spare.agent.core.Backoff
+import network.spare.agent.core.BindRetry
+import network.spare.agent.core.Protocol
 
 /**
  * The agent's long-running foreground service (type `systemExempted`, allowed for device owners) in user 0.
- * It re-asserts the device-owner policy, removes stale session users and serves the host socket.
+ * It removes stale session users, serves the host socket and re-asserts the device-owner policy.
  * It refuses to run anywhere but as device owner in user 0.
+ *
+ * Any app can take the abstract socket name while the agent is down (DT-9), so a failed bind never stops the
+ * service: the leftover users go first (which stops their apps), then the bind is retried with
+ * [Backoff.SOCKET_BIND] for as long as the service lives. The host trusts the agent only after it signs a fresh
+ * nonce with `K_id`, which a squatting app cannot.
  */
 class AgentService : Service() {
-    private var server: AgentServer? = null
+    private var listener: BindRetry<AgentServer>? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -33,21 +40,26 @@ class AgentService : Service() {
             stopSelf()
             return
         }
-        runtime.exclusive.execute(runtime::initialize)
-        server = try {
-            AgentServer(runtime.dispatcher).also { it.start() }
-        } catch (e: IOException) {
-            Log.e(TAG, "cannot bind the agent socket", e)
-            stopSelf()
-            null
+        val listener = BindRetry(
+            Backoff.SOCKET_BIND,
+            bind = { AgentServer(runtime.dispatcher).also(AgentServer::start) },
+            onFailure = { failures, retryInMs, error ->
+                Log.w(TAG, "cannot bind @${Protocol.SOCKET_NAME} ($failures failures), retrying in $retryInMs ms: $error")
+            },
+        )
+        this.listener = listener
+        runtime.exclusive.execute {
+            runtime.removeLeftoverUsers() // first: stops any app in a leftover user that holds the socket name
+            Thread({ listener.run() }, "spare-bind").start()
+            runtime.applyPolicy() // after the bind starts: its private DNS check can block for seconds
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
-        server?.close()
-        server = null
+        listener?.close()
+        listener = null
         super.onDestroy()
     }
 
