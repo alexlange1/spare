@@ -102,6 +102,16 @@ export function isHealthy(reliability: number): boolean {
   return reliability >= RELIABILITY_GATE;
 }
 
+/** Data at most this old counts as live: one poll interval plus the 10 s cache and its 60 s
+ *  stale-while-revalidate allowance, with room for a slow poll. */
+export const LIVE_MAX_AGE_MS = 90_000;
+
+/** Whether a snapshot generated at ``asOfMs`` may be called live at ``nowMs``. A cached page served after a
+ *  quiet spell can be hours old; it must say so instead of showing the live dot. */
+export function isLive(asOfMs: number, nowMs: number): boolean {
+  return nowMs - asOfMs <= LIVE_MAX_AGE_MS;
+}
+
 /** What the dashboard shows after a poll: a source that stopped answering keeps its last good data,
  *  marked stale, so a short outage never blanks the page or invents a value. */
 export type LiveView = { snapshot: NetworkSnapshot; gatewayStale: boolean; validatorStale: boolean };

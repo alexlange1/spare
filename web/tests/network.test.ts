@@ -7,6 +7,8 @@ import {
   carryForward,
   hiddenJobPassRate,
   isHealthy,
+  isLive,
+  LIVE_MAX_AGE_MS,
   parseNetworkStats,
   parseValidatorStatus,
   rankCounts,
@@ -172,5 +174,16 @@ describe("live view", () => {
     assert.equal(view.gatewayStale, false);
     assert.equal(view.snapshot.gateway.state, "unreachable");
     assert.equal(view.snapshot.validator.state, "not_configured");
+  });
+
+  it("calls a snapshot live only while it is fresh", () => {
+    const asOf = 1_000_000;
+    assert.equal(isLive(asOf, asOf), true);
+    assert.equal(isLive(asOf, asOf + LIVE_MAX_AGE_MS), true);
+    assert.equal(isLive(asOf, asOf + LIVE_MAX_AGE_MS + 1), false);
+    // A cached page served after a quiet spell: six hours old is never "live".
+    assert.equal(isLive(asOf, asOf + 6 * 3_600_000), false);
+    // A server clock slightly ahead of the browser's is still live.
+    assert.equal(isLive(asOf, asOf - 5_000), true);
   });
 });

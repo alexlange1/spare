@@ -14,6 +14,7 @@ import {
 import {
   hiddenJobPassRate,
   isHealthy,
+  isLive,
   rankCounts,
   sortedDays,
   verifiedPhones,
@@ -61,6 +62,13 @@ function StatusLine({ live, stale, asOf, now }: { live: boolean; stale: boolean;
   }
   if (stale) {
     return <p className="text-[15px] text-grey">Gateway not answering. Last snapshot as of {formatUtcTime(asOf)}</p>;
+  }
+  if (!isLive(asOf, now)) {
+    return (
+      <p className="text-[15px] text-grey">
+        Last snapshot {formatAgo(asOf, now)} ({formatUtcTime(asOf)}), refreshing
+      </p>
+    );
   }
   return (
     <p className="flex items-center gap-2 text-[15px] text-grey">

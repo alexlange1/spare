@@ -39,6 +39,9 @@ export function useLiveNetwork(initial: NetworkSnapshot, intervalMs = 10_000): L
       schedule();
     }
 
+    // The server-rendered snapshot can come from a cache that is hours old after a quiet spell, so
+    // refresh once right away instead of waiting a whole interval.
+    if (document.visibilityState === "visible") void poll();
     schedule();
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
