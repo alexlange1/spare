@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -17,9 +18,13 @@ from spare.miner.fleet import (
     check_capabilities,
     device_pub_of_chain,
 )
+from spare.miner.store import MinerStore
+from spare.phones.adb import AdbPhone, AdbPhoneTimeouts
+from spare.phones.adbtool import Adb
 from spare.phones.transport import PhoneCapabilities, PhoneError
 from spare.protocol.common import b64d, new_lease_id, new_nonce_hex
 from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL, SignNonce
+from tests.fixtures.phones.fakes import DEVICE_PUB, SERIAL, SQUATTER_PUB, FakeAdb, FakeAgent
 
 from .helpers import HOST_INFO, MINER, VALIDATOR_A, VALIDATOR_B, FlakyPhone, sim_phones
 
@@ -231,5 +236,76 @@ async def test_one_validator_cannot_flood_a_phones_signer() -> None:
         assert signed.count(VALIDATOR_A.hotkey_ss58) == NONCES_PER_PROBE_INTERVAL
         other = await fleet.answer_nonce(req(VALIDATOR_B.hotkey_ss58), 2.0)
         assert other.signature is not None  # another validator's probe still gets through
+    finally:
+        await fleet.close()
+
+
+def adb_phone(port: int) -> AdbPhone:
+    """A fresh AdbPhone (as after a host restart) whose adb forwards to the fake agent's ``port``."""
+    timeouts = AdbPhoneTimeouts(action_s=2.0, agent_s=2.0, session_s=2.0, attest_s=2.0, status_s=1.0, adb_s=2.0)
+    return AdbPhone(SERIAL, adb=Adb(SERIAL, runner=FakeAdb(port=port)), timeouts=timeouts)
+
+
+async def test_an_adb_phones_first_identity_is_pinned_across_restarts(tmp_path: Path) -> None:
+    """INC-DT-9: the host pins an adb phone's first enrolled identity (keyed by the SHA-256 of its serial). After a
+    restart an app that answers first on the agent's socket name with an identity of its own is not enrolled: the
+    phone stays pending and is enrolled with its pinned identity once its agent answers. Only the operator's
+    re-enroll replaces the pin."""
+    agent = FakeAgent()
+    port = await agent.listen()
+    pin_key = hashlib.sha256(SERIAL.encode()).hexdigest()
+    try:
+        async with MinerStore(tmp_path / "miner.sqlite3") as store:
+            first = Fleet([adb_phone(port)], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, pins=store)
+            await first.start()
+            assert first.phones[0].device_pub == DEVICE_PUB and await store.pinned_identity(pin_key) == DEVICE_PUB
+            await first.close()
+
+            agent.squat()  # the host restarts while the agent is down and an app holds its socket name
+            fleet = Fleet([adb_phone(port)], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, pins=store)
+            await fleet.start()
+            (phone,) = fleet.phones
+            assert phone.state is PhoneState.PENDING and phone.device_pub is None
+            agent.overrides.clear()  # the agent is back
+            await agent.drop_connections()
+            await fleet.check_all()
+            assert phone.state is PhoneState.READY and phone.device_pub == DEVICE_PUB
+            await fleet.close()
+
+            agent.squat()  # say a factory reset gave the phone a new K_id: the operator re-enrolls it
+            fleet = Fleet([adb_phone(port)], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, pins=store,
+                          reenroll={f"adb:{SERIAL}"})
+            await fleet.start()
+            assert fleet.phones[0].device_pub == SQUATTER_PUB and await store.pinned_identity(pin_key) == SQUATTER_PUB
+            await fleet.close()
+    finally:
+        await agent.stop()
+
+
+async def test_nonce_admission_holds_the_signing_slot_until_released() -> None:
+    """INC-SEC-6: a link admits or refuses a request inline, without waiting; an admitted request holds the
+    validator's signing slot for the phone (the next one is busy, another validator's is not) until it is given
+    back, and an unknown or offline phone is refused before any budget is spent."""
+    (inner,) = sim_phones(None, 1)
+    fleet = Fleet([inner], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, probe_interval_s=600)
+    await fleet.start()
+    try:
+        phone = fleet.phones[0]
+        assert phone.device_pub is not None
+
+        def req(validator: str, device_pub: str = phone.device_pub or "") -> SignNonce:
+            return SignNonce(req_id="x", device_pub=device_pub, nonce=new_nonce_hex(), validator_hotkey=validator)
+
+        first = req(VALIDATOR_A.hotkey_ss58)
+        assert fleet.admit_nonce(first) is None
+        assert fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58)) == "busy"
+        assert fleet.admit_nonce(req(VALIDATOR_B.hotkey_ss58)) is None
+        signed = await fleet.sign_nonce(first, 2.0)
+        assert signed.signature is not None and fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58)) == "busy"
+        fleet.release_nonce(first)
+        assert fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58)) is None  # its second token of four
+        assert fleet.admit_nonce(req(VALIDATOR_A.hotkey_ss58, "ef" * 32)) == "unknown_device"
+        phone.state = PhoneState.LOST
+        assert fleet.admit_nonce(req(VALIDATOR_B.hotkey_ss58)) == "device_offline"
     finally:
         await fleet.close()

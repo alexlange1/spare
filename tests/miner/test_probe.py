@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import itertools
+import logging
 from pathlib import Path
 
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from websockets.asyncio.server import ServerConnection
+from websockets.exceptions import ConnectionClosed
 
 from spare.attestation.bundle import verify_nonce_signature
 from spare.chain.adapter import MetagraphView, NeuronView
 from spare.chain.fake import FakeChain, wall_clock_ms
+from spare.chain.keys import KeyBundle
 from spare.miner.host import MinerHost
 from spare.miner.probe_client import probe_url, validators_from_metagraph
 from spare.protocol.common import b64d, new_nonce_hex
-from spare.protocol.hub import BundlePush, NonceSigned, Ping, Pong, SignNonce
+from spare.protocol.hub import BundlePush, NonceSigned, Ping, Pong, ReceiptPush, SignNonce
 
 from .helpers import (
     MINER,
@@ -25,6 +32,7 @@ from .helpers import (
     FakeValidator,
     make_host,
     sim_phones,
+    timing,
     until,
 )
 
@@ -127,6 +135,88 @@ async def test_bundles_stay_off_plaintext_links_when_configured(tmp_path: Path, 
         assert a.of_type(BundlePush) == [] and gateway.bundles() == []  # both links are ws:// here
     finally:
         await host.stop()
+
+
+class FloodingValidator(FakeValidator):
+    """Greets correctly, reads Hello, then sends ``count`` SignNonce for one phone on every connection and never
+    reads again."""
+
+    def __init__(self, identity: KeyBundle, *, netuid: int, count: int) -> None:
+        super().__init__(identity, netuid=netuid)
+        self.count = count
+        self.sent = 0
+
+    async def _handler(self, ws: ServerConnection) -> None:
+        self.conn_no += 1
+        hello = await self.handshake(ws)
+        self.received.hellos.append(hello)
+        # Serialized once: the flooder shares the test's event loop with the host, and should cost it little.
+        request = SignNonce(req_id="flood", device_pub=hello.devices[0].device_pub, nonce=new_nonce_hex(),
+                            validator_hotkey=self.hotkey).model_dump_json()
+        with contextlib.suppress(ConnectionClosed):
+            for _ in range(self.count):
+                await ws.send(request)
+                self.sent += 1
+            await asyncio.sleep(3600)  # never read: the host's answers back up
+
+
+class NonceLines(logging.Handler):
+    """Counts the INFO and louder log lines about nonces."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.lines = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if str(getattr(record, "event", "")).startswith("nonce"):
+            self.lines += 1
+
+
+async def test_a_validator_flooding_sign_nonce_costs_the_host_little(tmp_path: Path, net: Net) -> None:
+    """INC-SEC-6: a validator sends 20 000 SignNonce for one phone and stops reading. The host refuses them inline
+    (no task each, at most one signing task per phone), logs one line instead of one per message, closes the link
+    once the refusals pass the flood limit, and redials it ever more slowly; the hub's receipts keep their pace."""
+    chain, netuid = net
+    slow = timing(receipt_interval_s=0.5)  # the flooder runs in this process: leave room for its own sends
+    gateway = FakeGateway(timing_=slow, netuid=netuid)
+    await gateway.start()
+    validator = FloodingValidator(VALIDATOR_A, netuid=netuid, count=20_000)
+    await validator.start()
+    lines = NonceLines()
+    miner_log = logging.getLogger("spare.miner")
+    miner_log.addHandler(lines)
+    level = miner_log.level
+    miner_log.setLevel(logging.INFO)
+    host = make_host(tmp_path / "miner", chain, netuid, gateway.url, sim_phones(None, 2), timing=slow,
+                     static_validators={VALIDATOR_A.hotkey_ss58: f"ws://127.0.0.1:{validator.port}"})
+    await host.start()
+    try:
+        await host.hub.wait_connected(10)
+        start = await gateway.start_lease(host.fleet.ready()[1].device_pub or "")
+        await gateway.wait_for(ReceiptPush, lambda m: m.lease_id == start.lease_id)
+        await until(lambda: bool(host.probes.links))
+        (link,) = host.probes.links
+        most_tasks, errors = 0, set()
+        loop = asyncio.get_running_loop()
+        watch_until = loop.time() + 4.0  # the flooder floods every connection, the lease ticks meanwhile
+        async with asyncio.timeout(20):
+            while validator.conn_no < 3 or loop.time() < watch_until:
+                most_tasks = max(most_tasks, len(link._handlers))
+                errors.add((link.status().last_error or "").split(":")[0])
+                await asyncio.sleep(0.02)
+        assert "LinkFlooded" in errors  # closed, again and again
+        assert link._backoff.attempt >= 2  # a flooded session does not reset the reconnect backoff
+        assert most_tasks <= len(host.fleet.phones) + 1
+        assert lines.lines <= 5
+        receipts = [m.receipt.body.t_ms for m in gateway.receipts(start.lease_id)]
+        interval_ms = host.sessions.receipt_interval_s * 1000
+        assert len(receipts) >= 5 and max(b - a for a, b in itertools.pairwise(receipts)) <= 1.5 * interval_ms
+    finally:
+        miner_log.removeHandler(lines)
+        miner_log.setLevel(level)
+        await host.stop()
+        await validator.stop()
+        await gateway.stop()
 
 
 def test_probe_url_and_discovery() -> None:

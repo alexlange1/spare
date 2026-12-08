@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import struct
 from collections.abc import AsyncIterator, Callable
@@ -222,6 +223,24 @@ async def test_the_agent_must_prove_its_identity_key_after_every_connect(rig: Ri
     assert not rig.adb.forwards  # the impostor's connection and the forward are gone
     del rig.agent.overrides["sign_nonce"]  # the real agent is back
     assert (await rig.phone.health()).online
+
+
+async def test_after_a_restart_an_impostor_with_its_own_identity_is_refused(rig: Rig) -> None:
+    """INC-DT-9: after a host restart the host expects the identity it pinned. An app that answers first on the
+    agent's socket name with a key of its own (and proves it) is refused and disconnected instead of becoming the
+    phone's identity, so the real agent is accepted once it answers again."""
+    assert rig.phone.pin_key == hashlib.sha256(SERIAL.encode()).hexdigest() and SERIAL not in rig.phone.pin_key
+    rig.phone.expect_identity(DEVICE_PUB)
+    rig.agent.squat()
+    with pytest.raises(AdbPhoneError, match="another identity"):
+        await rig.phone.identity_chain(ALICE)
+    assert not rig.adb.forwards and "sign_nonce" not in rig.agent.ops()  # dropped before it was asked to prove
+    rig.agent.overrides.clear()  # the real agent is back
+    await rig.agent.drop_connections()
+    assert await rig.phone.identity_chain(ALICE) == [CERT_A, CERT_B]
+    await rig.agent.drop_connections()
+    assert (await rig.phone.health()).online  # and it proves the pinned key after every connect
+    assert [r["op"] for r in rig.agent.requests].count("sign_nonce") == 2
 
 
 async def test_an_agent_without_the_key_is_refused_at_enrollment(rig: Rig) -> None:

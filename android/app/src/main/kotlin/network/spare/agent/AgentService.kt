@@ -42,7 +42,7 @@ class AgentService : Service() {
         }
         val listener = BindRetry(
             Backoff.SOCKET_BIND,
-            bind = { AgentServer(runtime.dispatcher).also(AgentServer::start) },
+            bind = { AgentServer.bind(runtime.dispatcher).also(AgentServer::start) },
             onFailure = { failures, retryInMs, error ->
                 Log.w(TAG, "cannot bind @${Protocol.SOCKET_NAME} ($failures failures), retrying in $retryInMs ms: $error")
             },

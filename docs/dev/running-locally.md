@@ -480,6 +480,24 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * `SPARE_FORBIDDEN_COLDKEYS` entries match by public key in any SS58 format, also against the coldkey that signs,
   and a malformed entry stops the process; a wallet whose coldkey file and `coldkeypub.txt` differ is refused.
 
+## Miner host and agent
+
+* A miner restart during a lease keeps the receipts in time: the host's state (schema 2; a state file of schema 1 is
+  migrated on the first start) keeps each lease's last receipt time, and a session adopted after the restart ticks as
+  soon as that receipt is an interval old, so a restart within the reconnect grace costs no billing.
+* A validator that floods its probe link with requests the host refuses (more than ten times its nonce budget per
+  phone within one probe interval) has the link closed and redialled ever more slowly; refusals are answered at once,
+  counted in `spare_miner_nonce_refusals_total{reason}` and logged in one line a minute. The public endpoint answers
+  503 beyond 1024 requests at once.
+* A refused `sd1` commitment no longer holds back the phones whose attestation failed: they are retried every few
+  seconds while the commitment waits for its next attempt.
+* The first identity an adb phone enrolls is pinned in the miner's state (by the SHA-256 of its serial), so after a
+  restart an app answering on the agent's socket name is refused and the phone waits for its agent. After a factory
+  reset (a new `K_id`) start the host once with `spare-miner --reenroll adb:<serial>`.
+* The agent's private DNS check is bounded (5 s connect, 5 s per read, 15 s in all) and a failing accept on its socket
+  backs off (50 ms doubling to 5 s); the Android checks run without the SDK:
+  `JAVA_HOME=/opt/homebrew/opt/openjdk android/tools/jvm-check.sh <deps> <out> <android-all.jar>`.
+
 ## Reset
 
 * Fake chain: every `local_stack --network mock` run starts a fresh chain and wipes `<run>/data` and `<run>/logs`.

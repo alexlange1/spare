@@ -11,15 +11,15 @@ The host talks to it over the protocol `spare-agent/1`, specified in `src/spare/
 
 | Path | What |
 |---|---|
-| `app/src/main/kotlin/network/spare/agent/core/` | Plain Kotlin, no Android imports, unit-tested on the JVM: JSON parser and canonical writer (byte-identical to `spare.crypto.canonical`), preimage builders, receipt sequencing, served-time clock, session slot, JSON-lines framing, pipelined dispatcher, policy plan, LAN ranges, socket bind retry with backoff |
+| `app/src/main/kotlin/network/spare/agent/core/` | Plain Kotlin, no Android imports, unit-tested on the JVM: JSON parser and canonical writer (byte-identical to `spare.crypto.canonical`), preimage builders, receipt sequencing, served-time clock, session slot, JSON-lines framing, pipelined dispatcher, policy plan, LAN ranges, socket bind retry and accept loop with backoff, private DNS (DNS-over-TLS) reachability probe with connect, read and overall timeouts |
 | `.../agent/AgentService.kt` | Foreground service (type `systemExempted`) in user 0: removes leftover users, serves the socket (retrying the bind while its name is taken), re-applies policy |
-| `.../agent/AgentServer.kt` | Abstract `LocalServerSocket` `spare-agent`, peer uid must be 2000 (adbd) or 0 |
+| `.../agent/AgentServer.kt` | Abstract `LocalServerSocket` `spare-agent`, peer uid must be 2000 (adbd) or 0; the socket of a failed bind and of a refused connection is closed at once, and a failing accept backs off (50 ms doubling to 5 s) |
 | `.../agent/AgentOps.kt` | The ten ops; slow ones on an exclusive lane, reads and ticks (asked for by seq, so a lost answer is sent again) on a shared lane, nonce signatures on their own lane with a queue of four (`busy` beyond) |
 | `.../agent/IdentityKey.kt` | `K_id`: AndroidKeyStore EC P-256, `setAttestationChallenge(enroll_challenge)`, device properties, StrongBox with TEE fallback |
 | `.../agent/SerialAttestor.kt` | `K_ser`: `DevicePolicyManager.generateKeyPair` with `ID_TYPE_BASE_INFO \| ID_TYPE_SERIAL`, then `removeKeyPair` |
 | `.../agent/SessionManager.kt` | `createAndManageUser` (`SKIP_SETUP_WIZARD \| MAKE_USER_EPHEMERAL \| LEAVE_ALL_SYSTEM_APPS_ENABLED`), switch, receipts, `removeUser` |
 | `.../agent/RenterBridge.kt`, `RenterPolicyService.kt` | DO to in-user PO channel (`bindDeviceAdminServiceAsUser`, needs affiliation) that applies the renter policy before the switch |
-| `.../agent/PolicyEnforcer.kt` | Global DO restrictions and settings, per-renter PO restrictions, always-on VPN |
+| `.../agent/PolicyEnforcer.kt` | Global DO restrictions and settings (strict private DNS once its host completes a TLS handshake on port 853 within the probe's timeouts), per-renter PO restrictions, always-on VPN |
 | `.../agent/FilterVpnService.kt` | v1 split-tunnel VPN that blackholes private, link-local, CGNAT and multicast ranges |
 | `.../agent/BootReceiver.kt` | Direct-boot receiver: re-asserts policy (`ADB_ENABLED=1`) and starts the service |
 | `app/src/debug/AndroidManifest.xml` | `android:testOnly="true"` for debug builds |

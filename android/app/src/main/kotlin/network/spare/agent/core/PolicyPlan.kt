@@ -21,6 +21,14 @@ object PolicyPlan {
     /** Strict DNS-over-TLS resolver for every user (the LAN resolver is blackholed for renters). */
     const val PRIVATE_DNS_HOST = "one.one.one.one"
 
+    /**
+     * The `Settings.Global` keys `DevicePolicyManager.setGlobalPrivateDnsModeSpecifiedHost` writes, which a device
+     * owner may also set with `setGlobalSetting`, and the mode value of a specified host.
+     */
+    const val SETTING_PRIVATE_DNS_MODE = "private_dns_mode"
+    const val SETTING_PRIVATE_DNS_SPECIFIER = "private_dns_specifier"
+    const val PRIVATE_DNS_MODE_HOSTNAME = "hostname"
+
     /** `Settings.Global.STAY_ON_WHILE_PLUGGED_IN`: AC | USB | wireless. */
     const val STAY_ON_ALL_PLUGS = "7"
 

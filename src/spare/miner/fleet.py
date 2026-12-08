@@ -10,6 +10,13 @@ host does not own.
 Phones the agent reports as unsuitable are refused, never enrolled: not device owner, headless system user,
 or no multi-user support (a lease runs in a throwaway secondary user).
 
+Identity pins (DT-9): an adb phone's agent socket name can be taken by any app while the agent is down, so after a
+host restart the first answer is not trusted to name the phone's identity. For a :class:`PinnedTransport` the host
+keeps the ``device_pub`` it first enrolled (:class:`IdentityPins`, keyed by :attr:`PinnedTransport.pin_key`, the
+SHA-256 of the serial) and hands it to the transport before asking for the chain, so a peer with another identity
+is refused and the phone stays pending until its agent answers. Only the operator replaces a pin (``reenroll``, e.g.
+after a factory reset gave the phone a new ``K_id``).
+
 Concurrency: :attr:`ManagedPhone.action_lock` serializes ``perform``, ``start_session`` and ``end_session`` per
 phone, as the transport contract requires; everything else may run alongside.
 
@@ -17,7 +24,8 @@ Nonces: one validator may have one nonce signed by a phone at a time, and at mos
 :data:`~spare.protocol.hub.NONCES_PER_PROBE_INTERVAL` per probe interval (a token bucket per validator and phone),
 whichever path the request came by (probe link, gateway hub, public endpoint). Requests beyond that are answered
 ``busy`` or ``rate_limited`` without touching the phone, so one validator cannot starve the phone's signer, its
-receipts or other validators' probes.
+receipts or other validators' probes. The admission (:meth:`Fleet.admit_nonce`) never waits, so a link can refuse a
+request inline and start a signing task only for an admitted one (:meth:`Fleet.sign_nonce`).
 """
 
 from __future__ import annotations
@@ -25,9 +33,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -44,6 +54,8 @@ log = logging.getLogger(__name__)
 
 #: Consecutive failed health checks before a phone counts as lost.
 LOST_AFTER_FAILURES = 2
+NONCE_UNKNOWN_DEVICE = "unknown_device"
+NONCE_OFFLINE = "device_offline"
 NONCE_BUSY = "busy"  # this validator's previous nonce for the phone is still being signed
 NONCE_RATE_LIMITED = "rate_limited"  # this validator asked the phone for too many nonces
 
@@ -78,6 +90,30 @@ class EnrollmentRefused(PhoneError):
     """The phone cannot host Spare leases (the reason is safe to log and show)."""
 
 
+@runtime_checkable
+class PinnedTransport(Protocol):
+    """A transport whose identity answer may come from an impostor until its identity is pinned (an adb phone)."""
+
+    @property
+    def pin_key(self) -> str:
+        """A stable key for the phone that does not reveal it (e.g. the SHA-256 hex of its serial)."""
+        ...
+
+    def expect_identity(self, device_pub: str) -> None:
+        """Refuse identity chains of any other ``device_pub`` from now on."""
+        ...
+
+
+class IdentityPins(Protocol):
+    """Where the host keeps each pinned phone's first enrolled identity (the miner store)."""
+
+    async def pinned_identity(self, pin_key: str) -> str | None: ...
+
+    async def pin_identity(self, pin_key: str, device_pub: str, pinned_ms: int) -> None: ...
+
+    async def forget_identity(self, pin_key: str) -> bool: ...
+
+
 def device_pub_of_chain(identity_chain: Sequence[bytes]) -> str:
     """``device_pub`` of a ``K_id`` chain: SHA256(tag || SPKI of the leaf certificate)."""
     if not identity_chain:
@@ -88,6 +124,11 @@ def device_pub_of_chain(identity_chain: Sequence[bytes]) -> str:
         raise PhoneError("identity chain leaf is not a DER certificate") from exc
     spki = leaf.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     return device_pub_from_spki(spki)
+
+
+def nonce_refused(req: SignNonce, error: str) -> NonceSigned:
+    """The answer to a nonce request the phone was not asked to sign."""
+    return NonceSigned(req_id=req.req_id, device_pub=req.device_pub, nonce=req.nonce, error=error)
 
 
 def check_capabilities(caps: PhoneCapabilities) -> None:
@@ -149,13 +190,19 @@ class Fleet:
 
     def __init__(self, transports: Sequence[PhoneTransport], *, miner_hotkey: str, host: HostInfo,
                  health_interval_s: float = 2.0, health_timeout_s: float = 10.0,
-                 enroll_timeout_s: float = 120.0, probe_interval_s: float = 1.0) -> None:
+                 enroll_timeout_s: float = 120.0, probe_interval_s: float = 1.0, pins: IdentityPins | None = None,
+                 reenroll: Collection[str] = ()) -> None:
+        """``pins`` keeps the identity of every :class:`PinnedTransport` (None: nothing is pinned); ``reenroll``
+        names transports (``transport_id``) whose pin :meth:`start` forgets, so they enroll whatever identity they
+        report now."""
         self._phones = [ManagedPhone(transport=t, label=f"phone-{i}") for i, t in enumerate(transports)]
         self._miner_hotkey = miner_hotkey
         self._host = host
         self._health_interval_s = health_interval_s
         self._health_timeout_s = health_timeout_s
         self._enroll_timeout_s = enroll_timeout_s
+        self._pins = pins
+        self._reenroll = frozenset(reenroll)
         self._listeners: list[PhoneListener] = []
         self._nonce_bucket = TokenBucket(NONCES_PER_PROBE_INTERVAL / probe_interval_s, NONCES_PER_PROBE_INTERVAL)
         self._nonces_signing: set[tuple[str, str]] = set()  # (validator hotkey, device_pub) being signed now
@@ -204,8 +251,15 @@ class Fleet:
     # ------------------------------------------------------------------ enrollment
 
     async def start(self) -> None:
-        """Open and enroll every phone concurrently. Phones that fail stay PENDING and are retried by
-        :meth:`run_health`."""
+        """Open and enroll every phone concurrently (after forgetting the pins of the phones to re-enroll). Phones
+        that fail stay PENDING and are retried by :meth:`run_health`."""
+        for phone in self._phones:
+            transport = phone.transport
+            if (self._pins is not None and isinstance(transport, PinnedTransport)
+                    and transport.transport_id in self._reenroll
+                    and await self._pins.forget_identity(transport.pin_key)):
+                log.warning("%s re-enrolls: its pinned identity is forgotten", phone.label,
+                            extra={"event": "phone_identity_forgotten"})
         await asyncio.gather(*(self._try_enroll(p) for p in self._phones))
         log.info("fleet ready: %d of %d phones enrolled", len(self.ready()), len(self._phones),
                  extra={"event": "fleet_started"})
@@ -230,6 +284,11 @@ class Fleet:
         await transport.open()
         check_capabilities(await transport.capabilities())
         spec = await transport.spec()
+        pinned: str | None = None
+        if self._pins is not None and isinstance(transport, PinnedTransport):
+            pinned = await self._pins.pinned_identity(transport.pin_key)
+            if pinned is not None:
+                transport.expect_identity(pinned)  # an impostor's chain is refused: the phone stays pending
         chain = await transport.identity_chain(self._miner_hotkey)
         device_pub = device_pub_of_chain(chain)
         old_pub = phone.device_pub
@@ -240,6 +299,11 @@ class Fleet:
         if other is not None and other is not phone:
             raise EnrollmentRefused("two phones report the same identity key")
         health = await transport.health()
+        if pinned is None and self._pins is not None and isinstance(transport, PinnedTransport):
+            await self._pins.pin_identity(transport.pin_key, device_pub, time.time_ns() // 1_000_000)
+            transport.expect_identity(device_pub)
+            log.info("%s identity pinned", phone.label, extra={"event": "phone_identity_pinned",
+                                                               "device_pub": device_pub})
         first = old_pub != device_pub
         phone.device_pub, phone.identity_chain, phone.spec = device_pub, list(chain), spec
         phone.health, phone.boot_id = health, health.boot_id
@@ -327,37 +391,59 @@ class Fleet:
         log.warning("%s ended a stray session", phone.label, extra={"event": "stray_session_ended",
                                                                      "lease_id": stray})
 
-    async def answer_nonce(self, req: SignNonce, timeout_s: float) -> NonceSigned:
-        """Have the phone sign a validator's liveness nonce (built on the phone); errors become ``error``. A
-        validator gets one signature at a time per phone and a bounded rate (see the module docstring)."""
+    def admit_nonce(self, req: SignNonce) -> str | None:
+        """Admit a validator's nonce request without waiting: None when the phone may sign it now, else the refusal
+        (unknown or offline phone, this validator's previous nonce for it still signing, its budget spent; see the
+        module docstring). An admitted request has taken one of the validator's tokens for the phone and holds its
+        signing slot until :meth:`release_nonce`; :meth:`sign_nonce` has the phone sign it."""
         phone = self.by_pub(req.device_pub)
         key = (req.validator_hotkey, req.device_pub)
-        error: str | None = None
-        signature: str | None = None
         if phone is None or not phone.enrolled:
-            error = "unknown_device"
-        elif not phone.online:
-            error = "device_offline"
-        elif key in self._nonces_signing:
-            error = NONCE_BUSY
-        elif not self._nonce_bucket.allow(f"{req.validator_hotkey}|{req.device_pub}"):
-            error = NONCE_RATE_LIMITED
-        else:
-            self._nonces_signing.add(key)
-            try:
-                async with asyncio.timeout(timeout_s):
-                    signature = b64e(await phone.transport.sign_nonce(req.nonce, req.validator_hotkey))
-            except TimeoutError:
-                error = "timeout"
-            except (PhoneError, AgentClientError, OSError) as exc:
-                error = f"device_error: {type(exc).__name__}"
-            finally:
-                self._nonces_signing.discard(key)
+            return NONCE_UNKNOWN_DEVICE
+        if not phone.online:
+            return NONCE_OFFLINE
+        if key in self._nonces_signing:
+            return NONCE_BUSY
+        if not self._nonce_bucket.allow(f"{req.validator_hotkey}|{req.device_pub}"):
+            return NONCE_RATE_LIMITED
+        self._nonces_signing.add(key)
+        return None
+
+    def release_nonce(self, req: SignNonce) -> None:
+        """Give back the signing slot an admitted request holds (exactly once per admission)."""
+        self._nonces_signing.discard((req.validator_hotkey, req.device_pub))
+
+    async def sign_nonce(self, req: SignNonce, timeout_s: float) -> NonceSigned:
+        """Have the phone sign an admitted request's liveness nonce (built on the phone); errors become ``error``."""
+        phone = self.by_pub(req.device_pub)
+        signature: str | None = None
+        error: str | None = None
+        try:
+            if phone is None:
+                raise PhoneError("the phone's identity changed")
+            async with asyncio.timeout(timeout_s):
+                signature = b64e(await phone.transport.sign_nonce(req.nonce, req.validator_hotkey))
+        except TimeoutError:
+            error = "timeout"
+        except (PhoneError, AgentClientError, OSError) as exc:
+            error = f"device_error: {type(exc).__name__}"
         if error is not None:
             log.info("nonce not signed: %s", error, extra={"event": "nonce_failed", "device_pub": req.device_pub,
                                                             "reason": error})
         return NonceSigned(req_id=req.req_id, device_pub=req.device_pub, nonce=req.nonce, signature=signature,
                            error=error)
+
+    async def answer_nonce(self, req: SignNonce, timeout_s: float) -> NonceSigned:
+        """Admit and sign a nonce request in one step (gateway hub, public endpoint). A refusal is answered without
+        asking the phone and logged at debug level only, so a flood of them costs the host little."""
+        refusal = self.admit_nonce(req)
+        if refusal is not None:
+            log.debug("nonce refused: %s", refusal, extra={"event": "nonce_refused", "reason": refusal})
+            return nonce_refused(req, refusal)
+        try:
+            return await self.sign_nonce(req, timeout_s)
+        finally:
+            self.release_nonce(req)
 
     async def set_lease(self, phone: ManagedPhone, lease_id: str | None) -> None:
         """Record which lease runs on ``phone`` and announce the status change."""

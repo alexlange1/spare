@@ -9,7 +9,9 @@ Validators normally get bundles and nonce answers over their probe link. A host 
 Both are btauth-signed requests bound to the miner hotkey; the caller must hold a validator permit on the subnet
 (read from a cached metagraph) or be listed as a static validator. A nonce may only be bound to the caller's own
 hotkey, and a caller beyond its nonce budget for a phone gets 429 (:meth:`~spare.miner.fleet.Fleet.answer_nonce`).
-Request bodies above :data:`MAX_BODY_BYTES` are refused (413) before they are read in full. The endpoint is plain
+Request bodies above :data:`MAX_BODY_BYTES` are refused (413) before they are read in full, and beyond
+:data:`MAX_CONCURRENT_REQUESTS` requests at once the rest are answered 503 before their body is read or their
+signature checked (uvicorn's own ``limit_concurrency`` would log a warning for each of them). The endpoint is plain
 HTTP, so the bundles (serial chains) are served only with ``MinerConfig.plaintext_bundles``. It is advertised on
 chain with ``serve_endpoint`` (``ServeAxon``) at startup.
 """
@@ -24,6 +26,8 @@ from collections.abc import Callable, Iterable
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..chain import ChainError
 from ..chain.adapter import ChainAdapter, MetagraphView
@@ -31,15 +35,39 @@ from ..net.btauth import NonceStore, btauth_dependency
 from ..protocol.attest import AttestationBundle, NonceRequest, NonceResponse
 from ..protocol.hub import PUBLIC_NONCE_PATH, SignNonce
 from .asgi import split_listen
-from .fleet import NONCE_BUSY, NONCE_RATE_LIMITED, Fleet
+from .fleet import NONCE_BUSY, NONCE_RATE_LIMITED, NONCE_UNKNOWN_DEVICE, Fleet
 
 log = logging.getLogger(__name__)
 
 BUNDLES_PATH = "/v1/bundles"
 MAX_BODY_BYTES = 4096  # a NonceRequest is about 250 bytes
-_NONCE_ERROR_STATUS = {"unknown_device": status.HTTP_404_NOT_FOUND, "timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+MAX_CONCURRENT_REQUESTS = 1024  # well above what validators need: each holds one signature per phone at a time
+_NONCE_ERROR_STATUS = {NONCE_UNKNOWN_DEVICE: status.HTTP_404_NOT_FOUND, "timeout": status.HTTP_504_GATEWAY_TIMEOUT,
                        NONCE_BUSY: status.HTTP_429_TOO_MANY_REQUESTS,
                        NONCE_RATE_LIMITED: status.HTTP_429_TOO_MANY_REQUESTS}
+
+
+class InFlightLimit:
+    """ASGI middleware: at most ``limit`` HTTP requests in the app at once; any more is answered 503 at once."""
+
+    def __init__(self, app: ASGIApp, limit: int) -> None:
+        self._app = app
+        self._limit = limit
+        self._active = 0
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        if self._active >= self._limit:
+            await PlainTextResponse("too many requests at once\n", status.HTTP_503_SERVICE_UNAVAILABLE)(
+                scope, receive, send)
+            return
+        self._active += 1
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            self._active -= 1
 
 
 class PermitCache:
@@ -76,11 +104,12 @@ class PermitCache:
 
 
 def create_public_app(*, miner_hotkey: str, fleet: Fleet, bundles: Callable[[], list[AttestationBundle]] | None,
-                      permits: PermitCache, nonce_timeout_s: float = 5.0,
-                      nonce_store: NonceStore | None = None) -> FastAPI:
+                      permits: PermitCache, nonce_timeout_s: float = 5.0, nonce_store: NonceStore | None = None,
+                      max_concurrent: int = MAX_CONCURRENT_REQUESTS) -> FastAPI:
     """The public btauth API of the host (``bundles`` None: no ``GET /v1/bundles``)."""
     app = FastAPI(title="Spare miner host", docs_url=None, redoc_url=None, openapi_url=None,
                   max_body_size=MAX_BODY_BYTES)
+    app.add_middleware(InFlightLimit, limit=max_concurrent)
     caller = btauth_dependency(miner_hotkey, allowed=permits.allowed, nonce_store=nonce_store)
 
     if bundles is not None:

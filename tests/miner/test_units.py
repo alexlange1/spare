@@ -29,7 +29,7 @@ from .helpers import GATEWAY, HOST_INFO, MINER, VALIDATOR_A, sim_phones
 def row(lease_id: str, **kw: object) -> LeaseRow:
     values: dict[str, object] = {"lease_id": lease_id, "device_pub": "ab" * 32, "gateway_nonce": "cd" * 32,
                                  "expires_ms": 10, "boot_id": "b", "state": LeaseState.OPEN, "last_seq": 0,
-                                 "served_ms": 0, "end_reason": None, "started_ms": 1}
+                                 "served_ms": 0, "end_reason": None, "started_ms": 1, "last_t_ms": 5}
     values.update(kw)
     return LeaseRow(**values)  # type: ignore[arg-type]
 
@@ -40,15 +40,17 @@ async def test_store_lifecycle_is_idempotent(tmp_path: Path) -> None:
     async with MinerStore(path) as store:
         await store.start_lease(row(lid), '{"ready":1}')
         await store.start_lease(row(lid, served_ms=99), '{"ready":2}')  # replay: no change
-        await store.record_receipt(lid, 1, 100, '{"r":1}')
-        await store.record_receipt(lid, 1, 100, '{"r":1}')
-        await store.record_receipt(lid, 2, 200, '{"r":2}')
+        await store.record_receipt(lid, 1, 100, 1_005, '{"r":1}')
+        await store.record_receipt(lid, 1, 100, 1_005, '{"r":1}')
+        await store.record_receipt(lid, 2, 200, 2_005, '{"r":2}')
+        await store.record_receipt(lid, 1, 100, 1_005, '{"r":1}')  # a late replay never moves a lease back
         pending = await store.pending()
         assert [(e.kind, e.seq) for e in pending] == [(OutboxKind.LEASE_READY, 0), (OutboxKind.RECEIPT, 1),
                                                       (OutboxKind.RECEIPT, 2)]
         assert pending[0].payload == '{"ready":1}'
         lease = await store.lease(lid)
-        assert lease is not None and (lease.last_seq, lease.served_ms, lease.state) == (2, 200, LeaseState.OPEN)
+        assert lease is not None
+        assert (lease.last_seq, lease.served_ms, lease.last_t_ms, lease.state) == (2, 200, 2_005, LeaseState.OPEN)
         assert await store.ack([pending[0].id, pending[1].id]) == []
         await store.end_lease(lid, "released", 3, 300, '{"end":1}')
         assert (await store.lease(lid)).state is LeaseState.ENDED  # type: ignore[union-attr]
@@ -80,6 +82,20 @@ async def test_store_drop_and_forget(tmp_path: Path) -> None:
         assert await store.ack([]) == []
 
 
+async def test_store_pins_a_phones_first_identity(tmp_path: Path) -> None:
+    """INC-DT-9: the first pinned identity stays until the operator forgets it; it survives a restart."""
+    path = tmp_path / "s.sqlite3"
+    async with MinerStore(path) as store:
+        assert await store.pinned_identity("k" * 64) is None
+        await store.pin_identity("k" * 64, "ab" * 32, 1)
+        await store.pin_identity("k" * 64, "cd" * 32, 2)  # a second enrollment never replaces it
+    async with MinerStore(path) as store:
+        assert await store.pinned_identity("k" * 64) == "ab" * 32
+        assert await store.forget_identity("k" * 64) and not await store.forget_identity("k" * 64)
+        await store.pin_identity("k" * 64, "cd" * 32, 3)
+        assert await store.pinned_identity("k" * 64) == "cd" * 32
+
+
 async def test_store_refuses_other_schema_and_closed_use(tmp_path: Path) -> None:
     path = tmp_path / "s.sqlite3"
     async with MinerStore(path):
@@ -91,6 +107,33 @@ async def test_store_refuses_other_schema_and_closed_use(tmp_path: Path) -> None
         await MinerStore(path).open()
     with pytest.raises(StoreError):
         await MinerStore(tmp_path / "x.sqlite3").pending()
+
+
+SCHEMA_1 = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE leases (lease_id TEXT PRIMARY KEY, device_pub TEXT NOT NULL, gateway_nonce TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL, boot_id TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('open', 'ended')),
+    last_seq INTEGER NOT NULL, served_ms INTEGER NOT NULL, end_reason TEXT, started_ms INTEGER NOT NULL);
+INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+"""
+
+
+async def test_a_schema_1_store_is_migrated_in_place(tmp_path: Path) -> None:
+    """INC-PB-2: schema 2 keeps each lease's last receipt time; a lease from schema 1 counts its start as its last
+    receipt, so a restarted host ticks it at once."""
+    path = tmp_path / "s.sqlite3"
+    lid = new_lease_id()
+    async with aiosqlite.connect(path) as db:
+        await db.executescript(SCHEMA_1)
+        await db.execute("INSERT INTO leases VALUES (?, ?, ?, 10, 'b', 'open', 4, 400, NULL, 1234)",
+                         (lid, "ab" * 32, "cd" * 32))
+        await db.commit()
+    async with MinerStore(path) as store:
+        assert await store.leases() == [row(lid, last_seq=4, served_ms=400, started_ms=1234, last_t_ms=1234)]
+        await store.record_receipt(lid, 5, 500, 9_999, "{}")
+        assert (await store.lease(lid)).last_t_ms == 9_999  # type: ignore[union-attr]
+    async with aiosqlite.connect(path) as db, db.execute("SELECT value FROM meta") as cur:
+        assert await cur.fetchall() == [("2",)]
 
 
 def test_gateway_clock_median() -> None:

@@ -2,7 +2,8 @@
 
 :class:`WsLink` owns the reconnect loop: it signs the upgrade request with btauth (``GET``, empty body, bound to
 the receiver's hotkey), runs the subclass's session until the socket closes, then waits a jittered exponential
-backoff (full jitter, reset after a session that got past its handshake) and dials again. Sends are serialized
+backoff (full jitter, reset after a session that got past its handshake, unless the session ended because the peer
+flooded it, :class:`LinkFlooded`) and dials again. Sends are serialized
 per socket. Subclasses implement :meth:`WsLink._session`; the btauth nonce of the current upgrade request is
 :attr:`WsLink._auth_nonce` (validators sign it in their welcome). A ``ws://`` link carries attestation bundles
 (they hold the phones' serial chains) only with ``plaintext_bundles`` (:attr:`WsLink.carries_bundles`).
@@ -46,6 +47,11 @@ class LinkState(StrEnum):
 
 class LinkError(RuntimeError):
     """The peer broke the protocol (bad handshake reply, wrong hotkey); the link reconnects after backoff."""
+
+
+class LinkFlooded(LinkError):
+    """The peer sent far more than the protocol allows: the link closes, and its backoff keeps growing as if the
+    handshake had not succeeded, so a peer that floods every connection is dialled more and more slowly."""
 
 
 @dataclass(frozen=True)
@@ -114,6 +120,7 @@ class WsLink(abc.ABC):
         self._connected_since_ms: int | None = None
         self._connects = 0
         self._last_error: str | None = None
+        self._handshakes = 0  # sessions that got past their handshake (_mark_up)
         self._ready = asyncio.Event()
 
     # ------------------------------------------------------------------ status
@@ -162,6 +169,8 @@ class WsLink(abc.ABC):
 
     async def _dial_once(self) -> None:
         self._state = LinkState.CONNECTING
+        handshakes = self._handshakes
+        flooded = False
         try:
             receiver = await self._receiver_hotkey()
             headers = websocket_headers(self._signer, self.url, receiver_ss58=receiver)
@@ -182,9 +191,12 @@ class WsLink(abc.ABC):
             self._last_error = f"closed ({exc.rcvd.code if exc.rcvd else 'no close frame'})"
         except (OSError, TimeoutError, InvalidHandshake, InvalidURI, LinkError, ValueError, httpx.HTTPError) as exc:
             self._last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            flooded = isinstance(exc, LinkFlooded)
         except Exception as exc:  # a bug in a handler must not kill the link forever
             log.exception("%s session crashed", self.name, extra={"event": "link_error", "link": self.name})
             self._last_error = type(exc).__name__
+        if self._handshakes > handshakes and not flooded:
+            self._backoff.reset()
         log.info("%s down: %s", self.name, self._last_error, extra={"event": "link_down", "link": self.name})
 
     def _mark_up(self) -> None:
@@ -192,7 +204,7 @@ class WsLink(abc.ABC):
         self._state = LinkState.CONNECTED
         self._connected_since_ms = time.time_ns() // 1_000_000
         self._last_error = None
-        self._backoff.reset()
+        self._handshakes += 1
         self._ready.set()
         log.info("%s connected", self.name, extra={"event": "link_up", "link": self.name})
 

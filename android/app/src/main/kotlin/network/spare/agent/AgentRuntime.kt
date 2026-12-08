@@ -57,7 +57,7 @@ class AgentRuntime private constructor(context: Context) {
         if (sessions.openLeaseId() == null) sessions.removeStaleUsers()
     }
 
-    /** Re-assert the device-owner policy. Blocks on the private DNS check. Exclusive lane. */
+    /** Re-assert the device-owner policy. Blocks on the private DNS check (bounded by its deadline). Exclusive lane. */
     fun applyPolicy() = asDeviceOwner("device-owner policy") { policy.applyDeviceOwner() }
 
     /** Run [block] only as the device owner in user 0, and log its failure instead of throwing. */

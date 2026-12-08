@@ -26,6 +26,9 @@ class Backoff(private val firstMs: Long, private val maxMs: Long) {
     companion object {
         /** Binding the agent socket: 0.5 s, doubling to 30 s. */
         val SOCKET_BIND = Backoff(firstMs = 500, maxMs = 30_000)
+
+        /** Accepting on the bound socket after a failed accept: 50 ms, doubling to 5 s. */
+        val ACCEPT = Backoff(firstMs = 50, maxMs = 5_000)
     }
 }
 

@@ -12,6 +12,12 @@ tick is retried every ``interval / 20`` (at most 2 s) until 1.25 intervals after
 next receipt within the 1.5 intervals the gateway accepts; then the normal schedule resumes. Before the END
 receipt, a tick whose outcome is unknown is fetched, so the END receipt follows it without a gap.
 
+Ticks are scheduled from the last receipt, not from when the tick loop started: the store keeps each lease's last
+receipt time (its ``t_ms``), so a lease adopted after a host restart ticks as soon as its last receipt is about an
+interval old, and a receipt the phone sends again (one signed before the restart, or before a lost answer) is dated
+by its ``t_ms``, read against the gateway clock (which the phone's clock must follow within the skew tolerance).
+Ticking early costs nothing: the gateway only bounds the gap between receipts from above.
+
 Starts: a phone gets less time to start a session than the gateway waits for ``LeaseReady``
 (:attr:`spare.config.Timing.provision_timeout_s`). A ``LeaseStop`` that arrives while the phone is still starting
 the session ends it as soon as it started; the gateway is answered with ``LeaseFailed``.
@@ -69,6 +75,8 @@ ACTION_GRACE_S = 1.0
 TICK_RETRY_WINDOW = 1.25
 TICK_RETRY_MAX_S = 2.0  # retry delay: interval / TICK_RETRY_DIVISOR, at most this
 TICK_RETRY_DIVISOR = 20
+#: A tick dated from a receipt's ``t_ms`` comes this share of an interval early (at most the clock skew tolerance).
+TICK_SKEW_SHARE = 0.25
 FRAME_MAX_SIZE = 720
 FRAME_QUALITY = 60
 MAX_ERROR_CHARS = 500
@@ -143,8 +151,8 @@ class SessionManager:
     """Runs every lease of the host."""
 
     def __init__(self, fleet: Fleet, store: MinerStore, *, miner_hotkey: str, clock: GatewayClock,
-                 receipt_interval_s: float, expiry_grace_ms: int, start_timeout_s: float = 60.0,
-                 end_timeout_s: float = 60.0, tick_timeout_s: float = 10.0,
+                 receipt_interval_s: float, expiry_grace_ms: int, skew_tolerance_ms: int = 0,
+                 start_timeout_s: float = 60.0, end_timeout_s: float = 60.0, tick_timeout_s: float = 10.0,
                  metrics: MinerMetrics | None = None) -> None:
         if receipt_interval_s <= 0:
             raise ValueError("receipt_interval_s must be > 0")
@@ -154,6 +162,7 @@ class SessionManager:
         self._clock = clock
         self._interval_s = receipt_interval_s
         self._grace_ms = expiry_grace_ms
+        self._skew_s = max(0, skew_tolerance_ms) / 1000
         self._start_timeout_s = start_timeout_s
         self._end_timeout_s = end_timeout_s
         self._tick_timeout_s = tick_timeout_s
@@ -214,7 +223,7 @@ class SessionManager:
                            row.last_seq, row.served_ms,
                            tick_pending=True)  # the previous run may have died after the phone signed a tick
             if await self._adopt(phone, row.lease_id):
-                self._register(lease)
+                self._register(lease, row.last_t_ms)
                 await self._fleet.set_lease(phone, lease.lease_id)
                 log.info("lease resumed", extra={"event": "lease_resumed", "lease_id": row.lease_id})
             else:
@@ -313,14 +322,15 @@ class SessionManager:
                                start_receipt=receipt)
             row = LeaseRow(lease_id=msg.lease_id, device_pub=msg.device_pub, gateway_nonce=msg.gateway_nonce,
                            expires_ms=msg.expires_ms, boot_id=phone.boot_id, state=LeaseState.OPEN, last_seq=0,
-                           served_ms=receipt.body.served_ms, end_reason=None, started_ms=_wall_ms())
+                           served_ms=receipt.body.served_ms, end_reason=None, started_ms=_wall_ms(),
+                           last_t_ms=receipt.body.t_ms)
             try:
                 await asyncio.shield(self._store.start_lease(row, ready.model_dump_json()))
             except Exception as exc:
                 await self._end_quietly(phone, msg.lease_id)
                 raise SessionError(f"host storage error: {type(exc).__name__}") from exc
             await self._fleet.set_lease(phone, msg.lease_id)
-            self._register(lease)
+            self._register(lease, receipt.body.t_ms)
         self._metrics.leases_started.inc()
         self._metrics.receipts.inc(kind="start")
         log.info("lease started", extra={"event": "lease_started", "lease_id": msg.lease_id,
@@ -334,9 +344,10 @@ class SessionManager:
         except (PhoneError, AgentClientError, OSError, TimeoutError):
             log.warning("could not end a failed session", extra={"lease_id": lease_id})
 
-    def _register(self, lease: _Lease) -> None:
+    def _register(self, lease: _Lease, last_t_ms: int) -> None:
+        """Run ``lease``, whose last receipt (START or TICK) has ``t_ms`` ``last_t_ms``."""
         self._leases[lease.lease_id] = lease
-        lease.tick_task = self._tasks.spawn(self._tick_loop(lease), name=f"tick-{lease.lease_id}")
+        lease.tick_task = self._tasks.spawn(self._tick_loop(lease, last_t_ms), name=f"tick-{lease.lease_id}")
         self._metrics.open_leases.set(len(self._leases))
 
     async def handle_expiry(self, msg: LeaseExpiry) -> None:
@@ -415,11 +426,11 @@ class SessionManager:
 
     # ------------------------------------------------------------------ loops
 
-    async def _tick_loop(self, lease: _Lease) -> None:
+    async def _tick_loop(self, lease: _Lease, last_t_ms: int) -> None:
         loop = asyncio.get_running_loop()
-        last_receipt = loop.time()
-        next_at = last_receipt + self._interval_s
         retry_s = min(TICK_RETRY_MAX_S, self._interval_s / TICK_RETRY_DIVISOR)
+        last_receipt = self._signed_at(last_t_ms)  # loop time; long ago for a lease adopted after a host restart
+        next_at = self._due(last_receipt)
         while True:
             await asyncio.sleep(max(0.0, next_at - loop.time()))
             if self._clock.gateway_ms() >= lease.expires_ms + self._grace_ms:
@@ -427,22 +438,39 @@ class SessionManager:
                 self._spawn_end(lease, EndReason.EXPIRED)
                 return
             retry_until = last_receipt + TICK_RETRY_WINDOW * self._interval_s
-            while True:
+            receipt: Receipt | None = None
+            while True:  # the first attempt is always made, also when the window has passed
+                resent = lease.tick_pending  # the phone may answer with a receipt it signed before this attempt
                 try:
-                    if await self._tick(lease):
-                        last_receipt = loop.time()
-                        break
+                    receipt = await self._tick(lease)
                 except _SessionGone:
                     log.warning("phone lost the session", extra={"event": "session_lost", "lease_id": lease.lease_id})
                     self._spawn_end(lease, EndReason.DEVICE_LOST)
                     return
-                if loop.time() + retry_s >= retry_until:
-                    break  # this tick can no longer follow the last receipt in time: back to the schedule
+                if receipt is not None or loop.time() + retry_s >= retry_until:
+                    break  # recorded, or it can no longer follow the last receipt in time: back to the schedule
                 await asyncio.sleep(retry_s)
             next_at = max(next_at + self._interval_s, loop.time() + self._interval_s / 2)
+            if receipt is not None and resent:  # dated by its t_ms: one signed long ago brings the next tick forward
+                last_receipt = self._signed_at(receipt.body.t_ms)
+                next_at = min(next_at, self._due(last_receipt))
+            elif receipt is not None:
+                last_receipt = loop.time()
 
-    async def _tick(self, lease: _Lease) -> bool:
-        """Ask the phone for the next TICK receipt and record it. False if that failed (retry with the same seq).
+    def _signed_at(self, t_ms: int) -> float:
+        """Loop time at which a receipt with ``t_ms`` (phone clock) was signed: its age read against the estimated
+        gateway clock (the host's own until the first Welcome), never in the future."""
+        age_s = max(0, self._clock.gateway_ms() - t_ms) / 1000
+        return asyncio.get_running_loop().time() - age_s
+
+    def _due(self, last_receipt: float) -> float:
+        """When the tick after a receipt signed at loop time ``last_receipt`` is due: an interval later, early by a
+        margin for clock skew (a quarter interval, at most the skew tolerance), and never in the past."""
+        margin_s = min(self._interval_s * TICK_SKEW_SHARE, self._skew_s)
+        return max(asyncio.get_running_loop().time(), last_receipt + self._interval_s - margin_s)
+
+    async def _tick(self, lease: _Lease) -> Receipt | None:
+        """Ask the phone for the next TICK receipt and record it. None if that failed (retry with the same seq).
 
         Raises:
             _SessionGone: the phone has no such session (rebooted, or ended it).
@@ -455,29 +483,29 @@ class SessionManager:
             if exc.code == ERR_NO_SESSION:
                 raise _SessionGone from None
             log.warning("tick refused: %s", exc.code, extra={"event": "tick_failed", "lease_id": lease.lease_id})
-            return False
+            return None
         except (PhoneError, AgentClientError, OSError, TimeoutError) as exc:
             log.warning("tick failed: %s", type(exc).__name__, extra={"event": "tick_failed",
                                                                      "lease_id": lease.lease_id})
-            return False
+            return None
         return await self._record_tick(lease, receipt)
 
-    async def _record_tick(self, lease: _Lease, receipt: Receipt) -> bool:
+    async def _record_tick(self, lease: _Lease, receipt: Receipt) -> Receipt | None:
         problem = _receipt_problem(receipt, lease.lease_id, lease.device_pub, self._hotkey, ReceiptKind.TICK,
                                    lease.last_seq + 1)
         if problem is not None:
             log.error("phone returned a bad tick receipt: %s", problem, extra={"event": "bad_receipt",
                                                                                 "lease_id": lease.lease_id})
-            return False
+            return None
         push = ReceiptPush(lease_id=lease.lease_id, receipt=receipt)
         # Shielded: the phone already advanced its seq, so losing this write to a cancellation would leave a gap.
         await asyncio.shield(self._store.record_receipt(lease.lease_id, receipt.body.seq, receipt.body.served_ms,
-                                                        push.model_dump_json()))
+                                                        receipt.body.t_ms, push.model_dump_json()))
         lease.last_seq, lease.served_ms = receipt.body.seq, receipt.body.served_ms
         lease.tick_pending = False
         self._metrics.receipts.inc(kind="tick")
         self._sink.outbox_changed()
-        return True
+        return receipt
 
     async def _stream_loop(self, lease: _Lease, fps: int) -> None:
         loop = asyncio.get_running_loop()

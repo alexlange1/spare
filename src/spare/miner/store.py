@@ -5,12 +5,19 @@ write is an idempotent upsert on a natural key, so replaying an operation after 
 
 * ``leases``: one row per lease the host has started and not yet handed over completely (``state`` is
   ``open`` while the phone session runs, ``ended`` once the host ended it but the gateway has not yet
-  acknowledged the ``LeaseEnded``). The row is deleted when the lease has ended and its outbox is empty.
+  acknowledged the ``LeaseEnded``), with the ``t_ms`` of its last receipt, so a restarted host ticks on time. The
+  row is deleted when the lease has ended and its outbox is empty.
 * ``outbox``: ``LeaseReady``, ``ReceiptPush`` and ``LeaseEnded`` messages in creation order, keyed by
   ``(lease_id, kind, seq)``. The row id goes out as the message's ``outbox_id``, and a row is deleted only once the
   gateway acknowledged it with ``Ack`` (see :mod:`spare.miner.hub_client`).
 * ``device_set_commits``: the ``sd1`` commitment written for each attestation period, so a restarted host does
   not commit twice.
+* ``phone_identities``: the ``device_pub`` first enrolled per pinned phone (an adb phone, keyed by the SHA-256 of
+  its serial, never the serial), so after a restart an app answering on the agent's socket name is not enrolled in
+  its place (DT-9). Forgotten only when the operator re-enrolls the phone.
+
+Schema 2 added ``leases.last_t_ms`` and ``phone_identities``: a schema 1 file is migrated on open in one transaction
+(its leases count their start as their last receipt), and a file of a newer schema is refused.
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -44,7 +51,8 @@ CREATE TABLE IF NOT EXISTS leases (
     last_seq INTEGER NOT NULL,
     served_ms INTEGER NOT NULL,
     end_reason TEXT,
-    started_ms INTEGER NOT NULL
+    started_ms INTEGER NOT NULL,
+    last_t_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +68,25 @@ CREATE TABLE IF NOT EXISTS device_set_commits (
     payload TEXT NOT NULL,
     block INTEGER
 );
+CREATE TABLE IF NOT EXISTS phone_identities (
+    pin_key TEXT PRIMARY KEY,
+    device_pub TEXT NOT NULL,
+    pinned_ms INTEGER NOT NULL
+);
 """
+
+# Schema 1 -> 2: the t_ms of each lease's last receipt (a schema 1 lease counts its start as its last receipt).
+# phone_identities is new; _SCHEMA creates it.
+_MIGRATE_1_TO_2 = """
+BEGIN IMMEDIATE;
+ALTER TABLE leases ADD COLUMN last_t_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE leases SET last_t_ms = started_ms;
+UPDATE meta SET value = '2' WHERE key = 'schema_version';
+COMMIT;
+"""
+
+_LEASE_COLUMNS = ("lease_id, device_pub, gateway_nonce, expires_ms, boot_id, state, last_seq, served_ms, end_reason, "
+                  "started_ms, last_t_ms")
 
 
 class StoreError(RuntimeError):
@@ -80,7 +106,8 @@ class OutboxKind(StrEnum):
 
 @dataclass(frozen=True)
 class LeaseRow:
-    """A persisted lease. ``expires_ms`` is on the gateway clock; ``boot_id`` is the phone boot it started on."""
+    """A persisted lease. ``expires_ms`` is on the gateway clock; ``boot_id`` is the phone boot it started on;
+    ``last_t_ms`` is the (phone clock) ``t_ms`` of its last recorded receipt, START or TICK."""
 
     lease_id: str
     device_pub: str
@@ -92,6 +119,7 @@ class LeaseRow:
     served_ms: int
     end_reason: str | None
     started_ms: int
+    last_t_ms: int
 
 
 @dataclass(frozen=True)
@@ -142,6 +170,9 @@ class MinerStore:
             row = await cur.fetchone()
         if row is None:
             await db.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        elif row[0] == "1":
+            await db.executescript(_MIGRATE_1_TO_2)
+            log.info("miner state migrated to schema %d", SCHEMA_VERSION, extra={"event": "store_migrated"})
         elif int(row[0]) != SCHEMA_VERSION:
             raise StoreError(f"state schema version {row[0]} is not supported (expected {SCHEMA_VERSION})")
 
@@ -170,22 +201,24 @@ class MinerStore:
         async with self._lock:
             db = self._conn()
             await db.execute(
-                "INSERT INTO leases (lease_id, device_pub, gateway_nonce, expires_ms, boot_id, state, last_seq, "
-                "served_ms, end_reason, started_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                f"INSERT INTO leases ({_LEASE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "  # noqa: S608
                 "ON CONFLICT (lease_id) DO NOTHING",
                 (lease.lease_id, lease.device_pub, lease.gateway_nonce, lease.expires_ms, lease.boot_id,
-                 lease.state.value, lease.last_seq, lease.served_ms, lease.end_reason, lease.started_ms),
+                 lease.state.value, lease.last_seq, lease.served_ms, lease.end_reason, lease.started_ms,
+                 lease.last_t_ms),
             )
             await self._enqueue(db, lease.lease_id, OutboxKind.LEASE_READY, 0, ready_payload)
             await db.commit()
 
-    async def record_receipt(self, lease_id: str, seq: int, served_ms: int, payload: str) -> None:
-        """Advance a lease's progress and buffer its ``ReceiptPush`` (one transaction)."""
+    async def record_receipt(self, lease_id: str, seq: int, served_ms: int, t_ms: int, payload: str) -> None:
+        """Advance a lease's progress (``t_ms``: the receipt's own time) and buffer its ``ReceiptPush`` (one
+        transaction)."""
         async with self._lock:
             db = self._conn()
             await db.execute(
-                "UPDATE leases SET last_seq = MAX(last_seq, ?), served_ms = MAX(served_ms, ?) WHERE lease_id = ?",
-                (seq, served_ms, lease_id),
+                "UPDATE leases SET last_seq = MAX(last_seq, ?), served_ms = MAX(served_ms, ?), "
+                "last_t_ms = MAX(last_t_ms, ?) WHERE lease_id = ?",
+                (seq, served_ms, t_ms, lease_id),
             )
             await self._enqueue(db, lease_id, OutboxKind.RECEIPT, seq, payload)
             await db.commit()
@@ -218,7 +251,7 @@ class MinerStore:
 
     async def leases(self, state: LeaseState | None = None) -> list[LeaseRow]:
         """Persisted leases, oldest first (optionally only those in ``state``)."""
-        query = "SELECT * FROM leases"
+        query = f"SELECT {_LEASE_COLUMNS} FROM leases"  # noqa: S608
         params: tuple[str, ...] = ()
         if state is not None:
             query += " WHERE state = ?"
@@ -228,7 +261,8 @@ class MinerStore:
         return [_lease_row(row) for row in rows]
 
     async def lease(self, lease_id: str) -> LeaseRow | None:
-        async with self._conn().execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)) as cur:
+        async with self._conn().execute(f"SELECT {_LEASE_COLUMNS} FROM leases WHERE lease_id = ?",  # noqa: S608
+                                        (lease_id,)) as cur:
             row = await cur.fetchone()
         return None if row is None else _lease_row(row)
 
@@ -301,10 +335,37 @@ class MinerStore:
             row = await cur.fetchone()
         return None if row is None else (str(row[0]), None if row[1] is None else int(row[1]))
 
+    # ------------------------------------------------------------------ identity pins
+
+    async def pinned_identity(self, pin_key: str) -> str | None:
+        """The ``device_pub`` pinned for a phone (``pin_key``: SHA-256 hex of its serial), if any."""
+        async with self._conn().execute(
+            "SELECT device_pub FROM phone_identities WHERE pin_key = ?", (pin_key,)
+        ) as cur:
+            row = await cur.fetchone()
+        return None if row is None else str(row[0])
+
+    async def pin_identity(self, pin_key: str, device_pub: str, pinned_ms: int) -> None:
+        """Pin a phone's first enrolled identity (a phone already pinned keeps its pin)."""
+        async with self._lock:
+            db = self._conn()
+            await db.execute(
+                "INSERT INTO phone_identities (pin_key, device_pub, pinned_ms) VALUES (?, ?, ?) "
+                "ON CONFLICT (pin_key) DO NOTHING", (pin_key, device_pub, pinned_ms))
+            await db.commit()
+
+    async def forget_identity(self, pin_key: str) -> bool:
+        """Drop a phone's pin (the operator re-enrolls it); True if there was one."""
+        async with self._lock:
+            db = self._conn()
+            cursor = await db.execute("DELETE FROM phone_identities WHERE pin_key = ?", (pin_key,))
+            await db.commit()
+            return cursor.rowcount > 0
+
 
 def _lease_row(row: Any) -> LeaseRow:
     return LeaseRow(
         lease_id=str(row[0]), device_pub=str(row[1]), gateway_nonce=str(row[2]), expires_ms=int(row[3]),
         boot_id=str(row[4]), state=LeaseState(row[5]), last_seq=int(row[6]), served_ms=int(row[7]),
-        end_reason=None if row[8] is None else str(row[8]), started_ms=int(row[9]),
+        end_reason=None if row[8] is None else str(row[8]), started_ms=int(row[9]), last_t_ms=int(row[10]),
     )

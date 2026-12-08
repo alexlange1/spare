@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -130,6 +131,45 @@ async def test_public_nonces_are_budgeted_and_bodies_capped(net: Net) -> None:
         await fleet.close()
 
 
+async def test_public_requests_in_flight_are_bounded(net: Net) -> None:
+    """INC-SEC-6: beyond max_concurrent requests at once the public endpoint answers 503 at once, before it reads the
+    body or checks the signature, and serves again once the requests in flight are done."""
+    chain, netuid = net
+    (inner,) = sim_phones(None, 1)
+    fleet = Fleet([inner], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO, probe_interval_s=600)
+    await fleet.start()
+    signing, release = asyncio.Event(), asyncio.Event()
+    original = inner.sign_nonce
+
+    async def slow(nonce_hex: str, validator_hotkey: str) -> bytes:
+        signing.set()
+        await release.wait()
+        return await original(nonce_hex, validator_hotkey)
+
+    inner.sign_nonce = slow  # type: ignore[method-assign]
+    try:
+        app = create_public_app(miner_hotkey=MINER.hotkey_ss58, fleet=fleet, bundles=None,
+                                permits=PermitCache(chain, netuid), max_concurrent=1)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://miner") as client:
+            pub = fleet.phones[0].device_pub
+            assert pub is not None
+
+            async def ask() -> httpx.Response:
+                req = NonceRequest(device_pub=pub, nonce=new_nonce_hex(), validator_hotkey=VALIDATOR_A.hotkey_ss58)
+                return await client.post("/v1/nonce", content=req.model_dump_json(), auth=auth(),
+                                         headers={"content-type": "application/json"})
+
+            first = asyncio.create_task(ask())
+            await signing.wait()
+            refused = await client.post("/v1/nonce", content=b"{}", headers={"content-type": "application/json"})
+            assert refused.status_code == 503  # not 401: turned away before the signature was looked at
+            release.set()
+            assert (await first).status_code == 200
+            assert (await ask()).status_code == 200
+    finally:
+        await fleet.close()
+
+
 async def test_host_serves_status_and_advertises_public_endpoint(tmp_path: Path, net: Net,
                                                                  gateway: FakeGateway) -> None:
     chain, netuid = net
@@ -209,6 +249,12 @@ def test_cli_helpers(tmp_path: Path) -> None:
     sims = build_transports(Settings(network=Network.MOCK, miner=MinerConfig(
         phones=["adb:R58NTEST"], sim_phones=[SimPhoneSpec(index=0)])), tmp_path)
     assert [t.transport_id for t in sims] == ["adb:R58NTEST", "sim:0"]
+    with_phone = Settings(network=Network.MOCK, miner=MinerConfig(phones=["adb:R58NTEST"]))
+    assert host_options(with_phone, signer, reenroll=["adb:R58NTEST"]).reenroll == {"adb:R58NTEST"}
+    assert host_options(with_phone, signer).reenroll == frozenset()
+    with pytest.raises(ConfigError, match="not in miner.phones") as refused:
+        host_options(with_phone, signer, reenroll=["adb:OTHERSERIAL"])
+    assert "OTHERSERIAL" not in str(refused.value)  # serials never reach the logs
 
 
 def test_validators_come_from_settings_and_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,7 +3,8 @@
 Handshake: the upgrade request carries btauth headers bound to the subnet owner hotkey, which the gateway answers
 for (``Settings.owner_hotkey`` or, when unset, ``TrustInfo.owner_hotkey`` from the gateway's ``GET /v1/trust``;
 the gateway has no hotkey of its own). The host sends ``Hello`` (enrolled
-phones, open leases, process start time) and waits for ``Welcome``. It then reconciles (sessions the gateway does
+phones, open leases, process start time) and waits for ``Welcome`` (a ``Ping`` or ``Ack`` that overtakes it is
+skipped, anything else breaks the handshake). It then reconciles (sessions the gateway does
 not know are ended on the phone; buffered messages of leases the gateway dropped are discarded), replays the
 outbox, re-sends its current bundles and serves gateway commands.
 
@@ -149,9 +150,7 @@ class HubClient(WsLink):
                       devices=announced[:512], open_leases=await self._sessions.hello_leases())
         sent_ms = self._clock.host_ms()
         await self._send_text(ws, hello)
-        welcome = await self._recv_json(ws, _GATEWAY_MESSAGE, timeout_s=self._handshake_timeout_s)
-        if not isinstance(welcome, Welcome):
-            raise LinkError(f"expected welcome, got {welcome.type}")
+        welcome = await self._recv_welcome(ws)
         peer = self._peer
         if peer is not None and welcome.gateway_hotkey != peer:
             raise LinkError("the gateway answered with another hotkey than it authenticated for")
@@ -172,6 +171,18 @@ class HubClient(WsLink):
         finally:
             self._metrics.link_up.set(0, link=self.name)
             await self._handlers.cancel_all()
+
+    async def _recv_welcome(self, ws: ClientConnection) -> Welcome:
+        """The gateway's answer to Hello. A ``Ping`` or ``Ack`` that overtakes the ``Welcome`` (the gateway may ping
+        while it still checks the announced phones) is skipped; any other message first breaks the handshake."""
+        async with asyncio.timeout(self._handshake_timeout_s):
+            while True:
+                message = await self._recv_json(ws, _GATEWAY_MESSAGE)
+                if isinstance(message, Welcome):
+                    return message
+                if not isinstance(message, Ping | Ack):
+                    raise LinkError(f"expected welcome, got {message.type}")
+                log.debug("%s before the welcome skipped", message.type, extra={"event": "hub_early_message"})
 
     async def _after_welcome(self, ws: ClientConnection, announced: list[DeviceAnnouncement]) -> None:
         """Announce phones that changed during the handshake and re-send the current bundles."""
