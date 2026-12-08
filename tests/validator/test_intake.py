@@ -7,12 +7,19 @@ import asyncio
 import json
 import os
 import sqlite3
+import time
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from spare.attestation.bundle import IdentityVerdict, VerifierConfig
+from spare.attestation.cache import IdentityCache
 from spare.attestation.simca import ChainOptions, SimDevice
 from spare.attestation.status import StatusListClient
 from spare.config import SimPhoneSpec
@@ -25,11 +32,12 @@ from spare.protocol.attest import (
     serial_challenge,
 )
 from spare.protocol.common import b64d, b64e
-from spare.protocol.devices import HostInfo
+from spare.protocol.devices import DeviceAnnouncement, HostInfo
 from spare.protocol.hub import PROBE_PATH
 from spare.protocol.ledger import AvailableEntry
 from spare.protocol.status import RejectReason
 from spare.validator import bundles as bundle_module
+from spare.validator import chainwatch
 from spare.validator.runner import device_records, factory_batches
 from spare.validator.service import ValidatorService
 from spare.validator.store import BuybackRow, ValidatorStore
@@ -169,6 +177,145 @@ async def test_a_changed_spec_reverifies_the_rejection(world: World, service: Va
     assert await service.bundles.announce(miner.hotkey, honest)  # the host fixed its announcement
     assert await _verdict(service, bundle) is None
     await service.bundles.verify_pending()
+    assert (await _verdict(service, bundle)).ok
+
+
+def _counted(monkeypatch: pytest.MonkeyPatch, owner: object, name: str) -> list[int]:
+    """Count the calls of ``owner.name`` (a coroutine function)."""
+    calls = [0]
+    original = getattr(owner, name)
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, counted)
+    return calls
+
+
+def _read_bound(started: float) -> float:
+    """Reads of one cached block number a bound allows since ``started``: one per HEAD_MIN_AGE_S, and the first."""
+    return 2 + (time.monotonic() - started) / chainwatch.HEAD_MIN_AGE_S
+
+
+async def _counting_service(world: World, state_dir: Path,
+                            monkeypatch: pytest.MonkeyPatch) -> tuple[ValidatorService, list[int], list[int]]:
+    """A started validator whose head and finalized-block reads are counted (with the real read bound)."""
+    monkeypatch.setattr(chainwatch, "HEAD_MIN_AGE_S", 0.25)
+    heads = _counted(monkeypatch, world.chain, "current_block")
+    finals = _counted(monkeypatch, world.chain, "finalized_block")
+    service = validator_service(world, state_dir)
+    await service.start()
+    return service, heads, finals
+
+
+async def test_far_future_bundles_drive_no_head_reads(world: World, tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC2-3 / INC-NEW-2: every bundle for a period past the head read the head afresh, before any ownership check,
+    so any registered miner drove one chain read per message; now reads stay within one per HEAD_MIN_AGE_S."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=30)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    bundle = await make_bundle(world, miner, miner.phones[0], period)
+    ann = await announcement(miner, miner.phones[0])
+    service, reads, _ = await _counting_service(world, tmp_path / "v", monkeypatch)
+    try:
+        reads[0], started = 0, time.monotonic()
+        for i in range(300):  # the next period but one (worth a second look) and further ones (refused at once)
+            far = period + 2 + i % 3
+            await service.bundles.submit(bundle.model_copy(update={"attest_period": far, "created_ms": i,
+                                                                   "anchor_block": anchor_block(far, world.apb)}),
+                                         ann, "probe")
+        assert reads[0] <= _read_bound(started)
+        assert await service.store.unverified_bundles(0, 10**12) == []
+        async with serve(service.app) as port:  # the same flood on a probe link: refused, and the link stays up
+            host = ProbeHost(f"ws://127.0.0.1:{port}{PROBE_PATH}", miner, service.hotkey)
+            await host.connect()
+            reads[0], started = 0, time.monotonic()
+            for i in range(200):
+                await host.push(bundle.model_copy(update={"attest_period": period + 2, "created_ms": i,
+                                                          "anchor_block": anchor_block(period + 2, world.apb)}))
+            await host.push(bundle)  # the link handles its messages in order: once this is stored, all were refused
+
+            async def stored() -> bool:
+                return await service.store.bundle_json(bundle.device_pub, period, miner.hotkey) is not None
+
+            await eventually(stored)
+            assert reads[0] <= _read_bound(started) and not host.closed
+            assert await service.store.unverified_bundles(period + 1, 10**12) == []
+            await host.close()
+    finally:
+        await service.close()
+
+
+def _lying(ann: DeviceAnnouncement, model: str) -> DeviceAnnouncement:
+    return ann.model_copy(update={"spec": ann.spec.model_copy(update={"model": model})})
+
+
+async def test_flapping_specs_reverify_a_rejection_a_few_times_only(world: World, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """NEW-1: every spec change forgot every rejection of the phone and woke a verification pass (with fresh head and
+    finalized reads); now it forgets only model_mismatch rejections, each bundle at most MAX_BUNDLES_PER_PERIOD
+    times in all, and the passes read the chain within the bound."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=31), SimPhoneSpec(index=1, seed=32)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    service, heads, finals = await _counting_service(world, tmp_path / "v", monkeypatch)
+    try:
+        lying = await announcement(miner, miner.phones[0])
+        bundle = await make_bundle(world, miner, miner.phones[0], period)
+        await service.bundles.submit(bundle, _lying(lying, "Pixel 1"), "probe")
+        poisoned_ann = await announcement(miner, miner.phones[1])
+        poisoned = _poisoned(await make_bundle(world, miner, miner.phones[1], period))
+        await service.bundles.submit(poisoned, poisoned_ann, "probe")
+        await service.bundles.verify_pending()
+        assert (await _verdict(service, bundle)).reasons == (RejectReason.MODEL_MISMATCH.value,)
+        assert (await _verdict(service, poisoned)).reasons == (RejectReason.BAD_CHAIN.value,)
+        verified = [0]
+        verify = bundle_module.verify_bundle
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            verified[0] += 1
+            return verify(*args, **kwargs)
+
+        monkeypatch.setattr(bundle_module, "verify_bundle", counted)
+        heads[0] = finals[0] = 0
+        started = time.monotonic()
+        for i in range(40):  # two wrong specs, one after the other
+            await service.bundles.announce(miner.hotkey, _lying(lying, ("Pixel 2", "Pixel 3")[i % 2]))
+            await service.bundles.announce(miner.hotkey, _lying(poisoned_ann, ("Pixel 2", "Pixel 3")[i % 2]))
+            await service.bundles.verify_pending()
+        # verified once when it arrived, the bundle has MAX_BUNDLES_PER_PERIOD - 1 more; the poisoned one none
+        assert verified[0] == bundle_module.MAX_BUNDLES_PER_PERIOD - 1
+        assert (await _verdict(service, poisoned)).reasons == (RejectReason.BAD_CHAIN.value,)
+        assert heads[0] <= _read_bound(started) and finals[0] <= _read_bound(started)
+    finally:
+        await service.close()
+
+
+class _Misconfigured(IdentityCache):
+    """A validator that does not list the agent's signing digest yet: every identity fails APP_ID."""
+
+    async def verdict(self, chain_der: Sequence[bytes], *, miner_hotkey: str,
+                      config: VerifierConfig) -> IdentityVerdict:
+        real = await super().verdict(chain_der, miner_hotkey=miner_hotkey, config=config)
+        return replace(real, ok=False, reasons=(RejectReason.APP_ID,))
+
+
+async def test_a_proven_bundle_clears_the_rejection_of_an_unproven_one(world: World, service: ValidatorService,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """DT2-4: an unproven bundle leaves only its rejection; once the same key arrives proven (the operator fixed the
+    config and restarted), its bundle is stored and verified instead of staying rejected until the next period."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=33)])
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    bundle = await make_bundle(world, miner, miner.phones[0], period)
+    monkeypatch.setattr(service.bundles, "_identities", _Misconfigured())
+    await service.bundles.submit(bundle, None, "probe")
+    assert (await _verdict(service, bundle)).reasons == (RejectReason.APP_ID.value,)
+    monkeypatch.setattr(service.bundles, "_identities", IdentityCache())
+    await service.bundles.submit(bundle, None, "probe")
+    assert await service.bundles.verify_pending() == 1
     assert (await _verdict(service, bundle)).ok
 
 

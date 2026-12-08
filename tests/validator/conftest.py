@@ -6,9 +6,17 @@ from pathlib import Path
 
 import pytest
 
+from spare.validator import chainwatch
 from spare.validator.service import ValidatorService
 
 from .helpers import World, build_world, validator_service
+
+
+@pytest.fixture(autouse=True)
+def fresh_heads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake chain mines blocks at once, and tests check bundles right after mining: a fresh head read is never
+    served from the cache here. Tests of the read bound set ``HEAD_MIN_AGE_S`` back."""
+    monkeypatch.setattr(chainwatch, "HEAD_MIN_AGE_S", 0.0)
 
 
 @pytest.fixture

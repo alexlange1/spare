@@ -1,4 +1,5 @@
-"""Chain reading for the validator: a metagraph cache and an incremental scanner from the chain cursor.
+"""Chain reading for the validator: a metagraph cache, cached head reads and an incremental scanner from the chain
+cursor.
 
 :class:`ChainWatcher` walks finalized blocks ``(cursor, finalized]`` in bounded steps and stores, idempotently:
 
@@ -54,6 +55,8 @@ EMISSION_STRIDE_DIVISOR = 10  # one emission snapshot every attest_period_blocks
 COMMITMENT_POLL_BLOCKS = 32  # every hotkey's commitment is read at least this often (and 8 times per attest period)
 GAP_RETRY_S = 60.0  # a recorded gap is read again at most this often while the scan is caught up
 MIN_MISS_REFRESH_S = 2.0
+HEAD_MAX_AGE_S = 1.0  # a cached head or finalized block serves every caller this long
+HEAD_MIN_AGE_S = 0.25  # a caller that needs a newer value gets a read only once the cached one is this old
 GAPS = METRICS.counter("spare_validator_scan_gaps_total", "Block ranges the chain scan could not read (pruned "
                                                           "state on the node and no archive endpoint).")
 
@@ -122,6 +125,30 @@ class MetagraphCache:
             return False
         await self.get(force=True)
         return hotkey in self._hotkeys
+
+
+class CachedBlock:
+    """A block number the validator reads often (the chain head or the finalized block), from a chain read made at
+    most once per :data:`HEAD_MAX_AGE_S`. A caller that needs a newer value (``fresh``) gets a read only once the
+    cached value is :data:`HEAD_MIN_AGE_S` old, and callers that arrive while a read is under way share it. So
+    whatever arrives from outside (bundles on probe links, spec changes that wake the bundle checks) drives at most
+    one read per :data:`HEAD_MIN_AGE_S`."""
+
+    def __init__(self, read: Callable[[], Awaitable[int]]) -> None:
+        self._read = read
+        self._value: int | None = None
+        self._read_at = -math.inf  # monotonic time of the last read
+        self._lock = asyncio.Lock()
+
+    async def get(self, *, fresh: bool = False) -> int:
+        """The cached block number, read again when it is older than :data:`HEAD_MAX_AGE_S` (``fresh``:
+        :data:`HEAD_MIN_AGE_S`). Raises the read's ChainError."""
+        async with self._lock:
+            if self._value is None or time.monotonic() - self._read_at >= (HEAD_MIN_AGE_S if fresh
+                                                                            else HEAD_MAX_AGE_S):
+                self._value = await self._read()
+                self._read_at = time.monotonic()
+            return self._value
 
 
 CommitmentListener = Callable[[], Awaitable[None]]

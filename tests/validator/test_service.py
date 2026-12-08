@@ -14,6 +14,7 @@ from pydantic import SecretStr, ValidationError
 from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain
 from spare.config import FINNEY_GENESIS, TESTNET_GENESIS, Network, Settings, ValidatorConfig
+from spare.protocol.status import ValidatorStatus
 from spare.validator import loops
 from spare.validator.hidden_jobs import HiddenJobRunner
 from spare.validator.main import parse_args, run_validator, sim_root_from_args
@@ -199,6 +200,30 @@ async def test_the_public_status_reads_no_chain_state(world: World, tmp_path: Pa
         assert reads == 0
         assert documents[0]["block"] == svc.watcher.last_finalized and documents[0]["chain_cursor"] > 0
         assert all(d == documents[0] for d in documents)
+    finally:
+        await svc.close()
+
+
+async def test_concurrent_status_requests_share_one_document(world: World, tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC2-3: requests that arrive together while the cached document is stale wait for one document instead of
+    each building their own."""
+    svc = validator_service(world, tmp_path / "v")
+    await svc.start()
+    try:
+        made = 0
+        build = svc.runner.status
+
+        async def counted() -> ValidatorStatus:
+            nonlocal made
+            made += 1
+            await asyncio.sleep(0.05)  # store reads take a while
+            return await build()
+
+        monkeypatch.setattr(svc.runner, "status", counted)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=svc.app), base_url="http://v") as client:
+            responses = await asyncio.gather(*(client.get("/v1/status") for _ in range(200)))
+        assert {r.status_code for r in responses} == {200} and made == 1
     finally:
         await svc.close()
 

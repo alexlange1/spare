@@ -4,7 +4,9 @@ Bundles arrive on the probe link (or, as a fallback, from the gateway relay). In
 anything is stored or read from the chain:
 
 * a bundle names its period's anchor block and an attestation period from two before to one after the current one
-  (head cached for :data:`HEAD_CACHE_S`), and its JSON fits :data:`~spare.protocol.hub.MAX_BUNDLE_PUSH_BYTES`;
+  (from the cached head, :class:`~spare.validator.chainwatch.CachedBlock`: no input drives more head reads than one
+  per :data:`~spare.validator.chainwatch.HEAD_MIN_AGE_S`), and its JSON fits
+  :data:`~spare.protocol.hub.MAX_BUNDLE_PUSH_BYTES`;
 * its identity chain must prove its ``device_pub`` for its miner hotkey
   (:func:`~spare.attestation.bundle.proves_ownership`, cached and verified off the event loop). A bundle that does
   not can never pass: only that rejection is recorded, with no bundle row and no chain read;
@@ -19,7 +21,8 @@ stored bundle from two periods back to the next one that has no verdict yet:
   is not finalized yet waits;
 * the announced :class:`~spare.protocol.devices.DeviceSpec` must match the attested device properties. Specs are
   stored per ``(device_pub, miner_hotkey)`` and only from announcements that prove the ``device_pub``; when one
-  changes, that phone's recent rejections are verified again;
+  changes, that phone's recent ``model_mismatch`` rejections (the only ones a spec decides) are verified again, each
+  bundle at most :data:`MAX_BUNDLES_PER_PERIOD` times in all, so flapping specs cannot drive verification;
 * the status-list staleness rule blocks only *new* admissions (a device with no earlier ``ok`` verdict); after a
   refresh, bundles refused only for a stale list are verified again.
 
@@ -55,6 +58,7 @@ from ..protocol.common import b64d
 from ..protocol.devices import DeviceAnnouncement, DeviceSpec
 from ..protocol.hub import MAX_BUNDLE_PUSH_BYTES, MAX_DEVICES_PER_HOST
 from ..protocol.status import RejectReason
+from .chainwatch import CachedBlock
 from .gateway_client import GatewayClient, GatewayError
 from .store import ValidatorStore, VerdictRow
 
@@ -63,7 +67,6 @@ logger = logging.getLogger(__name__)
 IDENTITY_CACHE_MAX = 4096
 MAX_BUNDLES_PER_PERIOD = 4  # different bundles stored per (device_pub, attest period, hotkey)
 BUNDLE_KEEP_PERIODS = 4  # stored bundles of the current and the three previous attestation periods
-HEAD_CACHE_S = 1.0
 VERDICTS = METRICS.counter("spare_validator_bundle_verdicts_total", "Bundle verdicts by result.", ("ok",))
 REFUSED = METRICS.counter("spare_validator_bundles_refused_total", "Bundles dropped at intake, by reason.",
                           ("reason",))
@@ -85,7 +88,8 @@ class BundleService:
         self._device_ttl_ms = device_ttl_ms
         self._identities = IdentityCache(IDENTITY_CACHE_MAX)
         self._anchors = AnchorCache(chain)
-        self._head: tuple[int, float] | None = None  # (block, monotonic time of the read)
+        self._head = CachedBlock(chain.current_block)
+        self._finalized = CachedBlock(chain.finalized_block)
         self._pruned_period = -1
         self._wake = asyncio.Event()
         self._verify_lock = asyncio.Lock()
@@ -112,7 +116,9 @@ class BundleService:
         previous = await self._store.put_device(pub, miner_hotkey, spec_json, announcement.host.model_dump_json(),
                                                 now_ms())
         if previous is not None and previous != spec_json:  # verdicts against the old spec are checked again
-            if await self._store.forget_rejections(pub, miner_hotkey, await self._current_period() - 1):
+            if await self._store.forget_rejections(pub, miner_hotkey, await self._current_period() - 1,
+                                                   reason=RejectReason.MODEL_MISMATCH.value,
+                                                   max_attempts=MAX_BUNDLES_PER_PERIOD):
                 self._wake.set()
         return True
 
@@ -141,6 +147,7 @@ class BundleService:
             if await self._hotkey_full(bundle):
                 return
             await self._store.put_bundle(*key, raw, source, now_ms())
+            await self._store.delete_verdict(*key)  # the rejection of an earlier, unproven bundle of this key
         else:  # a different bundle for the same period may fix a rejected one; an ok verdict stands
             if await self._store.has_verdict(*key, ok=True):
                 return
@@ -157,7 +164,7 @@ class BundleService:
         if bundle.anchor_block != anchor_block(bundle.attest_period, self._config.attest_period_blocks):
             return "anchor"
         current = await self._current_period()
-        if bundle.attest_period > current + 1:  # the cached head may lag: look again before refusing
+        if bundle.attest_period == current + 2:  # the cached head may lag a period boundary: look again (bounded)
             current = await self._current_period(fresh=True)
         if not current - 2 <= bundle.attest_period <= current + 1:
             return "period"
@@ -206,10 +213,8 @@ class BundleService:
         return await self._current_period(fresh=True)
 
     async def _current_period(self, *, fresh: bool = False) -> int:
-        """The attestation period of the chain head (read at most every :data:`HEAD_CACHE_S` unless ``fresh``)."""
-        if fresh or self._head is None or time.monotonic() - self._head[1] > HEAD_CACHE_S:
-            self._head = (await self._chain.current_block(), time.monotonic())
-        return self._head[0] // self._config.attest_period_blocks
+        """The attestation period of the cached chain head (:class:`~spare.validator.chainwatch.CachedBlock`)."""
+        return await self._head.get(fresh=fresh) // self._config.attest_period_blocks
 
     async def verify_pending(self) -> int:
         """Verify every stored bundle without a verdict, from two periods back (late bundles get STALE_BUNDLE) to
@@ -217,7 +222,7 @@ class BundleService:
         async with self._verify_lock:
             self._wake.clear()
             current = await self._current_period(fresh=True)
-            finalized = await self._chain.finalized_block()
+            finalized = await self._finalized.get(fresh=True)
             status_list = await self._status_list()
             if status_list is None:
                 logger.warning("no attestation status list yet: bundle verification waits",

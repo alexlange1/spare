@@ -104,6 +104,7 @@ class ValidatorService:
         self.loops: LoopSupervisor | None = None
         self._started = False
         self._status: tuple[float, ValidatorStatus] | None = None  # (monotonic time, document)
+        self._status_lock = asyncio.Lock()
         self._resolved_at: tuple[int, int] | None = None  # (sd1 commitments, verdicts) seen by the last resolve
 
     @property
@@ -213,14 +214,15 @@ class ValidatorService:
 
     async def status(self) -> ValidatorStatus:
         """The status document: live once a round ran, else the one persisted before the last restart. One document
-        serves every request for :data:`STATUS_CACHE_S`."""
-        now = time.monotonic()
-        if self._status is not None and now - self._status[0] < STATUS_CACHE_S:
-            return self._status[1]
-        stored = await self.store.get_meta(META_LAST_STATUS) if self.runner.last_round is None else None
-        document = ValidatorStatus.model_validate_json(stored) if stored is not None else await self.runner.status()
-        self._status = (now, document)
-        return document
+        serves every request for :data:`STATUS_CACHE_S`; requests that arrive while it is made wait for it."""
+        async with self._status_lock:
+            now = time.monotonic()
+            if self._status is not None and now - self._status[0] < STATUS_CACHE_S:
+                return self._status[1]
+            stored = await self.store.get_meta(META_LAST_STATUS) if self.runner.last_round is None else None
+            document = ValidatorStatus.model_validate_json(stored) if stored is not None else await self.runner.status()
+            self._status = (now, document)
+            return document
 
     async def ready(self) -> dict[str, bool]:
         """Chain scan caught up and no block range of its history unread (``chain_history``), gateway reachable, no

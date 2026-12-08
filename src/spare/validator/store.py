@@ -696,11 +696,32 @@ class ValidatorStore:
         await self._write("DELETE FROM bundle_verdicts WHERE device_pub = ? AND attest_period = ? AND "
                           "miner_hotkey = ? AND ok = 0", (device_pub, attest_period, miner_hotkey))
 
-    async def forget_rejections(self, device_pub: str, miner_hotkey: str, min_period: int) -> int:
-        """Drop the rejections of ``(device_pub, miner_hotkey)`` from ``min_period`` on (their stored bundles are
-        verified again). Returns how many."""
-        return await self._write("DELETE FROM bundle_verdicts WHERE device_pub = ? AND miner_hotkey = ? AND "
-                                 "attest_period >= ? AND ok = 0", (device_pub, miner_hotkey, min_period))
+    async def forget_rejections(self, device_pub: str, miner_hotkey: str, min_period: int, *, reason: str,
+                                max_attempts: int) -> int:
+        """Drop the rejections of ``(device_pub, miner_hotkey)`` from ``min_period`` on that name ``reason`` and whose
+        stored bundle was verified fewer than ``max_attempts`` times, counting the next verification as an attempt
+        (the same count :meth:`replace_bundle` keeps). Their bundles are verified again. Returns how many."""
+        async with self._lock:
+            db = self._conn()
+            try:
+                async with db.execute(
+                        "SELECT v.attest_period FROM bundle_verdicts v JOIN bundles b ON b.device_pub = v.device_pub "
+                        "AND b.attest_period = v.attest_period AND b.miner_hotkey = v.miner_hotkey "
+                        "WHERE v.device_pub = ? AND v.miner_hotkey = ? AND v.attest_period >= ? AND v.ok = 0 "
+                        "AND v.reasons LIKE ? AND b.attempts < ?",
+                        (device_pub, miner_hotkey, min_period, f'%"{reason}"%', max_attempts)) as cursor:
+                    periods = [int(row[0]) for row in await cursor.fetchall()]
+                for period in periods:
+                    key = (device_pub, period, miner_hotkey)
+                    await db.execute("DELETE FROM bundle_verdicts WHERE device_pub = ? AND attest_period = ? AND "
+                                     "miner_hotkey = ? AND ok = 0", key)
+                    await db.execute("UPDATE bundles SET attempts = attempts + 1 WHERE device_pub = ? AND "
+                                     "attest_period = ? AND miner_hotkey = ?", key)
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+        return len(periods)
 
     async def forget_rejections_for(self, reasons: Sequence[str], min_period: int) -> int:
         """Drop every rejection from ``min_period`` on whose reasons are exactly ``reasons``. Returns how many."""
