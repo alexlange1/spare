@@ -38,6 +38,7 @@ import asyncio
 import json
 import logging
 import secrets
+import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -134,8 +135,12 @@ CREATE TABLE IF NOT EXISTS weight_sets (
     created_ms INTEGER NOT NULL);
 """
 
+# Every migration step is one transaction that ends by writing its schema version: a step that fails or is cut short
+# leaves the store at the schema it had, and the next open runs the step again from the start.
+
 # Schema 1 -> 2: devices keyed by (device_pub, miner_hotkey), bundles.attempts, bundle_verdicts.factory_batches.
 _MIGRATE_1_TO_2 = """
+BEGIN IMMEDIATE;
 CREATE TABLE devices_v2 (
     device_pub TEXT NOT NULL, miner_hotkey TEXT NOT NULL, spec_json TEXT NOT NULL, host_json TEXT NOT NULL,
     updated_ms INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pub, miner_hotkey));
@@ -146,11 +151,13 @@ ALTER TABLE devices_v2 RENAME TO devices;
 ALTER TABLE bundles ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE bundle_verdicts ADD COLUMN factory_batches TEXT NOT NULL DEFAULT '[]';
 UPDATE meta SET value = '2' WHERE key = 'schema_version';
+COMMIT;
 """
 
 # Schema 2 -> 3: period headers gained up_ms and available sets hold device_pub|admitted_ms|leases|failures. Stored
 # period files of the old format cannot be read any more, so the ledger checks start over from the gateway's head.
 _MIGRATE_2_TO_3 = """
+BEGIN IMMEDIATE;
 DROP TABLE period_available;
 CREATE TABLE period_available (
     period INTEGER NOT NULL, device_pub TEXT NOT NULL, admitted_ms INTEGER NOT NULL, leases INTEGER NOT NULL,
@@ -161,11 +168,13 @@ DELETE FROM period_verdicts;
 DELETE FROM leaf_audits;
 DELETE FROM meta WHERE key IN ('ledger_from_period', 'first_ledger_period');
 UPDATE meta SET value = '3' WHERE key = 'schema_version';
+COMMIT;
 """
 
 # Schema 3 -> 4: period headers carry gamma_spent_cum_uusd and gamma_revenue_cum_uusd and buybacks name their hotkey,
 # so stored period files of the old format cannot be read: the ledger checks start over from the gateway's head.
 _MIGRATE_3_TO_4 = """
+BEGIN IMMEDIATE;
 DELETE FROM period_available;
 DELETE FROM period_available_checked;
 DELETE FROM period_files;
@@ -173,16 +182,21 @@ DELETE FROM period_verdicts;
 DELETE FROM leaf_audits;
 DELETE FROM meta WHERE key IN ('ledger_from_period', 'first_ledger_period');
 UPDATE meta SET value = '4' WHERE key = 'schema_version';
+COMMIT;
 """
 
 # Schema 4 -> 5: scan gaps, withheld audits and the card lease index are new tables (created above); adjustments are
 # checked from the first period this validator verified a file for, so that period is kept before any pruning.
 _MIGRATE_4_TO_5 = """
+BEGIN IMMEDIATE;
 INSERT OR IGNORE INTO meta (key, value)
     SELECT 'first_verified_period', CAST(MIN(period) AS TEXT) FROM period_files WHERE file_verdict = 'good'
     GROUP BY file_verdict;
 UPDATE meta SET value = '5' WHERE key = 'schema_version';
+COMMIT;
 """
+
+_MIGRATIONS = {1: _MIGRATE_1_TO_2, 2: _MIGRATE_2_TO_3, 3: _MIGRATE_3_TO_4, 4: _MIGRATE_4_TO_5}  # from schema n
 
 META_CHAIN_CURSOR = "chain_cursor"
 META_SCAN_FLOOR = "scan_floor"
@@ -349,6 +363,11 @@ class StoreClosed(RuntimeError):
     """The store was used before :meth:`ValidatorStore.open` or after :meth:`ValidatorStore.close`."""
 
 
+class StoreSchemaError(RuntimeError):
+    """The store cannot be opened: a newer validator wrote it, or a migration step failed (the store keeps the
+    schema it had)."""
+
+
 class ValidatorStore:
     """Async SQLite store. One connection per process; writes are serialised by a lock and committed at once."""
 
@@ -362,39 +381,52 @@ class ValidatorStore:
         return self._path
 
     async def open(self) -> None:
-        """Open (and create) the database in WAL mode. Idempotent."""
+        """Open (and create) the database in WAL mode and migrate it to :data:`SCHEMA_VERSION`, one transaction per
+        step. Idempotent.
+
+        Raises:
+            StoreSchemaError: a newer validator wrote the store (nothing is changed), or a migration step failed (the
+                store keeps the schema it had; fix the cause and open it again).
+        """
         if self._db is not None:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         db = await aiosqlite.connect(self._path)
+        version: int | None = None
         try:
             await db.execute("PRAGMA journal_mode=WAL")
             await db.execute("PRAGMA synchronous=NORMAL")
             await db.execute("PRAGMA foreign_keys=ON")
+            await db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            version = await self._schema_version(db)
             await db.executescript(_SCHEMA)
-            async with db.execute("SELECT value FROM meta WHERE key = ?", (META_SCHEMA_VERSION,)) as cur:
-                row = await cur.fetchone()
-            version = None if row is None else str(row[0])
-            if version == "1":
-                await db.executescript(_MIGRATE_1_TO_2)
-                version = "2"
-            if version == "2":
-                await db.executescript(_MIGRATE_2_TO_3)
-                version = "3"
-            if version == "3":
-                await db.executescript(_MIGRATE_3_TO_4)
-                version = "4"
-            if version == "4":
-                await db.executescript(_MIGRATE_4_TO_5)
-                logger.info("validator store migrated to schema 5", extra={"event": "store_migrated"})
+            for step in range(version or SCHEMA_VERSION, SCHEMA_VERSION):
+                await db.executescript(_MIGRATIONS[step])
+                logger.info("validator store migrated to schema %d", step + 1, extra={"event": "store_migrated"})
             await db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                              (META_SCHEMA_VERSION, str(SCHEMA_VERSION)))
             await db.commit()
+        except sqlite3.Error as exc:
+            await db.close()  # rolls back the step that failed
+            raise StoreSchemaError(f"validator store {self._path} (schema {version}) did not open: {exc}; it keeps "
+                                   "the schema it had, fix the cause and start again") from exc
         except BaseException:
             await db.close()
             raise
         self._db = db
         logger.info("validator store opened", extra={"event": "store_opened", "path": str(self._path)})
+
+    async def _schema_version(self, db: aiosqlite.Connection) -> int | None:
+        """The stored schema version (None for a new store). Raises StoreSchemaError for one this code cannot read."""
+        async with db.execute("SELECT value FROM meta WHERE key = ?", (META_SCHEMA_VERSION,)) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        value = str(row[0])
+        if not value.isdigit() or not 1 <= int(value) <= SCHEMA_VERSION:
+            raise StoreSchemaError(f"validator store {self._path} has schema {value}, which this validator (schema "
+                                   f"{SCHEMA_VERSION}) cannot read: run a newer validator")
+        return int(value)
 
     async def close(self) -> None:
         if self._db is not None:

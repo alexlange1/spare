@@ -38,9 +38,10 @@ from spare.protocol.ledger import AvailableEntry
 from spare.protocol.status import RejectReason
 from spare.validator import bundles as bundle_module
 from spare.validator import chainwatch
+from spare.validator import store as store_module
 from spare.validator.runner import device_records, factory_batches
 from spare.validator.service import ValidatorService
-from spare.validator.store import BuybackRow, ValidatorStore
+from spare.validator.store import SCHEMA_VERSION, BuybackRow, StoreSchemaError, ValidatorStore
 
 from .helpers import SIM_CA, ProbeHost, World, announcement, eventually, make_bundle, serve, validator_service
 
@@ -379,6 +380,46 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
         assert not await store.replace_bundle("aa", 4, "hotkey-1", "{2}", "probe", 3, max_attempts=2)
     finally:
         await store.close()
+
+
+async def test_a_failed_migration_step_leaves_the_store_as_it_was(tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """PROT2-4 / ROB2-5: each step ran statement by statement, so an error (or a stop) half way, after DROP TABLE
+    devices, left a store that no validator opened again; each step is one transaction now."""
+    path = tmp_path / "validator.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript(SCHEMA_V1)
+    with monkeypatch.context() as patch:
+        broken = store_module._MIGRATIONS[1].replace("DROP TABLE devices;\n",  # noqa: SLF001 - the real step
+                                                     "DROP TABLE devices;\nSELECT * FROM a_disk_error;\n")
+        patch.setitem(store_module._MIGRATIONS, 1, broken)  # noqa: SLF001
+        with pytest.raises(StoreSchemaError, match="schema 1"):
+            await ValidatorStore(path).open()
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("1",)
+        assert db.execute("SELECT device_pub, spec_json FROM devices").fetchall() == [("aa", '{"spec": 1}')]
+    store = ValidatorStore(path)
+    await store.open()  # the cause is gone: the next start migrates it
+    try:
+        assert await store.get_meta("schema_version") == str(SCHEMA_VERSION)
+        assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
+    finally:
+        await store.close()
+
+
+async def test_a_store_of_a_newer_validator_is_refused_untouched(tmp_path: Path) -> None:
+    """PROT2-4: a store with a schema newer than this validator's was opened as if it were current."""
+    path = tmp_path / "validator.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript("""CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE devices (device_pub TEXT PRIMARY KEY, later_column TEXT);""")
+        db.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION + 1),))
+    with pytest.raises(StoreSchemaError, match="cannot read"):
+        await ValidatorStore(path).open()
+    with sqlite3.connect(path) as db:
+        assert {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")} == \
+            {"meta", "devices"}
+        assert db.execute("SELECT value FROM meta").fetchall() == [(str(SCHEMA_VERSION + 1),)]
 
 
 async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) -> None:
