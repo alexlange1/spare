@@ -136,8 +136,9 @@ $2 per TAO:
 asyncio.run(RemoteFakeChain("http://127.0.0.1:8790").set_tao_usd(2_000_000))'
 ```
 
-The next buyback run then burns for every miner owed $0.004 or more, with `hotkey_ss58` = the miner. The 5-period
-window of the test profile moves past a burn within 10 s, so read `buybacks_rao` right after it.
+The next buyback run then burns for every miner owed $0.004 or more, with `hotkey_ss58` = the miner. Validators count
+a burn for the card periods its header listing names, 4 periods (8 s) behind the test profile's 5-period window, so a
+burn shows in `buybacks_rao` from the period after its run for about 16 s.
 
 Observed (8 Dec 2026, contract v1.3, test profile, `--duration 540`, ten demo-renter runs: five REST, five MCP, 10
 to 25 s holds, TAO/USD lowered to $2 right after the start):
@@ -346,6 +347,29 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   have the old gamma and buyback fields); otherwise use `--reset` (localnet) or a new run directory. A validator store
   moves to schema 4 and starts its ledger checks over from the gateway's head (the stored period files of the old
   format are dropped).
+
+### Round 3: burns by period, refunds by phone, one gamma count
+
+* Each burn covers the periods it lists: the header of the period it was recorded in names, per `BuybackRef`, the
+  miner and `first_period`..`last_period` (carried-over periods included). Validators score card leases
+  `card_usage_delay` periods behind the window (buyback interval + settlement + 1: 7 minutes on the demo profile, 8 s
+  on the test profile, 27 hours in prod), each scaled by the burn that covers its period, so a card rental earns
+  nothing in its first few windows and then its full share. The fake rail (mock, local) still counts in the window
+  itself. A miner owed less than the minimum is carried to the next run until its oldest revenue would leave the card
+  window; then the gateway burns the 0.002 TAO minimum for it.
+* Refunds are debts on whoever holds the refunded phone now (a phone moved to another hotkey takes its refunds with
+  it; otherwise the miner's own hotkey), a seventh of each refund per window for seven windows. `GET /v1/status`
+  shows per miner `usage_debt_uusd` (this window's share) and `unrecovered_refunds` / `unrecovered_refunds_uusd` for
+  refunds nobody can be charged for.
+* Adjustment leaves exist only on the card rail (any other makes its period `bad_leaf`), and the gamma count never
+  restarts or goes down: a gateway whose ledger is started over (a new state directory) is gamma fraud for every
+  validator that saw the old ledger, until its count passes the old one. Start validators over with the gateway
+  (`--reset` does both).
+* Real leases only ever lower a phone's reliability: `r = min(r_hidden, r_real)`, so renting one's own phone never
+  makes up for failed hidden jobs.
+* State from before this change: a gateway database moves to schema 4 only if it holds no closed period (its headers
+  list burns without their periods); otherwise use `--reset` (localnet) or a new run directory. The validator store
+  keeps schema 5.
 
 ## Messaging, links and safety rails
 
