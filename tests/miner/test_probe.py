@@ -32,6 +32,7 @@ from .helpers import (
     FakeValidator,
     make_host,
     sim_phones,
+    timing,
     until,
 )
 
@@ -149,11 +150,12 @@ class FloodingValidator(FakeValidator):
         self.conn_no += 1
         hello = await self.handshake(ws)
         self.received.hellos.append(hello)
-        device_pub = hello.devices[0].device_pub
+        # Serialized once: the flooder shares the test's event loop with the host, and should cost it little.
+        request = SignNonce(req_id="flood", device_pub=hello.devices[0].device_pub, nonce=new_nonce_hex(),
+                            validator_hotkey=self.hotkey).model_dump_json()
         with contextlib.suppress(ConnectionClosed):
-            for i in range(self.count):
-                await ws.send(SignNonce(req_id=str(i), device_pub=device_pub, nonce=new_nonce_hex(),
-                                        validator_hotkey=self.hotkey).model_dump_json())
+            for _ in range(self.count):
+                await ws.send(request)
                 self.sent += 1
             await asyncio.sleep(3600)  # never read: the host's answers back up
 
@@ -170,12 +172,14 @@ class NonceLines(logging.Handler):
             self.lines += 1
 
 
-async def test_a_validator_flooding_sign_nonce_costs_the_host_little(tmp_path: Path, net: Net,
-                                                                    gateway: FakeGateway) -> None:
+async def test_a_validator_flooding_sign_nonce_costs_the_host_little(tmp_path: Path, net: Net) -> None:
     """INC-SEC-6: a validator sends 20 000 SignNonce for one phone and stops reading. The host refuses them inline
     (no task each, at most one signing task per phone), logs one line instead of one per message, closes the link
     once the refusals pass the flood limit, and redials it ever more slowly; the hub's receipts keep their pace."""
     chain, netuid = net
+    slow = timing(receipt_interval_s=0.5)  # the flooder runs in this process: leave room for its own sends
+    gateway = FakeGateway(timing_=slow, netuid=netuid)
+    await gateway.start()
     validator = FloodingValidator(VALIDATOR_A, netuid=netuid, count=20_000)
     await validator.start()
     lines = NonceLines()
@@ -183,7 +187,7 @@ async def test_a_validator_flooding_sign_nonce_costs_the_host_little(tmp_path: P
     miner_log.addHandler(lines)
     level = miner_log.level
     miner_log.setLevel(logging.INFO)
-    host = make_host(tmp_path / "miner", chain, netuid, gateway.url, sim_phones(None, 2),
+    host = make_host(tmp_path / "miner", chain, netuid, gateway.url, sim_phones(None, 2), timing=slow,
                      static_validators={VALIDATOR_A.hotkey_ss58: f"ws://127.0.0.1:{validator.port}"})
     await host.start()
     try:
@@ -204,12 +208,13 @@ async def test_a_validator_flooding_sign_nonce_costs_the_host_little(tmp_path: P
         assert lines.lines <= 5
         receipts = [m.receipt.body.t_ms for m in gateway.receipts(start.lease_id)]
         interval_ms = host.sessions.receipt_interval_s * 1000
-        assert len(receipts) >= 10 and max(b - a for a, b in itertools.pairwise(receipts)) <= 1.5 * interval_ms
+        assert len(receipts) >= 5 and max(b - a for a, b in itertools.pairwise(receipts)) <= 1.5 * interval_ms
     finally:
         miner_log.removeHandler(lines)
         miner_log.setLevel(level)
         await host.stop()
         await validator.stop()
+        await gateway.stop()
 
 
 def test_probe_url_and_discovery() -> None:

@@ -434,8 +434,8 @@ class Fleet:
                            error=error)
 
     async def answer_nonce(self, req: SignNonce, timeout_s: float) -> NonceSigned:
-        """Admit and sign a nonce request in one step (gateway hub, public endpoint): a refusal is answered without
-        asking the phone (logged at debug level only, it costs a flooding caller nothing to send)."""
+        """Admit and sign a nonce request in one step (gateway hub, public endpoint). A refusal is answered without
+        asking the phone and logged at debug level only, so a flood of them costs the host little."""
         refusal = self.admit_nonce(req)
         if refusal is not None:
             log.debug("nonce refused: %s", refusal, extra={"event": "nonce_refused", "reason": refusal})
