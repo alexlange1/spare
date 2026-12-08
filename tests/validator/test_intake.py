@@ -221,7 +221,7 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "4"
+        assert await store.get_meta("schema_version") == "5"
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
         assert await store.put_device("aa", "hotkey-2", '{"spec": 2}', "{}", 9) is None  # its own row per hotkey
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
@@ -257,7 +257,7 @@ async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "4"
+        assert await store.get_meta("schema_version") == "5"
         assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
         assert [await store.get_meta(key) for key in ("ledger_from_period", "first_ledger_period")] == [None, None]
         assert await store.available_checked(7) is None and await store.verified_available(0, 10) == {}
@@ -286,7 +286,7 @@ async def test_a_schema_3_store_starts_its_ledger_checks_over(tmp_path: Path) ->
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "4"
+        assert await store.get_meta("schema_version") == "5"
         assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
         assert await store.get_meta("ledger_from_period") is None and await store.verified_available(0, 10) == {}
         assert await store.kid_bindings() == [("aa", "id")] and len(await store.buybacks(0, 10)) == 1

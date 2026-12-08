@@ -13,7 +13,11 @@ Mapping of the contract onto the SDK (verified against the installed source and 
   backwards: the record at ``to_block`` names its inclusion block ``b``; the record at ``b - 1`` names the
   previous one, and so on until ``from_block``. That is one state read per commitment, exact except that
   two writes in one block show only the last (as chain state does). Pruned state raises
-  ``StateUnavailable``; configure ``archive_endpoints`` to read further back.
+  ``StateUnavailable`` unless an archive serves it (below).
+* Archives: every SDK read (``RpcSubstrate._read``, which the raw helpers of :mod:`spare.chain.events` also go
+  through) that hits state the node discarded ("State already discarded") is retried on the client's archive pool.
+  :meth:`BittensorChain.from_settings` passes ``Settings.chain_archive_endpoints``, else the SDK's default pool for
+  the network (Finney's public archives; none for test and local).
 * ``stake_burn`` — ``StakeBurn`` (``add_stake_burn``), MEV-shielded unless ``shielded=False`` or the adapter
   turned shielding off. By default the adapter decides on :meth:`BittensorChain.connect`, from the chain itself:
   off only for the ``local`` network on a chain whose genesis is not Finney's or testnet's (a localnet, where the
@@ -198,7 +202,8 @@ class BittensorChain:
     def from_settings(cls, settings: Settings) -> BittensorChain:
         """Adapter for ``settings.network``: ``chain_endpoint``, or for test and finney the network's default
         endpoint. The local network needs an explicit endpoint (the SDK's default for ``local`` falls back to
-        ``$BT_CHAIN_ENDPOINT``, which may name a public chain's node)."""
+        ``$BT_CHAIN_ENDPOINT``, which may name a public chain's node). Reads of pruned state go to
+        ``chain_archive_endpoints``, else to the SDK's archive pool for the network."""
         from ..config import Network
 
         if settings.network is Network.MOCK:
@@ -206,7 +211,7 @@ class BittensorChain:
         if settings.network is Network.LOCAL and not settings.chain_endpoint:
             raise ValueError("the local network needs an explicit chain_endpoint (SPARE_CHAIN_ENDPOINT)")
         endpoint = settings.chain_endpoint or settings.network.value
-        archives = default_archive_endpoints(settings.network.value)
+        archives = list(settings.chain_archive_endpoints) or default_archive_endpoints(settings.network.value)
         return cls(settings.network.value, endpoint, archive_endpoints=archives)
 
     @property

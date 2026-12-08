@@ -11,6 +11,7 @@ from spare.config import SimPhoneSpec
 from spare.protocol.common import ZERO_HASH
 from spare.protocol.ledger import PeriodHeader, Rail
 from spare.scoring import ScoringInputs
+from spare.validator.chainwatch import emission_stride
 from spare.validator.devicesets import device_runs
 from spare.validator.runner import GammaCheck, check_gamma_claims, device_records, realized_emission_rao
 from spare.validator.service import ValidatorService
@@ -41,7 +42,7 @@ async def test_card_burns_count_per_miner_and_only_from_the_buyback_coldkey(worl
     await service.ledger.check_once()
     window = await service.runner.window()
     assert window is not None
-    inputs, counted, _batches = await service.runner.build_inputs(window)
+    inputs, counted, _batches, _ignored = await service.runner.build_inputs(window)
     assert sorted((b.rail, b.miner_hotkey, b.rao, b.uusd) for b in inputs.burns) == sorted([
         (Rail.CARD, miner.hotkey, 3 * TAO, 3 * TAO_USD_UUSD),
         (Rail.CARD, world.owner.hotkey_ss58, TAO, TAO_USD_UUSD)])  # no gamma revenue, so no gamma burn
@@ -81,7 +82,7 @@ async def _gamma_round(world: World, service: ValidatorService, *, spent_units: 
     assert window is not None and window.first_period <= leaf["period"] <= window.last_period
     mints = [e for e in await service.store.buybacks(window.start_block, window.end_block) if e.kind == "gamma_mint"]
     assert mints == []  # no gamma was minted in the window
-    inputs, _counted, _batches = await service.runner.build_inputs(window)
+    inputs, _counted, _batches, _ignored = await service.runner.build_inputs(window)
     return inputs, leaf["amount_uusd"]
 
 
@@ -160,6 +161,23 @@ async def test_unreproducible_root_stays_unresolved(world: World, service: Valid
     assert await service.devicesets.commits() == ()
     (row,) = await service.store.device_set_commitments()
     assert row.device_pubs is None and row.count == 2
+
+
+async def test_emission_reads_only_fixed_blocks(world: World, service: ValidatorService) -> None:
+    """ECO-11: E integrates the snapshots at the window's start and end and the stride blocks between them, so a
+    window-boundary snapshot an earlier round stored inside this window changes nothing."""
+    await world.advance(16)
+    await service.watcher.scan_to_head()
+    window = await service.runner.window()
+    assert window is not None
+    before = realized_emission_rao(await service.runner._snapshots(window), window.start_block,  # noqa: SLF001
+                                   window.end_block)
+    stride = emission_stride(world.apb)
+    inside = next(b for b in range(window.start_block + 1, window.end_block) if b % stride)
+    await service.store.put_snapshot(SnapshotRow(inside, 10, 10**12, 10**15, TAO_USD_UUSD))  # an old round's end
+    after = realized_emission_rao(await service.runner._snapshots(window), window.start_block,  # noqa: SLF001
+                                  window.end_block)
+    assert before > 0 and after == before
 
 
 def test_emission_is_integrated_piecewise() -> None:

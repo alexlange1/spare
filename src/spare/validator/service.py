@@ -15,6 +15,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +35,7 @@ from ..config import NetworkMismatch, Settings, check_chain_matches_network
 from ..net.btauth import InMemoryNonceStore
 from ..protocol.status import ValidatorStatus
 from .bundles import BundleService
-from .chainwatch import ChainWatcher, MetagraphCache
+from .chainwatch import MIN_MISS_REFRESH_S, ChainWatcher, MetagraphCache
 from .check_page import CheckPages
 from .devicesets import DeviceSetResolver
 from .gateway_client import GatewayClient
@@ -43,6 +44,7 @@ from .ledger_check import LedgerChecker, LedgerCheckSettings
 from .loops import LoopSupervisor, run_periodic
 from .probe_server import ProbeHub
 from .probes import Prober
+from .retention import Pruner
 from .runner import WeightRunner
 from .status_api import EmbeddedServer, create_app, parse_listen
 from .store import META_LAST_STATUS, ValidatorStore
@@ -53,6 +55,8 @@ STORE_FILE = "validator.sqlite3"
 API_KEY_FILE = "renter_api_key"
 STATUS_LIST_REFRESH_S = 3600.0
 RELAY_BUNDLES_S = 60.0
+PRUNE_MIN_INTERVAL_S = 60.0  # the store is pruned once per ledger period, at most once a minute
+STATUS_CACHE_S = 2.0  # GET /v1/status is public: one document serves every request for this long
 DEVICE_TTL_PERIODS = 3  # announcements not refreshed for this many attestation periods are forgotten
 
 
@@ -97,6 +101,8 @@ class ValidatorService:
         self.store = ValidatorStore(self.state_dir / STORE_FILE)
         self.loops: LoopSupervisor | None = None
         self._started = False
+        self._status: tuple[float, ValidatorStatus] | None = None  # (monotonic time, document)
+        self._resolved_at: tuple[int, int] | None = None  # (sd1 commitments, verdicts) seen by the last resolve
 
     @property
     def hotkey(self) -> str:
@@ -126,7 +132,9 @@ class ValidatorService:
         settings, timing = self.settings, self.timing
         self.config = VerifierConfig.from_settings(settings, anchors)
         self.status_list = self.options.status_client or StatusListClient.from_settings(settings)
-        self.metagraph = MetagraphCache(self.chain, settings.netuid)
+        # a registration shows only in a new block: misses refresh at most once a block
+        self.metagraph = MetagraphCache(self.chain, settings.netuid,
+                                        min_miss_refresh_s=max(MIN_MISS_REFRESH_S, block_s))
         self.gateway = GatewayClient(settings.gateway_url, relay_signer=self.signer,
                                      gateway_hotkey=self._gateway_hotkey, transport=self.options.gateway_transport)
         self.bundles = BundleService(
@@ -149,18 +157,20 @@ class ValidatorService:
             netuid=settings.netuid, period_ms=timing.ledger_period_ms,
             commit_deadline_ms=int(timing.commit_deadline_s * 1000),
             receipt_interval_ms=int(timing.receipt_interval_s * 1000), tolerance_ms=timing.clock_skew_tolerance_ms,
-            lookback_periods=timing.window_periods + timing.settlement_periods + 2,
+            settlement_periods=timing.settlement_periods, window_periods=timing.window_periods,
             dev_network=settings.is_dev_network, expected_gateway_key=settings.gateway_key,
             expected_buyback_coldkey=settings.buyback_coldkey)
-        self.ledger = LedgerChecker(self.store, self.gateway, self.metagraph, salt=self.hotkey,
-                                    settings=ledger_settings)
+        self.ledger = LedgerChecker(self.store, self.gateway, self.metagraph, settings=ledger_settings,
+                                    clock_ms=self.options.clock_ms)
         self.watcher = ChainWatcher(self.chain, self.store, netuid=settings.netuid,
                                     attest_period_blocks=timing.attest_period_blocks,
                                     backfill_blocks=self._backfill_blocks(block_s), owner_hotkey=self._owner_hotkey)
         self.watcher.listeners.append(self._on_scan)
         self.runner = WeightRunner(self.store, self.chain, self.devicesets, settings=settings, signer=self.signer,
                                    buyback_coldkey=self._buyback_coldkey,
-                                   gateway_reachable=lambda: self.ledger.gateway_reachable)
+                                   gateway_reachable=lambda: self.ledger.gateway_reachable,
+                                   head=lambda: self.watcher.last_finalized)
+        self.pruner = Pruner(self.store, self.runner, timing)
         self.app: FastAPI = create_app(self.hub, self_hotkey=self.hotkey, allowed=self.metagraph.is_registered,
                                        status=self.status, ready=self.ready, check_pages=self.check_pages,
                                        nonce_store=InMemoryNonceStore())
@@ -187,20 +197,30 @@ class ValidatorService:
         return self.ledger.buyback_coldkey or self.settings.buyback_coldkey
 
     async def _on_scan(self) -> None:
-        await self.devicesets.resolve_pending()
+        """After a chain scan step: try the open device-set commitments again if a commitment or a verdict came in
+        since the last try."""
+        seen = (self.watcher.device_sets_seen, self.bundles.verdicts_stored)
+        if seen == self._resolved_at:
+            return
+        await self.devicesets.resolve_pending((self.watcher.last_finalized or 0) // self.timing.attest_period_blocks)
+        self._resolved_at = seen
 
     async def status(self) -> ValidatorStatus:
-        """The status document: live once a round ran, else the one persisted before the last restart."""
-        if self.runner.last_round is None:
-            stored = await self.store.get_meta(META_LAST_STATUS)
-            if stored is not None:
-                return ValidatorStatus.model_validate_json(stored)
-        return await self.runner.status()
+        """The status document: live once a round ran, else the one persisted before the last restart. One document
+        serves every request for :data:`STATUS_CACHE_S`."""
+        now = time.monotonic()
+        if self._status is not None and now - self._status[0] < STATUS_CACHE_S:
+            return self._status[1]
+        stored = await self.store.get_meta(META_LAST_STATUS) if self.runner.last_round is None else None
+        document = ValidatorStatus.model_validate_json(stored) if stored is not None else await self.runner.status()
+        self._status = (now, document)
+        return document
 
     async def ready(self) -> dict[str, bool]:
-        """Chain scan caught up, gateway reachable, and no loop waiting to be restarted after a crash."""
-        return {"chain": await self.watcher.caught_up(), "gateway": self.ledger.gateway_reachable,
-                "loops": self.loops is None or not self.loops.down}
+        """Chain scan caught up and no block range of its history unread (``chain_history``), gateway reachable,
+        and no loop waiting to be restarted after a crash."""
+        return {"chain": await self.watcher.caught_up(), "chain_history": not await self.store.scan_gaps(),
+                "gateway": self.ledger.gateway_reachable, "loops": self.loops is None or not self.loops.down}
 
     async def advertise(self) -> None:
         """Publish the probe endpoint (``validator.public_url``) as this hotkey's axon if it changed."""
@@ -245,6 +265,8 @@ class ValidatorService:
             "ledger": lambda: run_periodic("ledger", stop, max(1.0, timing.ledger_period_s / 4),
                                            self.ledger.check_once),
             "weights": lambda: run_periodic("weights", stop, max(1.0, block_s * 4), self.runner.maybe_set_weights),
+            "prune": lambda: run_periodic("prune", stop, max(PRUNE_MIN_INTERVAL_S, timing.ledger_period_s),
+                                          self.pruner.prune_once),
         }
         if self.options.serve_http:
             loops["http"] = lambda: self._serve_http(stop)

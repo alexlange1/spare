@@ -23,7 +23,9 @@ export const PeriodVerdictSchema = z.enum([
   "unchained",
   "bad_sig",
   "bad_leaf",
+  "bad_header",
   "file_unavailable",
+  "unknown",
 ]);
 
 export const LedgerHeadSchema = z.object({
@@ -111,6 +113,7 @@ export const ValidatorStatusSchema = z.object({
   u_eff: ratio(),
   miners: z.array(MinerScoreSchema).default([]),
   factory_batches: z.array(FactoryBatchSchema).default([]),
+  ignored_adjustments: z.record(z.string(), nonNegInt()).default({}),
 });
 export type ValidatorStatus = z.infer<typeof ValidatorStatusSchema>;
 

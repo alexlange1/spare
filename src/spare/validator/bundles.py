@@ -89,6 +89,7 @@ class BundleService:
         self._pruned_period = -1
         self._wake = asyncio.Event()
         self._verify_lock = asyncio.Lock()
+        self.verdicts_stored = 0  # verdicts persisted by this process (the device-set resolver's cue)
 
     @property
     def attest_period_blocks(self) -> int:
@@ -283,6 +284,7 @@ class BundleService:
         await self._store.put_verdict(row, stamp)
         if row.ok and row.device_id is not None:
             await self._store.put_kid_binding(row.device_pub, row.device_id, stamp)
+        self.verdicts_stored += 1
         VERDICTS.inc(ok=str(row.ok).lower())
         logger.info("bundle verdict", extra={"event": "bundle_verdict", "device_pub": row.device_pub,
                                              "miner_hotkey": row.miner_hotkey, "period": row.attest_period,

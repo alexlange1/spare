@@ -147,6 +147,33 @@ async def test_a_crashing_loop_is_restarted_and_shows_in_readiness(world: World,
             await svc.close()
 
 
+async def test_the_public_status_reads_no_chain_state(world: World, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """ROB-11: ``GET /v1/status`` is public; it reports the block the chain scan saw instead of reading the head, and
+    one document serves every request for a moment."""
+    svc = validator_service(world, tmp_path / "v")
+    await svc.start()
+    try:
+        await world.chain.mine(5)
+        await svc.watcher.scan_to_head()
+        reads = 0
+        head = world.chain.current_block
+
+        async def counted() -> int:
+            nonlocal reads
+            reads += 1
+            return await head()
+
+        monkeypatch.setattr(world.chain, "current_block", counted)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=svc.app), base_url="http://v") as client:
+            documents = [(await client.get("/v1/status")).json() for _ in range(50)]
+        assert reads == 0
+        assert documents[0]["block"] == svc.watcher.last_finalized and documents[0]["chain_cursor"] > 0
+        assert all(d == documents[0] for d in documents)
+    finally:
+        await svc.close()
+
+
 def test_cli_arguments(tmp_path: Path) -> None:
     args = parse_args(["--sim-root-spki", "AB" * 32, "--text-logs"])
     assert sim_root_from_args(args) == "ab" * 32 and args.text_logs

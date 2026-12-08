@@ -19,6 +19,13 @@ the gateway's cumulative gamma claims hold (:func:`check_gamma_claims`): the hea
 from the period before the window to its end, never exceed the gamma the linked renters spent
 (``gamma_spent_cum_uusd``), which never exceeds what the chain shows spent at the service at the window-end block. A
 broken claim is gateway fraud for the window; a missing file leaves the gamma claims unchecked and unpaid.
+
+Refunds: an adjustment leaf counts only if it checks out against the card lease index
+(:mod:`spare.validator.adjustments`); the others are left out of the window's leaves and counted by reason in the
+status document.
+
+Realized emission ``E`` integrates emission snapshots at fixed blocks only, the window's start and end blocks and the
+stride blocks between them, so it is a function of finalized chain state and every validator computes the same.
 """
 
 from __future__ import annotations
@@ -26,9 +33,9 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 
 from ..chain.adapter import ChainAdapter, ChainError, MetagraphView, StateUnavailable
@@ -36,7 +43,7 @@ from ..chain.keys import KeyBundle
 from ..config import Settings
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO, ZERO_HASH
-from ..protocol.ledger import DemandStat, PeriodFile, PeriodHeader, Rail
+from ..protocol.ledger import DemandStat, LeafKind, PeriodFile, PeriodHeader, Rail
 from ..protocol.status import FactoryBatch, PeriodVerdict, ProbeOutcome, RejectReason, ValidatorStatus
 from ..scoring import (
     DeviceRecord,
@@ -51,9 +58,17 @@ from ..scoring import (
     to_fraction,
     window_demand,
 )
-from .chainwatch import block_timestamp, last_block_at_or_before, store_snapshot
+from .adjustments import IgnoredAdjustment, card_floor, check_adjustments, lease_row
+from .chainwatch import block_timestamp, emission_stride, last_block_at_or_before, store_snapshot
 from .devicesets import DeviceSetResolver
-from .store import META_LAST_STATUS, JobOutcome, SnapshotRow, ValidatorStore, VerdictRow
+from .store import (
+    META_FIRST_VERIFIED_PERIOD,
+    META_LAST_STATUS,
+    JobOutcome,
+    SnapshotRow,
+    ValidatorStore,
+    VerdictRow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +145,7 @@ class Round:
     result: ScoringResult
     buybacks_rao: int
     factory_batches: tuple[FactoryBatch, ...] = ()
+    ignored_adjustments: dict[str, int] = field(default_factory=dict)  # by reason (adjustments.IgnoredAdjustment)
 
 
 def version_string(version_key: int) -> str:
@@ -245,7 +261,9 @@ class WeightRunner:
 
     def __init__(self, store: ValidatorStore, chain: ChainAdapter, devicesets: DeviceSetResolver, *,
                  settings: Settings, signer: KeyBundle, buyback_coldkey: Callable[[], str | None],
-                 gateway_reachable: Callable[[], bool] = lambda: False) -> None:
+                 gateway_reachable: Callable[[], bool] = lambda: False,
+                 head: Callable[[], int | None] = lambda: None) -> None:
+        """``head`` gives the newest block the chain scan saw (the status document's ``block``; None: the cursor)."""
         self._store = store
         self._chain = chain
         self._devicesets = devicesets
@@ -254,6 +272,7 @@ class WeightRunner:
         self._signer = signer
         self._buyback_coldkey = buyback_coldkey
         self._gateway_reachable = gateway_reachable
+        self._head = head
         self.last_round: Round | None = None
 
     # ------------------------------------------------------------------ window
@@ -279,16 +298,17 @@ class WeightRunner:
 
     # ------------------------------------------------------------------ inputs
 
-    async def build_inputs(self, window: ScoringWindow) -> tuple[ScoringInputs, int, tuple[FactoryBatch, ...]]:
-        """Scoring inputs for ``window`` from the store and pinned chain reads; also the counted buyback rao and
-        the factory batch keys behind the window's devices."""
+    async def build_inputs(self, window: ScoringWindow
+                           ) -> tuple[ScoringInputs, int, tuple[FactoryBatch, ...], dict[str, int]]:
+        """Scoring inputs for ``window`` from the store and pinned chain reads; also the counted buyback rao, the
+        factory batch keys behind the window's devices and the adjustments left out, by reason."""
         metagraph = await self._chain.metagraph(self._settings.netuid, window.end_block)
         rows = await self._store.verdicts(min_period=max(0, window.current_attest_period - DEVICE_HISTORY_PERIODS),
                                           max_period=window.current_attest_period)
         batches = factory_batches(rows, self._settings.validator.factory_fanout_max)
         devices = device_records(rows, metagraph, window.current_attest_period,
                                  flagged_batches=frozenset(b.batch for b in batches if b.flagged))
-        periods, headers = await self._periods(window)
+        periods, headers, ignored = await self._periods(window)
         snapshots = await self._snapshots(window)
         tao_usd = snapshots[-1].tao_usd_uusd if snapshots and snapshots[-1].block == window.end_block else None
         burns, buyback_rao, gamma_fraud = await self._burns(window, periods, tao_usd,
@@ -303,41 +323,82 @@ class WeightRunner:
             hidden_jobs=await self._hidden_jobs(window), probes=await self._probes(window), periods=periods,
             burns=burns, demand=self._demand(headers, periods), owner_hotkey=metagraph.owner_hotkey,
             gateway_fraud=gamma_fraud or await self._gateway_fraud(window))
-        return inputs, buyback_rao, batches
+        return inputs, buyback_rao, batches, ignored
 
     async def _snapshots(self, window: ScoringWindow) -> list[SnapshotRow]:
-        netuid = self._settings.netuid
-        try:
-            await store_snapshot(self._chain, self._store, netuid, window.start_block)
-        except StateUnavailable:
-            # A pruning node (localnet) no longer has the window start: the earliest stored snapshot is extended
-            # back to it (realized_emission_rao). Validators that must agree exactly need an archive endpoint.
-            logger.info("emission snapshot at the window start %d is pruned on this node", window.start_block,
-                        extra={"event": "snapshot_pruned"})
-        await store_snapshot(self._chain, self._store, netuid, window.end_block)
-        return await self._store.snapshots(window.start_block, window.end_block)
+        """The emission snapshots at the window's start and end blocks and at every stride block between them (fixed
+        blocks, read or reused from the store), never others an earlier round left in the store."""
+        stride = emission_stride(self._timing.attest_period_blocks)
+        first = -(-(window.start_block + 1) // stride) * stride
+        blocks = [window.start_block, *range(first, window.end_block, stride), window.end_block]
+        snapshots = []
+        for block in blocks:
+            try:
+                row = await store_snapshot(self._chain, self._store, self._settings.netuid, block)
+            except StateUnavailable:
+                if block == window.end_block:
+                    raise
+                # A pruning node (localnet) no longer has that block: the snapshot before it holds on, or the
+                # earliest one is extended back to the start (realized_emission_rao). Validators that must agree
+                # exactly need an archive endpoint.
+                logger.info("emission snapshot at block %d is pruned on this node", block,
+                            extra={"event": "snapshot_pruned"})
+                continue
+            if row is not None:
+                snapshots.append(row)
+        return snapshots
 
-    async def _periods(self, window: ScoringWindow) -> tuple[tuple[PeriodLedger, ...], dict[int, PeriodHeader]]:
+    async def _periods(self, window: ScoringWindow
+                       ) -> tuple[tuple[PeriodLedger, ...], dict[int, PeriodHeader], dict[str, int]]:
         """The window's periods with verdict, leaves, claims and, where the available set verified, ``up_ms`` and
-        each phone's entry (a GOOD period whose set is not verified yet adds no time)."""
+        each phone's entry (a GOOD period whose set is not verified yet adds no time). Adjustments that do not check
+        out against the card lease index are left out; their count per reason comes with them."""
         verdicts = await self._store.period_verdicts(window.first_period, window.last_period)
         available = await self._store.verified_available(window.first_period, window.last_period)
+        files: dict[int, PeriodFile] = {}
+        for period, verdict in verdicts.items():
+            stored = await self._store.period_file(period) if verdict == PeriodVerdict.GOOD.value else None
+            if stored is not None:
+                files[period] = PeriodFile.model_validate_json(stored[1])
+        ignored = await self._ignored_adjustments(window, files)
         ledgers, headers = [], {}
         for period in range(window.first_period, window.last_period + 1):
-            verdict = PeriodVerdict(verdicts.get(period, PeriodVerdict.FILE_UNAVAILABLE.value))
-            stored = await self._store.period_file(period)
-            if verdict is PeriodVerdict.GOOD and stored is not None:
-                pf = PeriodFile.model_validate_json(stored[1])
+            pf = files.get(period)
+            if pf is not None:
                 headers[period] = pf.header
                 entries = available.get(period)
-                ledgers.append(PeriodLedger(period, verdict, tuple(pf.leaves),
+                ledgers.append(PeriodLedger(period, PeriodVerdict.GOOD,
+                                            tuple(leaf for leaf in pf.leaves
+                                                  if (leaf.lease_id, leaf.adj_seq) not in ignored),
                                             {rail: max(0, amount) for rail, amount in pf.header.revenue_uusd.items()},
                                             up_ms=pf.header.up_ms if entries is not None else 0,
                                             available=entries or ()))
             else:
+                verdict = PeriodVerdict(verdicts.get(period, PeriodVerdict.FILE_UNAVAILABLE.value))
                 ledgers.append(PeriodLedger(period, verdict if verdict is not PeriodVerdict.GOOD
                                             else PeriodVerdict.FILE_UNAVAILABLE))
-        return tuple(ledgers), headers
+        return tuple(ledgers), headers, dict(sorted(Counter(r.value for r in ignored.values()).items()))
+
+    async def _ignored_adjustments(self, window: ScoringWindow, files: dict[int, PeriodFile]
+                                   ) -> dict[tuple[str, int], IgnoredAdjustment]:
+        """The adjustments of the window's GOOD periods that do not check out against the card lease index."""
+        adjustments = [leaf for pf in files.values() for leaf in pf.leaves if leaf.kind is LeafKind.ADJUSTMENT]
+        if not adjustments:
+            return {}
+        lease_ids = {leaf.lease_id for leaf in adjustments}
+        leases = await self._store.card_leases(lease_ids)
+        for period in sorted(files):  # the window's own card leases, in case their periods are not indexed yet
+            for leaf in files[period].leaves:
+                if leaf.kind is LeafKind.LEASE and leaf.rail is Rail.CARD and leaf.lease_id in lease_ids:
+                    leases.setdefault(leaf.lease_id, lease_row(leaf))
+        floor = max(await self._store.meta_int(META_FIRST_VERIFIED_PERIOD) or 0,
+                    card_floor(window.last_period, self._timing.ledger_period_ms))
+        ignored = check_adjustments(adjustments, leases, await self._store.card_adjustments(lease_ids), floor=floor)
+        if ignored:
+            logger.warning("%d adjustment leaves do not check out against the card leases and are not counted",
+                           len(ignored), extra={"event": "adjustments_ignored", "period": window.last_period,
+                                                "reason": ",".join(sorted({r.value for r in ignored.values()}))})
+        return ignored
 
     def _demand(self, headers: dict[int, PeriodHeader], periods: tuple[PeriodLedger, ...]
                 ) -> dict[str, tuple[DemandStat, ...]]:
@@ -432,9 +493,9 @@ class WeightRunner:
         window = await self.window()
         if window is None:
             return None
-        inputs, buyback_rao, batches = await self.build_inputs(window)
+        inputs, buyback_rao, batches, ignored = await self.build_inputs(window)
         result = score(inputs)
-        self.last_round = Round(window, inputs, result, buyback_rao, batches)
+        self.last_round = Round(window, inputs, result, buyback_rao, batches, ignored)
         U_EFF.set(float(result.u_eff))
         await self._store.set_meta(META_LAST_STATUS, (await self.status()).model_dump_json())
         return self.last_round
@@ -482,13 +543,11 @@ class WeightRunner:
     # ------------------------------------------------------------------ status
 
     async def status(self) -> ValidatorStatus:
-        """The public status document from the last round and the live chain cursor."""
+        """The public status document from the last round, the chain cursor and the newest block the scan saw (no
+        chain read: the endpoint is public)."""
         current = self.last_round
         cursor = await self._store.chain_cursor() or 0
-        try:
-            block = await self._chain.current_block()
-        except ChainError:
-            block = cursor
+        block = self._head() or cursor
         last_weights = await self._store.last_successful_weight_block()
         verdicts: dict[int, PeriodVerdict] = {}
         miners, u_eff, emission, buybacks, fraud = [], 0.0, 0, 0, False
@@ -508,7 +567,8 @@ class WeightRunner:
             window_end_period=current.window.last_period if current else None,
             gateway_reachable=self._gateway_reachable(), gateway_fraud=fraud, periods=verdicts,
             buybacks_rao=buybacks, emission_rao=emission, u_eff=u_eff, miners=miners,
-            factory_batches=list(current.factory_batches[:MAX_STATUS_BATCHES]) if current is not None else [])
+            factory_batches=list(current.factory_batches[:MAX_STATUS_BATCHES]) if current is not None else [],
+            ignored_adjustments=dict(current.ignored_adjustments) if current is not None else {})
 
 
 def _uusd(rao: int, tao_usd: int | None) -> int:

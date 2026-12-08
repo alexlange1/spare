@@ -10067,7 +10067,8 @@
           "bad_sig",
           "bad_leaf",
           "bad_header",
-          "file_unavailable"
+          "file_unavailable",
+          "unknown"
         ],
         "title": "PeriodVerdict",
         "type": "string"
@@ -10148,6 +10149,14 @@
       "generated_ms": {
         "title": "Generated Ms",
         "type": "integer"
+      },
+      "ignored_adjustments": {
+        "additionalProperties": {
+          "type": "integer"
+        },
+        "description": "adjustment (refund) leaves of the window's GOOD periods not counted, by reason: not_card, no_lease (no card lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner hotkey or device), exceeds_lease (more refunded than the lease's amount)",
+        "title": "Ignored Adjustments",
+        "type": "object"
       },
       "last_scored_period": {
         "anyOf": [

@@ -7,7 +7,8 @@ duplicated ``device_id`` by the longest unbroken run of commitments containing i
 
 A commitment counts only if it was written during the attestation period it names (block within
 ``[P × attest_period_blocks, (P+1) × attest_period_blocks)``): a miner cannot lengthen its run by committing
-for past periods afterwards.
+for past periods afterwards. Bundles are taken for two periods back at most, so a commitment that has not reproduced
+by then never will: only the unresolved commitments of the last :data:`RESOLVABLE_PERIODS` periods are tried again.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from ..scoring.inputs import DeviceRecord, DeviceSetCommit
 from .store import DeviceSetRow, ValidatorStore
 
 logger = logging.getLogger(__name__)
+
+RESOLVABLE_PERIODS = 3  # the current and the two previous attestation periods still take bundles
 
 
 def written_in_period(row: DeviceSetRow, attest_period_blocks: int) -> bool:
@@ -45,10 +48,12 @@ class DeviceSetResolver:
         self._store = store
         self._apb = attest_period_blocks
 
-    async def resolve_pending(self) -> int:
-        """Try every unresolved commitment against the bundles stored so far. Returns how many resolved."""
+    async def resolve_pending(self, current_attest_period: int) -> int:
+        """Try every unresolved commitment of the last :data:`RESOLVABLE_PERIODS` attestation periods against the
+        bundles stored so far. Returns how many resolved."""
         resolved = 0
-        for row in await self._store.device_set_commitments(unresolved_only=True):
+        min_period = current_attest_period - RESOLVABLE_PERIODS + 1
+        for row in await self._store.device_set_commitments(unresolved_only=True, min_period=min_period):
             if not written_in_period(row, self._apb):
                 continue
             for candidate in await self._candidates(row):
@@ -64,9 +69,7 @@ class DeviceSetResolver:
     async def _candidates(self, row: DeviceSetRow) -> list[frozenset[str]]:
         """Device sets to try: every bundle the miner pushed for the period, then only the verified ones."""
         pushed = await self._store.pushed_device_pubs(row.miner_hotkey, row.attest_period)
-        verified = frozenset(
-            v.device_pub for v in await self._store.verdicts(min_period=row.attest_period, max_period=row.attest_period)
-            if v.ok and v.miner_hotkey == row.miner_hotkey)
+        verified = await self._store.verified_device_pubs(row.miner_hotkey, row.attest_period)
         return [pushed] if pushed == verified else [pushed, verified]
 
     async def commits(self, *, up_to_block: int | None = None) -> tuple[DeviceSetCommit, ...]:

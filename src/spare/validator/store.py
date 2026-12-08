@@ -3,10 +3,12 @@
 Everything that feeds scoring lives here and is recomputed from these tables on every scoring round, never from
 in-memory counters, so a restart (or a repeated scan) cannot double count:
 
-* ``meta``                    small key/value facts: the chain cursor, the gateway's first ledger period, the
-                              last published status document;
+* ``meta``                    small key/value facts: the chain cursor, the scan floor, the block of the last read
+                              of every hotkey's commitment, the gateway's first ledger period, this validator's
+                              first verified period, the ledger audits' sample key, the last published status;
 * ``blocks``                  block timestamps the validator needed (chain time, never the local clock);
 * ``chain_snapshots``         emission facts and TAO/USD at pinned blocks;
+* ``scan_gaps``               block ranges the chain scan could not read (pruned state), until read again;
 * ``commitments``             the owner hotkey's ``sp1`` ledger commitments (period, hash, block, timestamp);
 * ``device_set_commitments``  every miner's ``sd1`` commitment, with the device set once its root reproduces;
 * ``commitment_watch``        per hotkey, the block of the newest commitment already ingested;
@@ -18,9 +20,15 @@ in-memory counters, so a restart (or a repeated scan) cannot double count:
 * ``probes``                  liveness probes keyed by nonce;
 * ``hidden_jobs``             hidden-job leases keyed by ``lease_id`` (``LeaseClosed`` JSON, seed, outcome);
 * ``period_files``, ``period_available`` (each phone's admitted time and lease ends of a period whose available
-                              set verified), ``period_verdicts``, ``leaf_audits``, ``fraud_evidence``: the ledger
-                              checks;
+                              set verified), ``period_verdicts``, ``leaf_audits``, ``withheld_audits`` (audits the
+                              gateway did not answer, since when), ``fraud_evidence``: the ledger checks;
+* ``card_leases``, ``card_adjustments``, ``card_indexed``: the card lease leaves and card adjustments of GOOD
+                              periods, which refunds are checked against;
 * ``weight_sets``             every weight vector the validator tried to set.
+
+Nothing grows forever: :meth:`ValidatorStore.prune` drops every row below the :class:`PruneFloors` that
+:mod:`spare.validator.retention` derives from the scoring window (bundles and announcements are pruned by the bundle
+service).
 """
 
 from __future__ import annotations
@@ -28,19 +36,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
-from ..protocol.ledger import AvailableEntry
+from ..protocol.ledger import AvailableEntry, LeafKind, LedgerLeaf, Rail
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -48,12 +57,16 @@ CREATE TABLE IF NOT EXISTS blocks (block INTEGER PRIMARY KEY, ts_ms INTEGER NOT 
 CREATE TABLE IF NOT EXISTS chain_snapshots (
     block INTEGER PRIMARY KEY, tempo INTEGER NOT NULL, miner_alpha_rao_per_tempo INTEGER NOT NULL,
     moving_price_rao INTEGER NOT NULL, tao_usd_uusd INTEGER);
+CREATE TABLE IF NOT EXISTS scan_gaps (
+    start INTEGER PRIMARY KEY, end INTEGER NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS commitments (
     period INTEGER NOT NULL, header_hash TEXT NOT NULL, block INTEGER NOT NULL, ts_ms INTEGER NOT NULL,
     PRIMARY KEY (block, period, header_hash));
+CREATE INDEX IF NOT EXISTS commitments_by_period ON commitments (period);
 CREATE TABLE IF NOT EXISTS device_set_commitments (
     miner_hotkey TEXT NOT NULL, block INTEGER NOT NULL, attest_period INTEGER NOT NULL, count INTEGER NOT NULL,
     root TEXT NOT NULL, device_pubs TEXT, PRIMARY KEY (miner_hotkey, block));
+CREATE INDEX IF NOT EXISTS device_sets_by_period ON device_set_commitments (attest_period);
 CREATE TABLE IF NOT EXISTS commitment_watch (hotkey TEXT PRIMARY KEY, last_block INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS buyback_events (
     block INTEGER NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL, signer_coldkey TEXT NOT NULL,
@@ -73,6 +86,7 @@ CREATE TABLE IF NOT EXISTS bundle_verdicts (
     verified_ms INTEGER NOT NULL, factory_batches TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (device_pub, attest_period, miner_hotkey));
 CREATE INDEX IF NOT EXISTS bundle_verdicts_by_hotkey ON bundle_verdicts (miner_hotkey, attest_period);
+CREATE INDEX IF NOT EXISTS bundle_verdicts_by_period ON bundle_verdicts (attest_period);
 CREATE TABLE IF NOT EXISTS kid_bindings (
     device_pub TEXT NOT NULL, device_id TEXT NOT NULL, first_seen_ms INTEGER NOT NULL,
     PRIMARY KEY (device_pub, device_id));
@@ -84,6 +98,7 @@ CREATE TABLE IF NOT EXISTS hidden_jobs (
     lease_id TEXT PRIMARY KEY, device_pub TEXT NOT NULL, device_id TEXT NOT NULL, miner_hotkey TEXT NOT NULL,
     seed TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, lease_closed TEXT, leaf_period INTEGER,
     leaf_status TEXT NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS hidden_jobs_by_end ON hidden_jobs (ended_ms);
 CREATE TABLE IF NOT EXISTS period_files (
     period INTEGER PRIMARY KEY, header_hash TEXT NOT NULL, file_json TEXT NOT NULL, file_verdict TEXT NOT NULL,
     fetched_ms INTEGER NOT NULL);
@@ -96,9 +111,22 @@ CREATE TABLE IF NOT EXISTS period_verdicts (
 CREATE TABLE IF NOT EXISTS leaf_audits (
     period INTEGER NOT NULL, lease_id TEXT NOT NULL, adj_seq INTEGER NOT NULL, kind TEXT NOT NULL,
     ok INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY (period, lease_id, adj_seq, kind));
+CREATE TABLE IF NOT EXISTS withheld_audits (
+    period INTEGER NOT NULL, lease_id TEXT NOT NULL, adj_seq INTEGER NOT NULL, kind TEXT NOT NULL,
+    first_ms INTEGER NOT NULL, PRIMARY KEY (period, lease_id, adj_seq, kind));
 CREATE TABLE IF NOT EXISTS fraud_evidence (
     kind TEXT NOT NULL, ref TEXT NOT NULL, period INTEGER, detail TEXT NOT NULL, observed_ms INTEGER NOT NULL,
     PRIMARY KEY (kind, ref));
+CREATE TABLE IF NOT EXISTS card_leases (
+    lease_id TEXT PRIMARY KEY, period INTEGER NOT NULL, miner_hotkey TEXT NOT NULL, device_pub TEXT NOT NULL,
+    amount_uusd INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS card_leases_by_period ON card_leases (period);
+CREATE TABLE IF NOT EXISTS card_adjustments (
+    lease_id TEXT NOT NULL, adj_seq INTEGER NOT NULL, period INTEGER NOT NULL, ref_period INTEGER NOT NULL,
+    miner_hotkey TEXT NOT NULL, device_pub TEXT NOT NULL, amount_uusd INTEGER NOT NULL,
+    PRIMARY KEY (lease_id, adj_seq));
+CREATE INDEX IF NOT EXISTS card_adjustments_by_period ON card_adjustments (period);
+CREATE TABLE IF NOT EXISTS card_indexed (period INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS weight_sets (
     end_block INTEGER PRIMARY KEY, window_start INTEGER NOT NULL, window_end INTEGER NOT NULL,
     weights_json TEXT NOT NULL, success INTEGER NOT NULL, message TEXT NOT NULL, tx_block INTEGER,
@@ -146,10 +174,25 @@ DELETE FROM meta WHERE key IN ('ledger_from_period', 'first_ledger_period');
 UPDATE meta SET value = '4' WHERE key = 'schema_version';
 """
 
+# Schema 4 -> 5: scan gaps, withheld audits and the card lease index are new tables (created above); adjustments are
+# checked from the first period this validator verified a file for, so that period is kept before any pruning.
+_MIGRATE_4_TO_5 = """
+INSERT OR IGNORE INTO meta (key, value)
+    SELECT 'first_verified_period', CAST(MIN(period) AS TEXT) FROM period_files WHERE file_verdict = 'good'
+    GROUP BY file_verdict;
+UPDATE meta SET value = '5' WHERE key = 'schema_version';
+"""
+
 META_CHAIN_CURSOR = "chain_cursor"
+META_SCAN_FLOOR = "scan_floor"
+META_COMMITMENTS_POLLED = "commitments_polled"
+META_LEDGER_FROM = "ledger_from_period"
 META_FIRST_LEDGER_PERIOD = "first_ledger_period"
+META_FIRST_VERIFIED_PERIOD = "first_verified_period"
+META_SAMPLE_KEY = "audit_sample_key"
 META_LAST_STATUS = "last_status"
 META_SCHEMA_VERSION = "schema_version"
+_IN_CHUNK = 500  # values per SQL IN (...) list
 
 
 class JobOutcome(StrEnum):
@@ -243,6 +286,63 @@ class SnapshotRow:
     tao_usd_uusd: int | None
 
 
+@dataclass(frozen=True)
+class GapRow:
+    """Blocks ``[start, end]`` the chain scan could not read, and their chain timestamps."""
+
+    start: int
+    end: int
+    start_ms: int
+    end_ms: int
+
+
+@dataclass(frozen=True)
+class WithheldAudit:
+    """A sampled leaf audit the gateway did not answer, first asked at ``first_ms``."""
+
+    period: int
+    lease_id: str
+    adj_seq: int
+    kind: str
+    first_ms: int
+
+
+@dataclass(frozen=True)
+class CardLeaseRow:
+    """A card lease leaf of a GOOD period (adjustments are checked against it)."""
+
+    lease_id: str
+    period: int
+    miner_hotkey: str
+    device_pub: str
+    amount_uusd: int
+
+
+@dataclass(frozen=True)
+class CardAdjustmentRow:
+    """A card adjustment leaf of a GOOD period."""
+
+    lease_id: str
+    adj_seq: int
+    period: int
+    ref_period: int
+    miner_hotkey: str
+    device_pub: str
+    amount_uusd: int
+
+
+@dataclass(frozen=True)
+class PruneFloors:
+    """The oldest data :meth:`ValidatorStore.prune` keeps (see :mod:`spare.validator.retention`)."""
+
+    block: int  # snapshots, block timestamps, buyback events, scan gaps, commitment watch rows, weight sets
+    period: int  # ledger periods: files, verdicts, available sets, audits, fraud evidence, sp1 commitments
+    probe_period: int  # probes
+    job_ms: int  # hidden jobs, by end time
+    attest_period: int  # bundle verdicts and sd1 commitments; kid bindings go with their device's verdicts
+    card_period: int  # card lease index
+
+
 class StoreClosed(RuntimeError):
     """The store was used before :meth:`ValidatorStore.open` or after :meth:`ValidatorStore.close`."""
 
@@ -281,7 +381,10 @@ class ValidatorStore:
                 version = "3"
             if version == "3":
                 await db.executescript(_MIGRATE_3_TO_4)
-                logger.info("validator store migrated to schema 4", extra={"event": "store_migrated"})
+                version = "4"
+            if version == "4":
+                await db.executescript(_MIGRATE_4_TO_5)
+                logger.info("validator store migrated to schema 5", extra={"event": "store_migrated"})
             await db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                              (META_SCHEMA_VERSION, str(SCHEMA_VERSION)))
             await db.commit()
@@ -339,12 +442,26 @@ class ValidatorStore:
         await self._write("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
                           "excluded.value", (key, value))
 
-    async def chain_cursor(self) -> int | None:
-        value = await self.get_meta(META_CHAIN_CURSOR)
+    async def meta_int(self, key: str) -> int | None:
+        value = await self.get_meta(key)
         return None if value is None else int(value)
+
+    async def secret(self, key: str, size: int = 32) -> bytes:
+        """A random secret kept in ``meta`` under ``key``: made on first use, the same after every restart."""
+        await self._write("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (key, secrets.token_hex(size)))
+        return bytes.fromhex(await self.get_meta(key) or "")
+
+    async def chain_cursor(self) -> int | None:
+        return await self.meta_int(META_CHAIN_CURSOR)
 
     async def set_chain_cursor(self, block: int) -> None:
         await self.set_meta(META_CHAIN_CURSOR, str(block))
+
+    async def note_verified_period(self, period: int) -> None:
+        """Remember ``period`` if it is the oldest period whose file this validator verified."""
+        await self._write("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
+                          "CAST(MIN(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+                          (META_FIRST_VERIFIED_PERIOD, str(period)))
 
     # ------------------------------------------------------------------ chain facts
 
@@ -368,13 +485,49 @@ class ValidatorStore:
                                (from_block, to_block))
         return [SnapshotRow(*row) for row in rows]
 
+    async def add_gap(self, gap: GapRow) -> GapRow:
+        """Record ``gap`` as unread, merged with every recorded gap it overlaps or touches. Returns the merged gap."""
+        async with self._lock:
+            db = self._conn()
+            try:
+                async with db.execute("SELECT start, end, start_ms, end_ms FROM scan_gaps WHERE start <= ? AND "
+                                      "end >= ?", (gap.end + 1, gap.start - 1)) as cursor:
+                    touching = [GapRow(*row) for row in await cursor.fetchall()]
+                merged = gap
+                for other in touching:
+                    if other.start < merged.start:
+                        merged = replace(merged, start=other.start, start_ms=other.start_ms)
+                    if other.end > merged.end:
+                        merged = replace(merged, end=other.end, end_ms=other.end_ms)
+                    await db.execute("DELETE FROM scan_gaps WHERE start = ?", (other.start,))
+                await db.execute("INSERT INTO scan_gaps (start, end, start_ms, end_ms) VALUES (?, ?, ?, ?)",
+                                 (merged.start, merged.end, merged.start_ms, merged.end_ms))
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+        return merged
+
+    async def scan_gaps(self) -> list[GapRow]:
+        return [GapRow(*row) for row in await self._all("SELECT start, end, start_ms, end_ms FROM scan_gaps "
+                                                        "ORDER BY start")]
+
+    async def shrink_gap(self, start: int, new_start: int, new_start_ms: int) -> None:
+        """The blocks of the gap that starts at ``start`` before ``new_start`` were read: it now starts at
+        ``new_start`` (and is gone once that is past its end)."""
+        await self._write_many([("DELETE FROM scan_gaps WHERE start = ? AND end < ?", (start, new_start)),
+                                ("UPDATE scan_gaps SET start = ?, start_ms = ? WHERE start = ?",
+                                 (new_start, new_start_ms, start))])
+
     async def put_owner_commitments(self, rows: Iterable[tuple[int, str, int, int]]) -> None:
         """``(period, header_hash, block, ts_ms)`` rows."""
         await self._write_many(("INSERT OR IGNORE INTO commitments (period, header_hash, block, ts_ms) "
                                 "VALUES (?, ?, ?, ?)", row) for row in rows)
 
-    async def owner_commitments(self) -> list[tuple[int, str, int, int]]:
-        rows = await self._all("SELECT period, header_hash, block, ts_ms FROM commitments ORDER BY block, period")
+    async def owner_commitments(self, min_period: int = 0) -> list[tuple[int, str, int, int]]:
+        """``(period, header_hash, block, ts_ms)`` of the commitments for ``min_period`` and later."""
+        rows = await self._all("SELECT period, header_hash, block, ts_ms FROM commitments WHERE period >= ? "
+                               "ORDER BY block, period", (min_period,))
         return [(int(p), str(h), int(b), int(t)) for p, h, b, t in rows]
 
     async def put_device_set_commitment(self, row: DeviceSetRow) -> None:
@@ -388,11 +541,14 @@ class ValidatorStore:
         await self._write("UPDATE device_set_commitments SET device_pubs = ? WHERE miner_hotkey = ? AND block = ?",
                           (json.dumps(sorted(device_pubs)), miner_hotkey, block))
 
-    async def device_set_commitments(self, *, unresolved_only: bool = False) -> list[DeviceSetRow]:
-        sql = "SELECT miner_hotkey, block, attest_period, count, root, device_pubs FROM device_set_commitments"
+    async def device_set_commitments(self, *, unresolved_only: bool = False, min_period: int = 0
+                                     ) -> list[DeviceSetRow]:
+        """``sd1`` commitments for attestation period ``min_period`` and later (only unresolved ones on request)."""
+        sql = ("SELECT miner_hotkey, block, attest_period, count, root, device_pubs FROM device_set_commitments "
+               "WHERE attest_period >= ?")
         if unresolved_only:
-            sql += " WHERE device_pubs IS NULL"
-        rows = await self._all(sql + " ORDER BY miner_hotkey, block")
+            sql += " AND device_pubs IS NULL"
+        rows = await self._all(sql + " ORDER BY miner_hotkey, block", (min_period,))
         return [DeviceSetRow(h, int(b), int(p), int(c), str(r), None if d is None else frozenset(json.loads(d)))
                 for h, b, p, c, r, d in rows]
 
@@ -554,6 +710,19 @@ class ValidatorStore:
                               "LIMIT 1", (device_pub, miner_hotkey))
         return row is not None
 
+    async def verified_device_pubs(self, miner_hotkey: str, attest_period: int) -> frozenset[str]:
+        """The ``device_pub`` s with an ``ok`` verdict for ``miner_hotkey`` in ``attest_period``."""
+        rows = await self._all("SELECT device_pub FROM bundle_verdicts WHERE miner_hotkey = ? AND attest_period = ? "
+                               "AND ok = 1", (miner_hotkey, attest_period))
+        return frozenset(str(r[0]) for r in rows)
+
+    async def identity_keys(self) -> dict[str, bytes]:
+        """The verified ``K_id`` SPKI of every ``device_pub`` with an ``ok`` verdict (one per phone: the
+        ``device_pub`` is derived from it)."""
+        rows = await self._all("SELECT device_pub, identity_spki FROM bundle_verdicts WHERE ok = 1 AND "
+                               "identity_spki IS NOT NULL GROUP BY device_pub")
+        return {str(pub): bytes.fromhex(spki) for pub, spki in rows}
+
     async def put_kid_binding(self, device_pub: str, device_id: str, now_ms: int) -> None:
         await self._write("INSERT OR IGNORE INTO kid_bindings (device_pub, device_id, first_seen_ms) VALUES (?, ?, ?)",
                           (device_pub, device_id, now_ms))
@@ -615,8 +784,13 @@ class ValidatorStore:
                               (period,))
         return None if row is None else (str(row[0]), str(row[1]), str(row[2]))
 
-    async def period_file_periods(self) -> list[int]:
-        return [int(r[0]) for r in await self._all("SELECT period FROM period_files ORDER BY period")]
+    async def period_file_periods(self, min_period: int = 0) -> list[int]:
+        return [int(r[0]) for r in await self._all("SELECT period FROM period_files WHERE period >= ? ORDER BY period",
+                                                   (min_period,))]
+
+    async def newest_period_file(self) -> int | None:
+        row = await self._one("SELECT MAX(period) FROM period_files")
+        return None if row is None or row[0] is None else int(row[0])
 
     async def put_available(self, period: int, entries: Iterable[AvailableEntry], ok: bool) -> None:
         """Record whether the period's available set verified, and its entries if it did."""
@@ -660,8 +834,22 @@ class ValidatorStore:
 
     async def put_leaf_audit(self, period: int, lease_id: str, adj_seq: int, kind: str, ok: bool,
                              detail: str) -> None:
-        await self._write("INSERT OR IGNORE INTO leaf_audits (period, lease_id, adj_seq, kind, ok, detail) "
-                          "VALUES (?, ?, ?, ?, ?, ?)", (period, lease_id, adj_seq, kind, int(ok), detail))
+        """Record a finished audit (it is no longer withheld)."""
+        key = (period, lease_id, adj_seq, kind)
+        await self._write_many([
+            ("INSERT OR IGNORE INTO leaf_audits (period, lease_id, adj_seq, kind, ok, detail) "
+             "VALUES (?, ?, ?, ?, ?, ?)", (*key, int(ok), detail)),
+            ("DELETE FROM withheld_audits WHERE period = ? AND lease_id = ? AND adj_seq = ? AND kind = ?", key)])
+
+    async def put_withheld_audit(self, period: int, lease_id: str, adj_seq: int, kind: str, now_ms: int) -> None:
+        """Note that the gateway did not answer an audit (the first time counts)."""
+        await self._write("INSERT OR IGNORE INTO withheld_audits (period, lease_id, adj_seq, kind, first_ms) "
+                          "VALUES (?, ?, ?, ?, ?)", (period, lease_id, adj_seq, kind, now_ms))
+
+    async def withheld_audits(self, min_period: int = 0) -> list[WithheldAudit]:
+        rows = await self._all("SELECT period, lease_id, adj_seq, kind, first_ms FROM withheld_audits WHERE "
+                               "period >= ? ORDER BY period, lease_id, adj_seq, kind", (min_period,))
+        return [WithheldAudit(int(p), str(lease), int(seq), str(kind), int(ms)) for p, lease, seq, kind, ms in rows]
 
     async def leaf_audited(self, period: int, lease_id: str, adj_seq: int, kind: str) -> bool:
         row = await self._one("SELECT 1 FROM leaf_audits WHERE period = ? AND lease_id = ? AND adj_seq = ? AND "
@@ -682,6 +870,100 @@ class ValidatorStore:
     async def fraud_evidence(self) -> list[tuple[str, str, int | None, str]]:
         rows = await self._all("SELECT kind, ref, period, detail FROM fraud_evidence ORDER BY kind, ref")
         return [(str(k), str(r), None if p is None else int(p), str(d)) for k, r, p, d in rows]
+
+    # ------------------------------------------------------------------ card lease index
+
+    async def unindexed_good_periods(self) -> list[int]:
+        """GOOD periods whose card leaves are not indexed yet."""
+        rows = await self._all("SELECT period FROM period_verdicts WHERE verdict = 'good' AND period NOT IN "
+                               "(SELECT period FROM card_indexed) ORDER BY period")
+        return [int(r[0]) for r in rows]
+
+    async def index_card_period(self, period: int, leaves: Iterable[LedgerLeaf]) -> None:
+        """Index the card lease leaves and card adjustments of GOOD period ``period`` (first copy wins)."""
+        statements: list[tuple[str, Sequence[Any]]] = []
+        for leaf in leaves:
+            if leaf.rail is not Rail.CARD:
+                continue
+            if leaf.kind is LeafKind.LEASE:
+                statements.append(("INSERT OR IGNORE INTO card_leases (lease_id, period, miner_hotkey, device_pub, "
+                                   "amount_uusd) VALUES (?, ?, ?, ?, ?)",
+                                   (leaf.lease_id, leaf.period, leaf.miner_hotkey, leaf.device_pub, leaf.amount_uusd)))
+            else:
+                statements.append(("INSERT OR IGNORE INTO card_adjustments (lease_id, adj_seq, period, ref_period, "
+                                   "miner_hotkey, device_pub, amount_uusd) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                   (leaf.lease_id, leaf.adj_seq, leaf.period, leaf.ref_period, leaf.miner_hotkey,
+                                    leaf.device_pub, leaf.amount_uusd)))
+        statements.append(("INSERT OR IGNORE INTO card_indexed (period) VALUES (?)", (period,)))
+        await self._write_many(statements)
+
+    async def card_leases(self, lease_ids: Iterable[str]) -> dict[str, CardLeaseRow]:
+        rows = await self._in("SELECT lease_id, period, miner_hotkey, device_pub, amount_uusd FROM card_leases "
+                              "WHERE lease_id IN ({})", lease_ids)
+        return {str(row[0]): CardLeaseRow(*row) for row in rows}
+
+    async def card_adjustments(self, lease_ids: Iterable[str]) -> list[CardAdjustmentRow]:
+        rows = await self._in("SELECT lease_id, adj_seq, period, ref_period, miner_hotkey, device_pub, amount_uusd "
+                              "FROM card_adjustments WHERE lease_id IN ({})", lease_ids)
+        return [CardAdjustmentRow(*row) for row in rows]
+
+    async def _in(self, sql: str, values: Iterable[str]) -> list[tuple[Any, ...]]:
+        """``sql`` with its ``IN ({})`` list filled with ``values``, in chunks."""
+        values = sorted(set(values))
+        rows: list[tuple[Any, ...]] = []
+        for i in range(0, len(values), _IN_CHUNK):
+            chunk = values[i:i + _IN_CHUNK]
+            rows += await self._all(sql.format(", ".join("?" * len(chunk))), chunk)
+        return rows
+
+    # ------------------------------------------------------------------ pruning
+
+    async def prune(self, floors: PruneFloors) -> dict[str, int]:
+        """Delete everything below ``floors`` in one transaction, and raise the scan floor and the ledger checks'
+        first period to them. Returns the deleted rows per table that lost any."""
+        deletes: list[tuple[str, str, Sequence[Any]]] = [
+            ("blocks", "block < ?", (floors.block,)),
+            ("chain_snapshots", "block < ?", (floors.block,)),
+            ("buyback_events", "block < ?", (floors.block,)),
+            ("scan_gaps", "end < ?", (floors.block,)),
+            ("commitment_watch", "last_block < ?", (floors.block,)),
+            ("weight_sets", "end_block < ? AND end_block IS NOT (SELECT end_block FROM weight_sets WHERE success = 1 "
+                            "ORDER BY tx_block DESC LIMIT 1)", (floors.block,)),  # last_successful_weight_block
+            ("commitments", "period < ?", (floors.period,)),
+            ("period_files", "period < ?", (floors.period,)),
+            ("period_verdicts", "period < ?", (floors.period,)),
+            ("period_available", "period < ?", (floors.period,)),
+            ("period_available_checked", "period < ?", (floors.period,)),
+            ("leaf_audits", "period < ?", (floors.period,)),
+            ("withheld_audits", "period < ?", (floors.period,)),
+            ("fraud_evidence", "period < ?", (floors.period,)),
+            ("card_indexed", "period < ?", (floors.period,)),
+            ("probes", "period < ?", (floors.probe_period,)),
+            ("hidden_jobs", "ended_ms < ?", (floors.job_ms,)),
+            ("bundle_verdicts", "attest_period < ?", (floors.attest_period,)),
+            ("device_set_commitments", "attest_period < ?", (floors.attest_period,)),
+            ("kid_bindings", "device_pub NOT IN (SELECT device_pub FROM bundle_verdicts)", ()),
+            ("card_leases", "period < ?", (floors.card_period,)),
+            ("card_adjustments", "period < ?", (floors.card_period,)),
+        ]
+        deleted: dict[str, int] = {}
+        async with self._lock:
+            db = self._conn()
+            try:
+                for table, where, params in deletes:
+                    cursor = await db.execute(f"DELETE FROM {table} WHERE {where}", params)  # noqa: S608 - fixed text
+                    if cursor.rowcount > 0:
+                        deleted[table] = cursor.rowcount
+                await db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
+                                 "CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+                                 (META_SCAN_FLOOR, str(floors.block)))
+                await db.execute("UPDATE meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) WHERE key = ?",
+                                 (floors.period, META_LEDGER_FROM))
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+        return deleted
 
     # ------------------------------------------------------------------ weights
 

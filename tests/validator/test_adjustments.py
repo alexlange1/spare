@@ -1,0 +1,100 @@
+"""Refunds checked against the card leases they correct (lead decision H.1): a gateway cannot grief a miner with
+invented adjustment leaves, and every ignored one is counted by reason in the status document."""
+
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+
+from spare.config import SimPhoneSpec
+from spare.ledger.leaves import build_adjustment_leaf
+from spare.protocol.common import new_lease_id
+from spare.protocol.ledger import LeafKind, LedgerLeaf, Rail
+from spare.validator.adjustments import IgnoredAdjustment, adjustment_row, card_floor, check_adjustments, lease_row
+from spare.validator.service import ValidatorService
+from tests.scoring.builders import adjustment_leaf, lease_id, lease_leaf
+
+from .helpers import World, announcement, device_pub_of, make_bundle
+
+Why = IgnoredAdjustment
+
+
+def _refund(n: int, *, seq: int, period: int, ref: int, amount: int, uid: int = 1, pub: int = 1,
+            rail: Rail = Rail.CARD) -> LedgerLeaf:
+    return adjustment_leaf(n, period=period, uid=uid, pub=pub, amount=amount, rail=rail).model_copy(
+        update={"adj_seq": seq, "ref_period": ref})
+
+
+def test_an_adjustment_counts_only_against_its_own_card_lease() -> None:
+    lease = lease_row(lease_leaf(1, period=5, uid=1, pub=1, amount=1_000))
+    leases = {lease.lease_id: lease}
+    honest = _refund(1, seq=1, period=6, ref=5, amount=-400)
+    window = [
+        honest,
+        _refund(1, seq=2, period=6, ref=5, amount=-1, rail=Rail.GAMMA),  # only card payments are refunded
+        _refund(2, seq=1, period=6, ref=5, amount=-50),  # no such lease
+        _refund(1, seq=3, period=6, ref=4, amount=-50),  # the lease is not in that period
+        _refund(1, seq=4, period=6, ref=5, amount=-50, uid=2),  # another miner's hotkey
+        _refund(1, seq=5, period=6, ref=5, amount=-50, pub=2),  # another phone
+        _refund(9, seq=1, period=6, ref=2, amount=-70),  # a lease older than this validator checks: published
+    ]
+    assert check_adjustments(window, leases, [], floor=3) == {
+        (lease_id(1), 2): Why.NOT_CARD, (lease_id(2), 1): Why.NO_LEASE, (lease_id(1), 3): Why.NO_LEASE,
+        (lease_id(1), 4): Why.LEASE_MISMATCH, (lease_id(1), 5): Why.LEASE_MISMATCH}
+
+
+def test_the_refunds_of_a_lease_never_exceed_its_amount() -> None:
+    lease = lease_row(lease_leaf(1, period=5, uid=1, pub=1, amount=1_000))
+    earlier = adjustment_row(_refund(1, seq=1, period=6, ref=5, amount=-700))  # indexed before the window
+    window = [_refund(1, seq=2, period=8, ref=5, amount=-200), _refund(1, seq=3, period=9, ref=5, amount=-200)]
+    ignored = check_adjustments(window, {lease.lease_id: lease}, [earlier], floor=0)
+    assert ignored == {(lease.lease_id, 3): Why.EXCEEDS_LEASE}  # 700 + 200 fit, the next 200 does not
+    repeat = [*window[:1], window[0]]  # the same leaf seen twice (also in the index) takes from the lease once
+    assert check_adjustments(repeat, {lease.lease_id: lease}, [earlier, adjustment_row(window[0])], floor=0) == {}
+    mismatched = adjustment_row(_refund(1, seq=1, period=6, ref=5, amount=-700, uid=2))  # not this lease's refund
+    assert check_adjustments(window, {lease.lease_id: lease}, [mismatched], floor=0) == {}
+
+
+def test_the_card_index_horizon_is_180_days() -> None:
+    assert card_floor(10_000, 3_600_000) == 10_000 - 180 * 24
+    assert card_floor(10_000, 7_000_000) == 10_000 - 2_222  # rounded up: never a period too few
+
+
+async def test_invented_refunds_are_left_out_and_counted(world: World, service: ValidatorService) -> None:
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=41)])
+    stranger = await world.add_miner(2, [])
+    phone = miner.phones[0]
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    await service.bundles.submit(await make_bundle(world, miner, phone, period), await announcement(miner, phone),
+                                 "probe")
+    await service.bundles.verify_pending()
+    world.gateway.lease_rail = Rail.CARD
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=world.gateway.app),
+                                 base_url="http://gateway.test") as client:
+        headers = {"Authorization": f"Bearer {(await client.post('/v1/accounts')).json()['api_key']}"}
+        lease = (await client.post("/v1/leases", headers=headers, json={
+            "device_pub": await device_pub_of(miner, phone), "max_minutes": 1})).json()
+        await asyncio.sleep(1.2)
+        closed = (await client.delete(f"/v1/leases/{lease['lease_id']}", headers=headers)).json()
+    original = LedgerLeaf.model_validate(closed["leaf"])
+    later = original.period + 1
+    honest = build_adjustment_leaf(original, period=later, adj_seq=1, amount_uusd=-10)
+    world.gateway.extra_leaves[later] = [
+        honest,
+        build_adjustment_leaf(original, period=later, adj_seq=2, amount_uusd=-original.amount_uusd),  # too much
+        honest.model_copy(update={"adj_seq": 3, "miner_hotkey": stranger.hotkey}),  # charged to another miner
+        honest.model_copy(update={"lease_id": new_lease_id()}),  # a lease that never was
+    ]
+    while (later + 1 + world.settings.timing.settlement_periods) * world.period_ms > world.clock():
+        await world.advance(1)
+    await world.advance(1)
+    await service.watcher.scan_to_head()
+    await service.ledger.check_once()
+    current = await service.runner.score_round()
+    assert current is not None and current.window.first_period <= original.period < later <= current.window.last_period
+    assert current.ignored_adjustments == {"exceeds_lease": 1, "lease_mismatch": 1, "no_lease": 1}
+    kept = [leaf for p in current.inputs.periods for leaf in p.leaves if leaf.kind is LeafKind.ADJUSTMENT]
+    assert kept == [honest]
+    assert (await service.runner.status()).ignored_adjustments == current.ignored_adjustments

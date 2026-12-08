@@ -93,7 +93,8 @@
       "bad_sig",
       "bad_leaf",
       "bad_header",
-      "file_unavailable"
+      "file_unavailable",
+      "unknown"
     ],
     "Rail": [
       "fake",
@@ -1186,6 +1187,12 @@
           "type": "FactoryBatch[]",
           "required": false,
           "description": "flagged first, at most 100"
+        },
+        {
+          "name": "ignored_adjustments",
+          "type": "object<string, integer>",
+          "required": false,
+          "description": "adjustment (refund) leaves of the window's GOOD periods not counted, by reason: not_card, no_lease (no card lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner hotkey or device), exceeds_lease (more refunded than the lease's amount)"
         }
       ]
     },

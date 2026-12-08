@@ -55,6 +55,7 @@ class PeriodVerdict(str, Enum):
     BAD_LEAF = "bad_leaf"
     BAD_HEADER = "bad_header"
     FILE_UNAVAILABLE = "file_unavailable"
+    UNKNOWN = "unknown"  # the validator could not read the chain blocks its commitment may be in: excluded, no blame
 
 
 class ProbeOutcome(str, Enum):
@@ -159,3 +160,8 @@ class ValidatorStatus(WireModel):
     u_eff: float = Field(ge=0, le=1)
     miners: list[MinerScore] = Field(default_factory=list)
     factory_batches: list[FactoryBatch] = Field(default_factory=list, description="flagged first, at most 100")
+    ignored_adjustments: dict[str, int] = Field(
+        default_factory=dict,
+        description="adjustment (refund) leaves of the window's GOOD periods not counted, by reason: not_card, "
+                    "no_lease (no card lease leaf of a GOOD period at its ref_period), lease_mismatch (another miner "
+                    "hotkey or device), exceeds_lease (more refunded than the lease's amount)")

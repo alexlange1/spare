@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import httpx
 import pytest
 
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
@@ -16,11 +22,13 @@ from spare.protocol.ledger import AllocMode, AvailableEntry, Rail
 from spare.protocol.status import PeriodVerdict
 from spare.protocol.trust import TrustInfo, trust_message
 from spare.validator.gateway_client import GatewayProtocolError, TrustDocument
-from spare.validator.ledger_check import allocation_choice, verified_available
+from spare.validator.ledger_check import allocation_choice, sample_leaves, verified_available
 from spare.validator.runner import ScoringWindow
 from spare.validator.service import ValidatorService
+from spare.validator.store import META_SAMPLE_KEY, ValidatorStore
+from tests.scoring.builders import hotkey, lease_leaf
 
-from .helpers import MOCK, World
+from .helpers import MOCK, World, announcement, device_pub_of, make_bundle
 
 V = PeriodVerdict
 
@@ -210,11 +218,78 @@ async def test_scoring_periods_carry_up_time_only_with_a_verified_available_set(
     first = world.gateway.first_period
     window = ScoringWindow(first_period=first, last_period=first + 2, start_block=0, end_block=0, start_ms=0,
                            end_ms=0, current_attest_period=0)
-    periods, _headers = await service.runner._periods(window)  # noqa: SLF001
+    periods, _headers, _ignored = await service.runner._periods(window)  # noqa: SLF001
     assert all(p.verdict is V.GOOD and p.up_ms == world.period_ms for p in periods)
     assert all(p.available == (AvailableEntry(phone_pub, world.period_ms),) for p in periods)
     async with service.store._lock:  # noqa: SLF001 - as if the available set of the second period never arrived
         await service.store._conn().execute("DELETE FROM period_available_checked WHERE period = ?", (first + 1,))
         await service.store._conn().commit()
-    periods, _headers = await service.runner._periods(window)  # noqa: SLF001
+    periods, _headers, _ignored = await service.runner._periods(window)  # noqa: SLF001
     assert [(p.up_ms, len(p.available)) for p in periods] == [(world.period_ms, 1), (0, 0), (world.period_ms, 1)]
+
+
+async def test_the_audit_sample_is_keyed_by_a_secret_only_this_validator_knows(tmp_path: Path) -> None:
+    """ECO-7: the gateway cannot rank leaves the way a validator does, so it cannot grind lease ids out of every
+    sample; each validator's key is random, kept across restarts."""
+    stores = [ValidatorStore(tmp_path / f"v{i}.sqlite3") for i in range(2)]
+    for store in stores:
+        await store.open()
+    keys = [await store.secret(META_SAMPLE_KEY) for store in stores]
+    await stores[0].close()
+    await stores[0].open()
+    try:
+        assert len(keys[0]) == 32 and keys[0] != keys[1]
+        assert await stores[0].secret(META_SAMPLE_KEY) == keys[0]
+    finally:
+        for store in stores:
+            await store.close()
+    leaves = [lease_leaf(i, period=7, uid=1, pub=i, amount=1_000) for i in range(1, 41)]
+    samples = [sample_leaves(leaves, key=key, period=7, size=8, everything=False) for key in keys]
+    assert len(samples[0]) == 8 and samples[0] != samples[1]
+    public = sorted(range(40), key=lambda i: hashlib.sha256(f"{hotkey(9)}|7|{leaves[i].lease_id}".encode()).digest())
+    assert samples[0] != sorted(public[:8])  # the old public rank (validator hotkey, period) predicts nothing
+
+
+async def _verified_lease(world: World, service: ValidatorService) -> dict[str, Any]:
+    """A lease of a phone this validator verified, released after a few receipts: its published leaf."""
+    miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=31)])
+    phone = miner.phones[0]
+    period = await world.current_attest_period()
+    await world.enter_attest_period(period)
+    await service.bundles.submit(await make_bundle(world, miner, phone, period), await announcement(miner, phone),
+                                 "probe")
+    await service.bundles.verify_pending()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=world.gateway.app),
+                                 base_url="http://gateway.test") as client:
+        headers = {"Authorization": f"Bearer {(await client.post('/v1/accounts')).json()['api_key']}"}
+        lease = (await client.post("/v1/leases", headers=headers, json={
+            "device_pub": await device_pub_of(miner, phone), "max_minutes": 1})).json()
+        await asyncio.sleep(1.2)
+        leaf: dict[str, Any] = (await client.delete(f"/v1/leases/{lease['lease_id']}", headers=headers)).json()["leaf"]
+    return leaf
+
+
+async def test_a_withheld_audit_costs_its_period_until_it_is_answered(world: World,
+                                                                      service: ValidatorService) -> None:
+    """ECO-7: a receipts audit the gateway answers with 503 (while it serves its ledger head) is not dropped: once
+    the period settles it pays nothing until the gateway answers, and withholding it a whole window is fraud."""
+    leaf = await _verified_lease(world, service)
+    period = leaf["period"]
+    world.gateway.withhold_receipts.add(leaf["lease_id"])
+    while period not in world.gateway.files:
+        await world.advance(0.5)
+    assert (await _check(world, service))[period] is V.GOOD  # asked and not answered, but not settled yet
+    (withheld,) = await service.store.withheld_audits()
+    assert (withheld.period, withheld.lease_id, withheld.kind) == (period, leaf["lease_id"], "receipts")
+    timing = world.settings.timing
+    await world.advance(((period + 1 + timing.settlement_periods) * world.period_ms - world.clock()) / 1000 + 0.1)
+    assert (await _check(world, service))[period] is V.FILE_UNAVAILABLE  # settled while withheld: no usage
+    await world.advance((withheld.first_ms + timing.window_periods * world.period_ms - world.clock()) / 1000 + 0.1)
+    await _check(world, service)
+    assert ("withheld", f"{period}:{leaf['lease_id']}:0:receipts") in {
+        (kind, ref) for kind, ref, *_ in await service.store.fraud_evidence()}
+    world.gateway.withhold_receipts.clear()
+    assert (await _check(world, service))[period] is V.GOOD  # answered: the period counts again
+    assert await service.store.withheld_audits() == []
+    assert [(lease, kind, ok) for lease, _, kind, ok, _ in await service.store.leaf_audits(period)] == [
+        (leaf["lease_id"], "receipts", True)]

@@ -9,6 +9,7 @@ import pytest
 from bittensor._transport.errors import StateDiscardedError
 from bittensor.result import ChainError as SdkChainError
 from bittensor.result import ErrorCode, ExtrinsicResult, RpcConnectionError
+from bittensor.settings import default_archive_endpoints
 
 from spare.chain import SUDO_PARAMETERS, ChainAdapter, ChainUnavailable, StateUnavailable, TxResult, admin_for
 from spare.chain.bittensor_adapter import (
@@ -265,6 +266,22 @@ def test_chain_from_settings_picks_the_implementation() -> None:
         BittensorChain.from_settings(load_settings(network="mock"))
     with pytest.raises(ValueError, match="explicit chain_endpoint"):  # BT_CHAIN_ENDPOINT may name a public node
         BittensorChain.from_settings(load_settings(network="local"))
+
+
+def test_reads_of_pruned_state_go_to_the_configured_archives() -> None:
+    """ROB-5: ``chain_archive_endpoints`` reaches the SDK client, whose reads retry discarded state there; without
+    it the network's own pool is used (Finney's public archives; none for test and local)."""
+    archive = "ws://archive.spare.test:9944"
+    local = BittensorChain.from_settings(load_settings(network="local", chain_endpoint="ws://127.0.0.1:9944",
+                                                       chain_archive_endpoints=[archive]))
+    assert local.client._substrate.archive_endpoints == [archive]
+    plain = BittensorChain.from_settings(load_settings(network="local", chain_endpoint="ws://127.0.0.1:9944"))
+    assert plain.client._substrate.archive_endpoints == []
+    finney = BittensorChain.from_settings(load_settings(network="finney", gateway={"rails": ["card"]}))
+    assert finney.client._substrate.archive_endpoints == default_archive_endpoints("finney") != []
+    own = BittensorChain.from_settings(load_settings(network="finney", gateway={"rails": ["card"]},
+                                                     chain_archive_endpoints=[archive]))
+    assert own.client._substrate.archive_endpoints == [archive]
 
 
 @pytest.mark.parametrize(("network", "genesis", "shielded"), [

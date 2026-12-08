@@ -112,6 +112,7 @@ class StubGateway:
         self.tamper_leases: set[str] = set()
         self.skip_commit: set[int] = set()
         self.bad_receipts: set[str] = set()
+        self.withhold_receipts: set[str] = set()  # lease ids whose receipts are answered with 503
         self.extra_leaves: dict[int, list[LedgerLeaf]] = {}
         self.lease_rail = Rail.FAKE  # the rail every lease is paid from
         self.gamma_spent_cum_uusd = 0  # what the headers say the linked renters spent at the service hotkey
@@ -258,6 +259,8 @@ class StubGateway:
         @app.get("/v1/ledger/periods/{period}/leaves/{index}/receipts")
         async def receipts(period: int, index: int) -> list[dict[str, Any]]:
             leaf = gw._leaf(period, index)
+            if leaf.lease_id in gw.withhold_receipts:
+                raise ApiFailure(ErrorCode.INTERNAL, 503, "withheld")
             rs = gw.receipts_by_lease.get(leaf.lease_id, [])
             if leaf.lease_id in gw.bad_receipts:
                 rs = rs[:-1]

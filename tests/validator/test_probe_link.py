@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import websockets
@@ -29,6 +30,7 @@ from spare.protocol.hub import (
 )
 from spare.protocol.renter import ErrorCode
 from spare.protocol.status import ProbeOutcome
+from spare.validator.chainwatch import MetagraphCache
 from spare.validator.hidden_jobs import JobTarget
 from spare.validator.probes import ProbeTarget, active_devices
 from spare.validator.service import ValidatorService
@@ -217,6 +219,65 @@ async def test_unregistered_hotkey_is_refused(world: World, service: ValidatorSe
         async with websockets.connect(url, additional_headers=headers):
             pass
     assert info.value.response.status_code == 403
+
+
+def _count_metagraph_reads(world: World, monkeypatch: pytest.MonkeyPatch, *, delay_s: float = 0.0) -> list[int]:
+    reads = [0]
+    original = world.chain.metagraph
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        reads[0] += 1
+        await asyncio.sleep(delay_s)  # a real node answers after a while; the fake one at once
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(world.chain, "metagraph", counted)
+    return reads
+
+
+async def test_a_flood_of_unregistered_upgrades_reads_the_metagraph_once(
+        world: World, service: ValidatorService, url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC-5 / ROB-11: anyone can sign an upgrade with a fresh key; the misses must not drive chain reads."""
+    await service.metagraph.get(force=True)
+    reads = _count_metagraph_reads(world, monkeypatch)
+    stranger = dev_bundle("//Spare/Stranger/Cold", "//Spare/Stranger", MOCK)
+
+    async def upgrade() -> int:
+        headers = websocket_headers(stranger, url, receiver_ss58=service.hotkey)
+        try:
+            async with websockets.connect(url, additional_headers=headers):
+                return 101
+        except websockets.InvalidStatus as exc:
+            return exc.response.status_code
+
+    assert set(await asyncio.gather(*(upgrade() for _ in range(40)))) == {403}
+    assert reads[0] <= 1
+
+
+async def test_registration_misses_refresh_at_most_once_per_interval(world: World,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    strangers = [dev_bundle(f"//Spare/Stranger/{i}", None, MOCK).coldkey_ss58 for i in range(200)]
+    late = dev_bundle("//Spare/Miner/7/Cold", "//Spare/Miner/7", MOCK).hotkey_ss58
+    cache = MetagraphCache(world.chain, world.netuid, min_miss_refresh_s=1.0)
+    await cache.get()
+    reads = _count_metagraph_reads(world, monkeypatch)
+    assert not any([await cache.is_registered(hotkey) for hotkey in strangers])
+    assert reads[0] == 0  # the cached copy was read just now: no refresh for a miss yet
+    await asyncio.sleep(1.05)
+    assert not any(await asyncio.gather(*(cache.is_registered(hotkey) for hotkey in strangers[:20])))
+    assert reads[0] == 1  # the first miss after the interval refreshes, the others use that copy
+    assert (await world.add_miner(7, [])).hotkey == late  # registers now
+    assert not await cache.is_registered(late)  # within the interval: the copy stays
+    await asyncio.sleep(1.05)
+    assert await cache.is_registered(late)  # accepted once the interval passed
+    assert reads[0] == 2
+
+
+async def test_overlapping_refreshes_share_one_read(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refreshes asked for while one is under way (a slow node) take its result instead of queueing more reads."""
+    cache = MetagraphCache(world.chain, world.netuid)
+    reads = _count_metagraph_reads(world, monkeypatch, delay_s=0.05)
+    views = await asyncio.gather(*(cache.get(force=True) for _ in range(10)))
+    assert reads[0] == 1 and all(view is views[0] for view in views)
 
 
 @pytest.mark.parametrize("violation", ["hello_hotkey", "unannounced_bundle", "foreign_bundle", "binary", "lease",
