@@ -197,8 +197,10 @@ async def test_a_validator_flooding_sign_nonce_costs_the_host_little(tmp_path: P
         await until(lambda: bool(host.probes.links))
         (link,) = host.probes.links
         most_tasks, errors = 0, set()
+        loop = asyncio.get_running_loop()
+        watch_until = loop.time() + 4.0  # the flooder floods every connection, the lease ticks meanwhile
         async with asyncio.timeout(20):
-            while validator.conn_no < 3:  # each close waits out the close handshake the flooder never answers
+            while validator.conn_no < 3 or loop.time() < watch_until:
                 most_tasks = max(most_tasks, len(link._handlers))
                 errors.add((link.status().last_error or "").split(":")[0])
                 await asyncio.sleep(0.02)
