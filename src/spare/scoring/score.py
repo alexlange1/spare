@@ -27,9 +27,9 @@ from .availability import (
 )
 from .dedupe import DedupeResult, dedupe
 from .demand import demand_weights, weight_of
-from .exact import ZERO, ratio
+from .exact import ONE, ZERO, ratio
 from .inputs import DeviceRecord, MinerBreakdown, ScoringInputs, ScoringResult, validate_inputs
-from .refunds import RefundCharges, charge_refunds, phone_holders
+from .refunds import Debtor, RefundCharges, charge_refunds, phone_holders
 from .reliability import Reliability, pooled_reliability, reliability_by_device_id, reliability_for, usage_gate_open
 from .usage import UsageDevice, UsageResult, compute_usage
 from .weights import WeightResult, combine_weights, to_float_weights
@@ -137,7 +137,7 @@ def score(inputs: ScoringInputs) -> ScoringResult:
 
 def _refund_charges(inputs: ScoringInputs, devices: tuple[DeviceRecord, ...], eligible: frozenset[str]
                     ) -> RefundCharges:
-    """The refunds as debts of the uids holding their phones now, else of their miner hotkeys' uids (never the
+    """The refunds as debts of their miner hotkeys' uids, then of the uids holding their phones now (never the
     owner's: its devices are not scored)."""
     device_ids = {**inputs.device_ids, **{d.device_pub: d.device_id for d in devices if d.verified_attest_periods}}
     uids = {hotkey: uid for hotkey, uid in {**inputs.hotkey_uids, **{d.miner_hotkey: d.uid for d in devices}}.items()
@@ -208,9 +208,22 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
         availability_frac=w.combined.availability_frac.get(uid, ZERO),
         weight=0.0 if w.float_weights is None else w.float_weights.get(uid, 0.0),
         burn_scales=w.usage.miner_scales.get(uid, {}),
-        usage_debt_uusd=w.usage.debts_uusd.get(uid, ZERO),
-        usage_debt_rao=w.usage.debts_rao.get(uid, ZERO),
+        usage_debt_uusd=_charged(uid, w.usage.debts_uusd, w.combined.passed),
+        usage_debt_rao=_charged(uid, w.usage.debts_rao, w.combined.passed),
     )
+
+
+def _charged(uid: int, debts: Mapping[Debtor, Fraction], passed: Mapping[Debtor, Fraction]) -> Fraction:
+    """What ``uid`` is charged of ``debts``: where it is charged first all but the share passed on (``passed``), and
+    that share of the debts passed on to it."""
+    charged = ZERO
+    for (first, second), debt in debts.items():
+        share = passed.get((first, second), ZERO)
+        if first == uid:
+            charged += (ONE - share) * debt
+        elif second == uid:
+            charged += share * debt
+    return charged
 
 
 def _device_verdict(device: DeviceRecord, w: _Window) -> DeviceVerdict:

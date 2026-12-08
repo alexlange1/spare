@@ -169,11 +169,11 @@ def test_debts_are_usage_pay_the_refunds_could_have_earned() -> None:
     """Refunds charged to a miner in the window are a debt of κ × β × their amount in rao at the window's price; no
     debt without a price or on gateway fraud."""
     card = [PeriodLedger(1, PeriodVerdict.GOOD, (lease_leaf(1, period=1, uid=1, pub=1, amount=1_000_000),))]
-    debts = {1: Fraction(5_000_000, 7), 2: Fraction(0)}
+    debts = {(1, 3): Fraction(5_000_000, 7), (2, 2): Fraction(0)}
     result = run([], {device_pub(1): dev(1)}, card=card, card_burns=[card_burn(1, 800_000)], debts=debts)
     assert result.amounts_uusd == {1: 1_000_000} and result.total_alloc_rao > 0, "refunds never net against revenue"
-    assert result.debts_uusd == {1: Fraction(5_000_000, 7)}
-    assert result.debts_rao == {1: Fraction(19, 25) * Fraction(5_000_000, 7) * RAO / PRICE}  # κβ = 0.95 × 0.8
+    assert result.debts_uusd == {(1, 3): Fraction(5_000_000, 7)}
+    assert result.debts_rao == {(1, 3): Fraction(19, 25) * Fraction(5_000_000, 7) * RAO / PRICE}  # κβ = 0.95 × 0.8
     assert run([], {}, debts=debts, price=None).debts_rao == {}
     assert run([], {}, debts=debts, fraud=True).debts_rao == {}
 

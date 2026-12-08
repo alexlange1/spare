@@ -186,8 +186,8 @@ class ScoringInputs:
             windows ending with the card periods); each charges 1/7 of itself in this window.
         device_ids: ``device_pub → device_id`` of every phone the validator verified within its history, so a refund
             of an old ``device_pub`` finds the phone (refunds follow the phone).
-        hotkey_uids: every registered hotkey's uid at the window-end block (a refund whose phone no scored device
-            holds is charged to its miner hotkey's uid).
+        hotkey_uids: every registered hotkey's uid at the window-end block (a refund is charged to its miner hotkey's
+            uid first).
         demand: demand class → the gateway's distinct-renter stats over the demand window. Prefer one
             window-level stat per class from the latest GOOD header's ``demand_window``; without it, every
             GOOD header's per-period ``demand`` (see :mod:`spare.scoring.demand` and
@@ -249,7 +249,9 @@ class MinerBreakdown:
     availability_frac: Fraction
     weight: float
     burn_scales: Mapping[str, Fraction] = field(default_factory=dict)  # rail -> s of the rails it earned on
-    usage_debt_uusd: Fraction = Fraction(0)  # the refunds charged to it in this window (1/7 of each)
+    # the refunds charged to it in this window (1/7 of each; as the holder of a refunded phone, the share its
+    # earner's weight could not absorb)
+    usage_debt_uusd: Fraction = Fraction(0)
     usage_debt_rao: Fraction = Fraction(0)  # that debt as usage pay, deducted from its weight
 
     def to_miner_score(self) -> MinerScore:
@@ -291,8 +293,8 @@ class ScoringResult:
             miners' ``burn_scales``).
         demand_weights: demand class → demand weight ``dw``.
         notes: human-readable remarks about excluded data, in a deterministic order.
-        unrecovered_refunds: refunds of the debt lookback that nobody can be charged for (no scored device holds
-            their phone and their miner hotkey holds no uid), and ``unrecovered_refunds_uusd`` their amount.
+        unrecovered_refunds: refunds of the debt lookback that nobody can be charged for (their miner hotkey holds
+            no uid and no scored device holds their phone), and ``unrecovered_refunds_uusd`` their amount.
     """
 
     weights: Mapping[int, float] | None

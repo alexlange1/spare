@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 from spare.protocol.ledger import DemandStat, Rail
 from spare.protocol.status import PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
+    ELIGIBILITY_FLOOR,
     CardBurn,
     DeviceRecord,
     HiddenJobResult,
@@ -23,7 +24,24 @@ from spare.scoring import (
 )
 from spare.scoring.usage import counted_rails
 
-from .builders import CUR, ECON, RAO, device_id, hotkey, lease_id, lease_leaf, probes, record, scoring_inputs, shuffled
+from .builders import (
+    CUR,
+    ECON,
+    HOUR_MS,
+    RAO,
+    admitted,
+    device_id,
+    device_pub,
+    hotkey,
+    jobs,
+    lease_id,
+    lease_leaf,
+    probes,
+    record,
+    refund,
+    scoring_inputs,
+    shuffled,
+)
 
 PROPS = settings(max_examples=250, deadline=None)
 
@@ -120,13 +138,14 @@ def test_input_order_never_changes_the_result(inputs: ScoringInputs, data: st.Da
 @given(scoring_inputs(), st.data())
 def test_bad_periods_zero_only_themselves(inputs: ScoringInputs, data: st.DataObject) -> None:
     """Making one period BAD is exactly the same as that period being GOOD but empty: its own leaves and
-    claims vanish and every other period still counts."""
+    claims vanish and every other period still counts (the card periods are the window's here)."""
     index = data.draw(st.integers(0, len(inputs.periods) - 1))
     target = inputs.periods[index]
     verdict = data.draw(st.sampled_from([v for v in PeriodVerdict if v is not PeriodVerdict.GOOD]))
 
     def with_period(p: PeriodLedger) -> ScoringInputs:
-        return replace(inputs, periods=tuple(p if i == index else q for i, q in enumerate(inputs.periods)))
+        periods = tuple(p if i == index else q for i, q in enumerate(inputs.periods))
+        return replace(inputs, periods=periods, card_periods=periods)
 
     bad = score(with_period(replace(target, verdict=verdict)))
     empty = score(with_period(PeriodLedger(target.period, PeriodVerdict.GOOD)))
@@ -158,6 +177,40 @@ def test_one_renters_demand_spam_cannot_move_weights(inputs: ScoringInputs, acti
         after = score(replace(inputs, demand={**inputs.demand, cls: spam}))
         assert after.demand_weights[cls] == 1
         assert economic_view(after) == economic_view(before)
+
+
+# --- refund debts and moved phones ------------------------------------------------------------------------
+
+
+@PROPS
+@given(fleet=st.integers(1, 8), others=st.integers(1, 4), chargeback=st.integers(1, 5_000_000_000),
+       emission=st.integers(10**8, 10**12), price=st.integers(10_000_000, 2_000_000_000))
+def test_moving_a_phone_never_lowers_the_debt_repaid(fleet: int, others: int, chargeback: int, emission: int,
+                                                     price: int) -> None:
+    """R4 E1: F (uid 2) runs ``fleet`` phones and one of them is charged back. Whether that phone stays on F or is
+    re-enrolled on a fresh hotkey F2 (uid 3, same device_id), F and F2 together lose at least as much weight to the
+    debt (up to the eligibility floor a second hotkey keeps): moving the phone sheds nothing."""
+    back = refund(7, period=1, uid=2, pub=20, amount=-chargeback)
+    honest = [(100 + i, 10 + i, 100 + i) for i in range(others)]  # (device_pub, uid, device_id) by number
+    stay = [(20 + i, 2, 20 + i) for i in range(fleet)]
+    move = [(40, 3, 20), *stay[1:]]
+    hidden = tuple(job for _, _, dev in (*honest, *stay) for job in jobs(dev, [True]))
+
+    def lost(mine: list[tuple[int, int, int]]) -> float:
+        phones = (*honest, *mine)
+        period = PeriodLedger(1, PeriodVerdict.GOOD, (), {}, HOUR_MS, tuple(admitted(pub) for pub, _, _ in phones))
+        clean = ScoringInputs(
+            economics=ECON, dev_network=False, current_attest_period=CUR, miner_emission_rao=emission,
+            tao_usd_uusd=price, devices=tuple(record(pub, uid=uid, dev_id=dev) for pub, uid, dev in phones),
+            hidden_jobs=hidden, periods=(period,), card_periods=(period,),
+            probes=tuple(x for pub, _, _ in phones for x in probes(pub, [ProbeOutcome.OK], period=1)),
+            device_ids={device_pub(20): device_id(20)},
+            hotkey_uids={hotkey(uid): uid for uid in (2, 3, *(uid for _, uid, _ in honest))})
+        before, after = score(clean).weights, score(replace(clean, refunds=(back,))).weights
+        assert before is not None and after is not None
+        return sum(before.get(uid, 0.0) - after.get(uid, 0.0) for uid in (2, 3))
+
+    assert lost(move) >= lost(stay) - 3 * float(ELIGIBILITY_FLOOR)
 
 
 # --- the fabricate-and-burn coalition end to end -----------------------------------------------------------

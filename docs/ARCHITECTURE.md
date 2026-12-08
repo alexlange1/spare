@@ -283,7 +283,9 @@ intent, never more than it credited. Lease charges are attributed to the account
 out (oldest payment first; a charge nothing covers is paid by the next payment), derived from the append-only
 balance entries. A refund or dispute takes its payment's unspent money first (reserved money included), then
 adjusts only the leases that payment paid for, newest first, each by at most the part the payment paid, as
-negative adjustment leaves in the open period. A dispute freezes the account. When a card lease of a frozen
+negative adjustment leaves in the open period. What a payment's refunds took from each lease is recorded
+(`card_refund_leases`), so a payment refunded in several steps still takes each lease its part once. A dispute
+freezes the account. When a card lease of a frozen
 account ends, the part of its charge that no undisputed payment covers (what the card balance no longer covers
 when it closes) is taken back as an adjustment leaf on that lease in the lease leaf's own period (`ref_period` =
 `period`), never more than its amount.
@@ -301,9 +303,11 @@ Gamma: an account has at most 5 open link challenges and 5 linked hotkeys
 Availability: every ledger tick credits `min(now − last tick, 2 tick intervals)` to the period's `up_ms`
 (downtime is never credited) and the same admitted time to every phone admitted at that tick (verified,
 connected and proven alive, idle or leased); the counts are persisted. Each phone also counts the leases that
-ended on it in the period that failed or billed at least one receipt interval (a free lease released at once
-counts nowhere), and the failures among them: `provisioning_failed`, `host_error` and `device_lost`. A phone with
-neither admitted time nor leases has no entry.
+ended on it in the period: every failure (`failures`: `provisioning_failed`, `host_error`, `device_lost`), and of
+the other leases only those that billed at least one receipt interval and were allocated by filter, once per
+renter (a free lease released at once, a lease on a phone its renter named, hidden jobs included, and a renter's
+further leases on the phone count nowhere, so no one rents a phone's failures away). A phone with neither
+admitted time nor leases has no entry.
 
 Reconnects (hub): see `protocol/hub.py`. Nothing reaches a host before its `Welcome`. A socket replaced or
 closed while its `Hello` is announced binds nothing more and is not reconciled. The gateway pings every
@@ -324,8 +328,9 @@ Shutdowns never cost a miner: the gateway marks itself stopping before the serve
 on provisioning leases (their socket closed, their timeout, a `LeaseStart` that cannot be sent) end
 `GATEWAY_SHUTDOWN`, which is not a failure. Provisioning leases found at a restart, and active leases recovered
 at a restart whose host does not come back within the grace (counted from the gateway's last heartbeat), end
-`GATEWAY_SHUTDOWN` too, never `DEVICE_LOST`; a host that comes back without the lease still ends it
-`DEVICE_LOST`. A shutdown is never inferred from a WebSocket close code (a host can send any).
+`GATEWAY_SHUTDOWN` too, never `DEVICE_LOST`, and so does such a lease when its host comes back without it
+(a lease the host drops while the gateway runs ends `DEVICE_LOST`). A shutdown is never inferred from a WebSocket
+close code (a host can send any).
 
 Relay: each validator gets one nonce in flight and 4 per probe interval per phone, else `RATE_LIMITED`.
 `POST /v1/relay/nonce` answers `DEVICE_LOST` (410) only when the host is not connected, `DEVICE_REFUSED` (502)
@@ -346,7 +351,8 @@ that revenue would leave the card window before the next run's burn counts (`sin
 when the minimum is burned instead. Burns are sent by their own loop, each persisted as pending with the head
 block and the buyback coldkey's nonce before it is submitted. Only a failure in an included block, or a refusal
 proving non-inclusion (`ShieldInnerExpired`, `AncientBirthBlock`, `BadProof`, `Payment`), owes a burn again,
-with its periods; every other failure is an unknown outcome. An unknown outcome is searched in the finalized
+with its periods, together with the miner's later burns still queued (they fail too), so its next burn covers
+one unbroken range; every other failure is an unknown outcome. An unknown outcome is searched in the finalized
 blocks of its 128-block era and resubmitted only after that era passes without it. On pruned blocks the nonce
 decides: advanced by every nonce one burn uses (`ChainAdapter.stake_burn_nonces`: two when MEV-shielded, the
 carrier and the burn) means included, never resent, alerted as `unlocated`; a shielded burn's carrier alone is
@@ -443,8 +449,9 @@ excluded like them, and nobody is blamed. It is judged again once the range is r
    only those that passed or failed count (aborted ones never do; "Hidden jobs" below). `real_total` and
    `real_ok` (= leases − failures) come from the available entries of the window's GOOD periods (§7
    Availability: failures are the ends with `provisioning_failed`, `host_error` or `device_lost`, and leases
-   count only failures and leases that billed at least one receipt interval). No real leases gives
-   `r_real = 1`: successful real leases never lift `r` above `r_hidden`, failed ones lower it.
+   count the failures plus, once per renter, phone and period, a lease by filter that billed at least one receipt
+   interval). No real leases gives `r_real = 1`: successful real leases never lift `r` above `r_hidden`, failed
+   ones lower it.
 3. **Usage score:** leaves from GOOD periods only (card lease leaves from the card periods, every other rail's
    from the window), for eligible devices with `r ≥ gate (0.9)` and at least `min_passes_for_usage` (1) passed
    hidden job: `S_m = Σ amount × dw(class)`. Refunds are not part of `S`; they are debts (§10.8).
@@ -486,11 +493,14 @@ excluded like them, and nobody is blamed. It is judged again once the range is r
    `(1 − u_eff)` evenly over eligible devices; if nothing is eligible, set no weights. Usage is never
    normalized up. Debts: each checked card refund of the debt lookback (the 7 windows of periods ending with the
    card periods) charges `κ × β × |amount| / 7` per window at TAO/USD, never netted against revenue. It goes to
-   the uid that holds its phone now (the scored device with the refunded lease's `device_id`: the device that
-   counts first, then the most recently verified), else to its miner hotkey's uid, else it is unrecovered and
-   counted in `ValidatorStatus`. The debt divided by `E` is taken from the debtor's usage weight first, then from
-   its availability weight, and goes to the availability weight of the miners without debt. A window's debt
-   beyond the miner's weight is forgiven; there is no debt without a price or on gateway fraud.
+   the uid of the hotkey that earned the lease while that hotkey is registered; what that uid's weight cannot
+   absorb passes to the uid that holds the phone now (the scored device with the refunded lease's `device_id`:
+   the device that counts first, then the most recently verified). Without a registered earner the holder is
+   charged alone; with neither the refund is unrecovered and counted in `ValidatorStatus`. The debt divided by
+   `E` is taken from a debtor's usage weight first, then from its availability weight (a uid pays what it is
+   charged first before anything passed on to it), and goes to the availability weight of the miners no debt
+   names. What neither weight absorbs in a window is forgiven; there is no debt without a price or on gateway
+   fraud.
 9. **Demand weight:** from `DemandStat` (distinct renters, requests by filter only, §4):
    `dw = 1 + (dw_max − 1) × unmet/(served + unmet)` per class over the demand window, `dw = 1` if fewer than
    `demand_min_renters` (3) distinct renters, `dw_max = 1.5`.
@@ -498,7 +508,8 @@ excluded like them, and nobody is blamed. It is judged again once the range is r
 Properties (Hypothesis): weights sum to 1 or no weights; Σ usage allocation ≤ min(verified burn, u_max·E);
 any coalition's usage reward ≤ κ × its verified burn < its burn (on card the burns naming its hotkeys, per burn
 whatever ranges the listings name, so a coalition without its own burn gets nothing on card; on pooled rails the
-pooled burn); `r ≤ r_hidden`, and a failed real lease never raises `r`; dedupe deterministic under permutation;
+pooled burn); `r ≤ r_hidden`, and a failed real lease never raises `r`; moving a phone to another hotkey never
+lowers the refund debt repaid; dedupe deterministic under permutation;
 bad periods zero only themselves; same inputs → identical weights.
 
 ### Hidden jobs
@@ -622,7 +633,7 @@ scripts/               bootstrap, local stack, demo renter
 
 Idempotent upserts on natural keys; scores are recomputed from tables, never accumulated in counters.
 
-- **Gateway (schema 4):** accounts, api_keys (hash), balance_entries (append-only: credit, charge, refund; card
+- **Gateway (schema 5):** accounts, api_keys (hash), balance_entries (append-only: credit, charge, refund; card
   refunds derive which payment paid for which lease from them),
   topups, reservations, leases (stop time and `stop_reason` persisted when the ending starts; indexes on
   `started_ms` and on `(ended_ms, billed_ms)` for the public stats, created on every open), receipts
@@ -632,11 +643,13 @@ Idempotent upserts on natural keys; scores are recomputed from tables, never acc
   `((run, hotkey) → first_period, amounts, status queued|pending|done|failed, submit_block, nonce, block,
   index)` (a done burn returns to pending when its finalized block does not hold it; meta `buyback_final_block`
   is the last block re-checked), buyback_owed `(hotkey → amount, since_period)`, card_refunds, card_disputes,
-  demand_events, gamma_links (meta `gamma_spent_units_cum`: the running sum of the linked hotkeys' spends, so a
-  poll reads only the spenders' links), stripe_events, device_keepers.
+  card_refund_leases `((payment_intent, lease_id) → taken)`, demand_events, gamma_links (meta
+  `gamma_spent_units_cum`: the running sum of the linked hotkeys' spends, so a poll reads only the spenders'
+  links), stripe_events, device_keepers.
   Startup: end leases past the reconnect grace (`GATEWAY_SHUTDOWN`), finish endings with a persisted stop
   reason, end provisioning leases `GATEWAY_SHUTDOWN`, close every ended period in order and commit the newest;
-  the buyback loop reconciles pending burns. Schemas 1 to 3 are migrated only without a closed period.
+  the buyback loop reconciles pending burns. Schemas 1 to 3 are migrated only without a closed period; schema 4
+  moves on as it is (5 adds a table).
 - **Validator (schema 6):** chain cursor, commitments `(period → hash, block, ts)`, device_set_commitments,
   buyback events `(block, idx)`, devices `(device_pub, miner_hotkey)` from proven announcements only (pruned
   after 3 attestation periods without a refresh), bundles (the work queue, pruned after 4 attestation periods),

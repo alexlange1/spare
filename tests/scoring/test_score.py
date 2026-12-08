@@ -11,10 +11,13 @@ from spare.protocol.ledger import DemandStat, Rail
 from spare.protocol.status import MinerScore, PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
     DEBT_LOOKBACK_WINDOWS,
+    DeviceRecord,
     DeviceSetCommit,
     HiddenJobResult,
+    MinerBreakdown,
     PeriodLedger,
     RailBurn,
+    Refund,
     ScoringInputError,
     ScoringInputs,
     score,
@@ -333,8 +336,9 @@ def test_a_refunded_miner_pays_it_back_from_its_weight() -> None:
 
 def test_a_refund_follows_its_phone_to_another_hotkey() -> None:
     """INC-ECO-6 (lead decision N.1): F earned with stolen cards on its phone, then moved the phone to a fresh hotkey F2
-    (same device_id, new device_pub) before the chargebacks came; F no longer has a scored device. The refund is
-    charged to F2, which holds the phone now: F2's weight falls by the debt and the honest miner gets it."""
+    (same device_id, new device_pub) before the chargebacks came; F no longer has a scored device. F is charged first
+    and has no weight, so all of the refund passes to F2, which holds the phone now: F2's weight falls by the debt
+    and the honest miner gets it."""
     phone = device_id(5)
     honest, f2 = record(1, uid=1), record(3, uid=3, dev_id=5)  # F2 attests the phone as device_pub(3)
     base = refund_window(devices=(honest, f2), hidden_jobs=tuple(jobs(1, [True]) + jobs(5, [True])),
@@ -353,6 +357,53 @@ def test_a_refund_follows_its_phone_to_another_hotkey() -> None:
     assert unplugged.weights == clean.weights and unplugged.unrecovered_refunds == 0
     gone = score(replace(base, refunds=(chargeback,), hotkey_uids={hotkey(1): 1, hotkey(3): 3}))
     assert (gone.unrecovered_refunds, gone.unrecovered_refunds_uusd) == (1, 40_000_000)
+    left = score(replace(base, refunds=(chargeback,), device_ids={device_pub(2): phone},  # F deregistered: F2 alone
+                         hotkey_uids={hotkey(1): 1, hotkey(3): 3}))
+    assert left.weights == moved.weights and left.unrecovered_refunds == 0
+
+
+def test_a_debt_cannot_be_parked_on_a_throwaway_hotkey() -> None:
+    """R4 E1 (amends N.1): F runs 10 phones; the one that served leases paid with stolen cards is charged back $700,
+    a seventh of it per window (0.19 of the window's emission, more than one phone of 11 earns). F re-enrols that
+    phone on a fresh hotkey F2. The debt used to follow the phone alone: F2 repaid at most its one phone's weight, the
+    rest was forgiven, and F even gained weight. F is charged first now and repays all of it, exactly as if the phone
+    had stayed; F2 gets none of what F loses."""
+    emission = RAO  # 1 TAO of miner emission in the window ($400)
+    fleet = tuple(record(p, uid=2) for p in range(20, 30))
+    honest = record(1, uid=1)
+    chargeback = refund(7, period=1, uid=2, pub=20, amount=-700_000_000)
+    period = refund_window().periods[0]
+
+    def window(devices: tuple[DeviceRecord, ...], pubs: list[int]) -> ScoringInputs:
+        hidden = tuple(j for i in (1, *range(20, 30)) for j in jobs(i, [True]))
+        p1 = replace(period, available=tuple(admitted(p) for p in pubs))
+        return refund_window(devices=devices, hidden_jobs=hidden, periods=(p1,), card_periods=(p1,),
+                             probes=tuple(x for p in pubs for x in probes(p, [OK], period=1)),
+                             miner_emission_rao=emission, hotkey_uids={hotkey(1): 1, hotkey(2): 2, hotkey(3): 3})
+
+    def lost(inputs: ScoringInputs, back: Refund) -> tuple[dict[int, float], dict[int, MinerBreakdown]]:
+        """The weight each uid loses to the chargeback ``back``, and the charged window's rows."""
+        clean, charged = score(inputs), score(replace(inputs, refunds=(back,)))
+        assert clean.weights is not None and charged.weights is not None
+        return ({uid: w - charged.weights[uid] for uid, w in clean.weights.items()},
+                {m.uid: m for m in charged.miners})
+
+    debt = Fraction(700_000_000, 7)
+    debt_share = float(Fraction(19, 25) * debt * RAO / PRICE / emission)
+    stay, _ = lost(window((honest, *fleet), [1, *range(20, 30)]), chargeback)
+    assert stay[2] == pytest.approx(debt_share, rel=1e-9)
+    parked = record(40, uid=3, dev_id=20)  # the same phone as device_pub(40) on F2 (uid 3); the other 9 stay on F
+    moved = replace(window((honest, *fleet[1:], parked), [1, *range(21, 30), 40]),
+                    device_ids={device_pub(20): device_id(20)})
+    move, rows = lost(moved, chargeback)
+    assert move[2] == pytest.approx(debt_share, rel=1e-9), "F repays all of it"
+    assert move[3] == pytest.approx(0, abs=1e-12) and move[1] == pytest.approx(-debt_share, rel=1e-9)
+    assert (rows[2].usage_debt_uusd, rows[3].usage_debt_uusd) == (debt, 0)
+    # five times the chargeback is more than F's whole weight: the rest passes to the phone on F2
+    move, rows = lost(moved, replace(chargeback, amount_uusd=5 * chargeback.amount_uusd))
+    assert rows[2].weight < 1e-4 and rows[3].weight < 1e-4, "F and F2 keep the eligibility floor only"
+    assert move[2] > stay[2] and move[3] > 0
+    assert rows[2].usage_debt_uusd + rows[3].usage_debt_uusd == 5 * debt and rows[3].usage_debt_uusd > 0
 
 
 def test_a_debt_beyond_one_windows_weight_is_repaid_over_the_lookback() -> None:

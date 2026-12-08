@@ -125,8 +125,9 @@ class MinerScore(WireModel):
                     "(s; card: the burns naming its hotkey for the periods of its card leaves)")
     usage_debt_uusd: int = Field(
         default=0, ge=0, description="the refunds charged to it in the window (each refund of the debt lookback "
-                                     "charges a seventh of itself to whoever holds its phone now), deducted from its "
-                                     "weight")
+                                     "charges a seventh of itself to the hotkey that earned its lease, and what that "
+                                     "hotkey's weight cannot absorb to whoever holds its phone now), deducted from "
+                                     "its weight")
 
 
 class FactoryBatch(WireModel):

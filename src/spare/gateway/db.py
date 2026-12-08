@@ -26,7 +26,7 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -202,6 +202,12 @@ CREATE TABLE IF NOT EXISTS card_disputes (
     payment_intent TEXT NOT NULL,
     amount_uusd INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS card_refund_leases (
+    payment_intent TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    taken_uusd INTEGER NOT NULL,
+    PRIMARY KEY (payment_intent, lease_id)
+);
 CREATE TABLE IF NOT EXISTS demand_events (
     period INTEGER NOT NULL,
     demand_class TEXT NOT NULL,
@@ -267,6 +273,11 @@ DROP TABLE IF EXISTS buyback_owed;
 UPDATE meta SET value = '4' WHERE key = 'schema_version';
 COMMIT;
 """  # noqa: S608
+
+# Schema 4 -> 5: card_refund_leases, what the refunds of a card payment took back from each lease it paid for. The
+# table is new (SCHEMA creates it on every open) and nothing else changes, so a ledger of schema 4 is continued; what
+# refunds took back before the step is not known per payment.
+_MIGRATE_4_TO_5 = "UPDATE meta SET value = '5' WHERE key = 'schema_version'"
 
 
 class DatabaseError(RuntimeError):
@@ -343,7 +354,7 @@ class Database:
                 row = await cur.fetchone()
             if row is None:
                 await conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
-            elif row[0] in ("1", "2", "3"):
+            elif row[0] in ("1", "2", "3", "4"):
                 await _migrate(conn, int(row[0]))
             elif int(row[0]) != SCHEMA_VERSION:
                 raise DatabaseError(f"database schema {row[0]} is not {SCHEMA_VERSION}")
@@ -513,6 +524,19 @@ class Tx:
             "ON CONFLICT(period, device_pub) DO UPDATE SET leases = leases + 1, "
             "failures = failures + excluded.failures", (period, device_pub, int(failed)))
 
+    async def counted_lease(self, device_pub: str, renter_ref: str, alloc: str, *, ended_from_ms: int,
+                            ended_before_ms: int, min_billed_ms: int, failures: Sequence[str],
+                            other_than: str) -> bool:
+        """Whether ``renter_ref`` has a lease on ``device_pub`` other than ``other_than`` that was allocated by
+        ``alloc``, ended in ``[ended_from_ms, ended_before_ms)`` for none of the ``failures`` reasons and billed at
+        least ``min_billed_ms``."""
+        marks = ", ".join("?" for _ in failures)
+        return await self.scalar(
+            "SELECT 1 FROM leases WHERE ended_ms >= ? AND ended_ms < ? AND billed_ms >= ? AND device_pub=? "  # noqa: S608
+            f"AND renter_ref=? AND alloc=? AND lease_id != ? AND end_reason NOT IN ({marks}) LIMIT 1",
+            (ended_from_ms, ended_before_ms, min_billed_ms, device_pub, renter_ref, alloc, other_than,
+             *failures)) is not None
+
     async def up_time(self, period: int) -> int:
         return int(await self.scalar("SELECT up_ms FROM period_uptime WHERE period=?", (period,), 0))
 
@@ -591,20 +615,22 @@ class Tx:
 
 
 async def _migrate(conn: aiosqlite.Connection, version: int) -> None:
-    """Migrate a schema 1, 2 or 3 database. Their period headers cannot be chained to (schema 1 headers have no up_ms,
-    schema 2 headers the old gamma and buyback fields, schema 3 headers list burns without the periods they cover), so
-    only a database without a closed period moves on."""
-    async with conn.execute("SELECT COUNT(*) FROM period_headers") as cur:
-        row = await cur.fetchone()
-    if row is not None and row[0]:
-        raise DatabaseError(f"the database holds ledger periods of schema {version}, whose headers the current "
-                            "ledger cannot chain to: start the gateway on a new state directory "
-                            "(scripts.local_stack --reset)")
-    if version == 1:
-        await conn.executescript(_MIGRATE_1_TO_2)
-    if version <= 2:
-        await conn.executescript(_MIGRATE_2_TO_3)
-    await conn.executescript(_MIGRATE_3_TO_4)
+    """Migrate a schema 1 to 4 database. The period headers of schemas 1 to 3 cannot be chained to (schema 1 headers
+    have no up_ms, schema 2 headers the old gamma and buyback fields, schema 3 headers list burns without the periods
+    they cover), so of those only a database without a closed period moves on."""
+    if version <= 3:
+        async with conn.execute("SELECT COUNT(*) FROM period_headers") as cur:
+            row = await cur.fetchone()
+        if row is not None and row[0]:
+            raise DatabaseError(f"the database holds ledger periods of schema {version}, whose headers the current "
+                                "ledger cannot chain to: start the gateway on a new state directory "
+                                "(scripts.local_stack --reset)")
+        if version == 1:
+            await conn.executescript(_MIGRATE_1_TO_2)
+        if version <= 2:
+            await conn.executescript(_MIGRATE_2_TO_3)
+        await conn.executescript(_MIGRATE_3_TO_4)
+    await conn.execute(_MIGRATE_4_TO_5)
     log.info("gateway database migrated to schema %d", SCHEMA_VERSION, extra={"event": "db_migrated"})
 
 
