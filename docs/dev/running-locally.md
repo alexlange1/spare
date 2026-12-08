@@ -199,6 +199,28 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   `SPARE_VALIDATOR__FACTORY_FANOUT_MAX` phones; `GET /v1/status` lists the batch keys under `factory_batches`.
   Sim phones use RKP-shaped chains, so neither shows in the demo.
 
+## Availability, leases and commitments
+
+* Availability is measured in time. Each period header carries `up_ms` (how long the gateway's ledger ticker ran;
+  a tick credits at most two tick intervals, so downtime is never credited) and `GET /v1/ledger/periods/<p>/available`
+  serves one entry per phone, `device_pub|admitted_ms|leases|failures`: the time the phone was admitted (verified and
+  connected, idle or leased), the leases that ended on it in the period and those that ended `provisioning_failed`
+  or `host_error`. Validators score a phone's admitted share of the up time of the window's GOOD periods, times
+  its probe success while admitted; a gateway outage shrinks both alike and costs miners nothing. Real lease failures
+  lower a phone's reliability next to the hidden jobs.
+* Demand counts requests by filter only: a renter is served once its lease is active, and unmet only when it asked
+  for a model, could pay the reservation and no phone of that model was free.
+* A phone is never rented while a lease on it is unfinished, also right after a gateway restart. A host that
+  reconnects gets `LeaseStop` again for a lease that is being ended and `LeaseExpiry` again for the leases it keeps.
+  A lease ending that fails (a database error) is retried within seconds, and one cut short by a restart is finished
+  after it with the stop time and reason it persisted; a stop is never after the paid expiry.
+* After an outage the gateway commits only the newest closed period; its `prev` chain covers the missed ones
+  (commitment status `covered`, their files' `commit_block` is the covering block). A refused commitment is retried
+  with a doubling delay, after `SpaceLimitExceeded` not before the next tempo.
+* State from before this change: the gateway database moves to schema 2 only if it holds no closed period (its
+  headers have no `up_ms`); otherwise the gateway refuses to start, so use `--reset` (localnet) or a new run directory.
+  A validator store moves to schema 3 and starts its ledger checks over from the gateway's head.
+
 ## Reset
 
 * Fake chain: every `local_stack --network mock` run starts a fresh chain and wipes `<run>/data` and `<run>/logs`.
@@ -225,4 +247,6 @@ untrusted root is refused), identical hidden jobs on both validators, REST and M
 verifiable period files, matching hidden-job leaves, identical weight vectors on both validators (within 1e-6),
 usage and availability for the honest miners, `duplicate`, `untrusted_root` and the reliability gate for the others,
 weights and incentive on chain, a gateway outage that makes exactly the two periods whose deadline passed
-`late_commit`/`missing_commit` with availability within 5 %, and a miner restart that keeps its `device_pub`s.
+`late_commit`/`missing_commit` and costs the miners no availability (each keeps at least 80 % of its admitted share
+over a window covering the outage; only the hosts' reconnection counts), and a miner restart that keeps its
+`device_pub`s.

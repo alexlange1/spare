@@ -78,12 +78,14 @@ Validators score miners with one public, deterministic function and set weights 
 - **Proof.** A phone is eligible with a verified proof for the current or previous attestation period. Between
   proofs, validators send random challenges that the phone signs with its hardware key.
 - **Reliability.** Validators rent your phones like customers, with hidden test jobs that look exactly like
-  paid work. Reliability is `(passed + 9) / (total + 10)` per phone. Below 90% a phone earns no usage rewards.
+  paid work. Reliability is `(passed + 9) / (total + 10)` per phone, over hidden jobs and real rentals (a rental
+  your phone fails to start or ends with a host error counts as failed). Below 90% a phone earns no usage rewards.
 - **Usage.** Paid minutes × demand weight, from ledger periods the gateway committed on time. Demand weight
   pays more for models renters ask for but cannot get. Usage rewards are capped by the buybacks the paid
   minutes funded, so renting your own phones always loses money.
-- **Standby.** Emission that usage does not use goes to verified phones that stay online, weighted by uptime
-  and reliability. A phone earns half of this until it passes its first hidden test.
+- **Standby.** Emission that usage does not use goes to verified phones that stay online: the share of the time
+  each phone was online and answering challenges, weighted by reliability. A phone earns half of this until it
+  passes its first hidden test.
 
 ## Keep phones healthy
 
