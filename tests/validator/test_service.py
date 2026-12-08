@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from spare.attestation.simca import SimCA
 from spare.chain.fake import FakeChain
@@ -17,7 +17,7 @@ from spare.config import FINNEY_GENESIS, TESTNET_GENESIS, Network, Settings, Val
 from spare.validator import loops
 from spare.validator.hidden_jobs import HiddenJobRunner
 from spare.validator.main import parse_args, run_validator, sim_root_from_args
-from spare.validator.service import ServiceOptions, ValidatorStartupError
+from spare.validator.service import ServiceOptions, ValidatorService, ValidatorStartupError
 from spare.validator.status_api import parse_listen
 from spare.validator.store import ProbeRow, ValidatorStore, VerdictRow
 
@@ -65,6 +65,35 @@ async def test_sim_root_pin_and_check_page_come_from_the_settings(world: World, 
     unpinned = world.settings.model_copy(update={"sim_root_spki_sha256": None})
     with pytest.raises(ValidatorStartupError, match="SPKI"):
         await validator_service(replace(world, settings=unpinned), tmp_path / "u").start()
+
+
+async def test_metrics_are_loopback_only_or_need_the_configured_token(world: World, tmp_path: Path) -> None:
+    """G.1: /metrics answers loopback clients only, or with ``ValidatorConfig.metrics_token``
+    (SPARE_VALIDATOR__METRICS_TOKEN) every client that sends it."""
+
+    async def get(svc: ValidatorService, path: str, client: str, token: str | None = None) -> int:
+        transport = httpx.ASGITransport(app=svc.app, client=(client, 4000))
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        async with httpx.AsyncClient(transport=transport, base_url="http://validator") as http:
+            return (await http.get(path, headers=headers)).status_code
+
+    svc = validator_service(world, tmp_path / "open")
+    await svc.start()
+    try:
+        assert await get(svc, "/metrics", "127.0.0.1") == 200
+        assert await get(svc, "/metrics", "203.0.113.9") == 403
+    finally:
+        await svc.close()
+    tokened = world.settings.validator.model_copy(update={"metrics_token": SecretStr("validator-metrics")})
+    svc = validator_service(replace(world, settings=world.settings.model_copy(update={"validator": tokened})),
+                            tmp_path / "v")
+    await svc.start()
+    try:
+        for client in ("127.0.0.1", "203.0.113.9"):
+            assert await get(svc, "/metrics", client) == 401
+            assert await get(svc, "/metrics", client, "validator-metrics") == 200
+    finally:
+        await svc.close()
 
 
 async def test_run_loop_serves_advertises_and_stops_cleanly(world: World, tmp_path: Path) -> None:

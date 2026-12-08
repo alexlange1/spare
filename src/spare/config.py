@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .protocol.devices import ScreenInfo, SecurityLevel
@@ -250,6 +250,8 @@ DEFAULT_RKP_REQUIRED_MODELS = (
 )
 
 _ORIGIN_RE = re.compile(r"^https?://[^/?#\s]+$")
+_METRICS_HELP = ("bearer token for GET /metrics, required from every client when set; unset, /metrics answers "
+                 "loopback clients only")
 
 
 class GatewayConfig(BaseModel):
@@ -273,6 +275,7 @@ class GatewayConfig(BaseModel):
     allowed_origins: list[str] = Field(
         default_factory=list, description="extra browser Origins allowed on the live-stream WebSocket, e.g. "
                                           "http://localhost:3400 (the origin of public_url is always allowed)")
+    metrics_token: SecretStr | None = Field(default=None, description=_METRICS_HELP)
 
     @field_validator("allowed_origins")
     @classmethod
@@ -306,6 +309,7 @@ class MinerConfig(BaseModel):
         default=True, description="also send attestation bundles, whose serial chains carry the phones' serial "
                                   "numbers, on plaintext ws:// probe links and the public HTTP endpoint; false: "
                                   "only on wss:// links (validators then get them from the gateway relay)")
+    metrics_token: SecretStr | None = Field(default=None, description=_METRICS_HELP)
 
 
 class ValidatorConfig(BaseModel):
@@ -320,6 +324,7 @@ class ValidatorConfig(BaseModel):
     factory_fanout_max: int = Field(
         default=16, ge=1, description="device_ids one factory batch key may back under one hotkey before the "
                                       "devices get the factory_fanout shadow reason")
+    metrics_token: SecretStr | None = Field(default=None, description=_METRICS_HELP)
 
     @property
     def effective_challenge_base_url(self) -> str:

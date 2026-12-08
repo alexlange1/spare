@@ -162,7 +162,8 @@ class ValidatorService:
                                    buyback_coldkey=self._buyback_coldkey,
                                    gateway_reachable=lambda: self.ledger.gateway_reachable)
         self.app: FastAPI = create_app(self.hub, self_hotkey=self.hotkey, allowed=self.metagraph.is_registered,
-                                       status=self.status, ready=self.ready, nonce_store=InMemoryNonceStore())
+                                       status=self.status, ready=self.ready, nonce_store=InMemoryNonceStore(),
+                                       metrics_token=settings.validator.metrics_token)
 
     def _backfill_blocks(self, block_s: float) -> int:
         """Blocks to scan back on a first start: the scoring window plus two attestation periods."""
