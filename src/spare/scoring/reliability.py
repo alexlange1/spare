@@ -1,11 +1,15 @@
 """Reliability per phone from this validator's hidden jobs and the gateway's real leases (docs/ARCHITECTURE.md
 §10.2-3).
 
-``r = (hidden_passed + real_ok + a) / (hidden_total + real_total + a + b)`` with the Beta prior ``a = 9, b = 1``,
-keyed by ``device_id`` so a phone's record follows it across hotkeys. ``real_total`` counts the leases that ended
-on the phone in the window's GOOD periods (the available sets' ``leases``) and ``real_ok`` those that did not end
-``provisioning_failed`` or ``host_error`` (``leases - failures``), so failing ordinary renters costs reliability
-too. Usage pay needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
+Hidden jobs are authoritative and real leases may only lower reliability (lead decision J.1):
+``r = min(r_hidden, r_real)`` with ``r_hidden = (hidden_passed + a) / (hidden_total + a + b)`` (the Beta prior
+``a = 9, b = 1``) and ``r_real = (real_ok + a + b) / (real_total + a + b)``, which is 1 without real leases and below
+1 with every failed one. Successful real leases therefore never lift ``r`` above the hidden-job estimate, so renting
+one's own phone (a lease released at once costs about nothing) cannot drown failed hidden jobs; failing ordinary
+renters still costs reliability. ``real_total`` counts the leases on the phone in the window's GOOD periods (the
+available sets' ``leases``) and ``real_ok`` those that did not end ``provisioning_failed`` or ``host_error``
+(``leases - failures``). Everything is keyed by ``device_id``, so a phone's record follows it across hotkeys. Usage
+pay needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from ..config import Economics
-from .exact import to_fraction
+from .exact import ZERO, to_fraction
 from .inputs import HiddenJobResult
 
 
@@ -40,8 +44,9 @@ def reliability_score(passed: int, total: int, prior_a: Fraction, prior_b: Fract
 
 def _reliability(passed: int, total: int, real_ok: int, real_total: int, economics: Economics) -> Reliability:
     a, b = to_fraction(economics.reliability_prior_a), to_fraction(economics.reliability_prior_b)
-    return Reliability(passed, total, reliability_score(passed + real_ok, total + real_total, a, b), real_ok,
-                       real_total)
+    r_hidden = reliability_score(passed, total, a, b)
+    r_real = reliability_score(real_ok, real_total, a + b, ZERO)  # 1 without real leases, lower with each failure
+    return Reliability(passed, total, min(r_hidden, r_real), real_ok, real_total)
 
 
 def prior_reliability(economics: Economics) -> Reliability:

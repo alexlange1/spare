@@ -143,9 +143,9 @@ def test_real_lease_failures_lower_availability_and_close_the_gate() -> None:
                                                                admitted(2, leases=10)))]
     probe_list = probes(1, [OK], period=0) + probes(2, [OK], period=0)
     rows = {m.uid: m for m in score(_two_miners(periods, probe_list)).miners}
-    assert rows[1].reliability == Fraction(1 + 5 + 9, 1 + 10 + 10) and rows[1].gated
-    assert rows[2].reliability == Fraction(1 + 10 + 9, 1 + 10 + 10) and not rows[2].gated
-    assert rows[1].availability_score == Fraction(5, 7) and rows[2].availability_score == Fraction(20, 21)
+    assert rows[1].reliability == Fraction(5 + 10, 10 + 10) and rows[1].gated  # r_real below r_hidden = 10/11
+    assert rows[2].reliability == Fraction(1 + 9, 1 + 10) and not rows[2].gated  # 10 served leases add nothing
+    assert rows[1].availability_score == Fraction(3, 4) and rows[2].availability_score == Fraction(10, 11)
     assert (rows[1].tests_passed, rows[1].tests_total) == (1, 1), "the status row still shows the hidden jobs"
 
 

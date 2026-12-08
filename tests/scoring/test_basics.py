@@ -93,21 +93,54 @@ def test_pooled_reliability() -> None:
     with_real = reliability_by_device_id(jobs(1, [True]), ECON, {device_id(1): (3, 4), device_id(2): (0, 1)})
     pooled = pooled_reliability(with_real.values(), ECON)
     assert (pooled.passed, pooled.total, pooled.real_ok, pooled.real_total) == (1, 1, 3, 5)
-    assert pooled.r == Fraction(1 + 3 + 9, 1 + 5 + 10)
+    assert pooled.r == min(Fraction(1 + 9, 1 + 10), Fraction(3 + 10, 5 + 10)) == Fraction(13, 15)
 
 
-def test_real_leases_count_for_reliability() -> None:
+def test_real_lease_failures_lower_reliability() -> None:
     """ECO-4: failing ordinary renters costs reliability. One passed hidden job alone gives r = 10/11; with 10 real
-    leases of which 5 failed r = (1 + 5 + 9) / (1 + 10 + 10) = 5/7, and the usage gate closes."""
+    leases of which 5 failed r_real = (5 + 10) / (10 + 10) = 3/4 is the lower one, and the usage gate closes."""
     hidden_only = reliability_by_device_id(jobs(1, [True]), ECON)[device_id(1)]
     assert hidden_only.r == Fraction(10, 11) and usage_gate_open(hidden_only, ECON)
     failing = reliability_by_device_id(jobs(1, [True]), ECON, {device_id(1): (5, 10)})[device_id(1)]
     assert (failing.passed, failing.total, failing.real_ok, failing.real_total) == (1, 1, 5, 10)
-    assert failing.r == Fraction(5, 7) and not usage_gate_open(failing, ECON)
-    serving = reliability_by_device_id(jobs(1, [True, False]), ECON, {device_id(1): (20, 20)})[device_id(1)]
-    assert serving.r == Fraction(1 + 20 + 9, 2 + 20 + 10) and usage_gate_open(serving, ECON)
+    assert failing.r == Fraction(3, 4) and not usage_gate_open(failing, ECON)
     only_real = reliability_by_device_id([], ECON, {device_id(2): (4, 4)})[device_id(2)]
-    assert only_real.r == Fraction(13, 14) and not usage_gate_open(only_real, ECON), "a passed hidden job is needed"
+    assert only_real.r == Fraction(9, 10) and not usage_gate_open(only_real, ECON), "a passed hidden job is needed"
+
+
+def test_successful_real_leases_never_lift_reliability() -> None:
+    """ECO2-2 / PROT2-1 (lead decision J.1): a lease released right away costs its renter about nothing, so a miner can
+    rent its own phone at will. Such leases never lift r above the hidden-job estimate: a phone that passed 1 of 7
+    hidden jobs stays at r = 10/17 and gated however many it adds, and one serving well (20 of 20) but failing a
+    hidden job stays at the hidden-job estimate 5/6."""
+    for leases in (0, 480, 10**6):
+        rel = reliability_by_device_id(jobs(1, [True] + [False] * 6), ECON, {device_id(1): (leases, leases)})
+        assert rel[device_id(1)].r == Fraction(1 + 9, 7 + 10) and not usage_gate_open(rel[device_id(1)], ECON)
+    serving = reliability_by_device_id(jobs(1, [True, False]), ECON, {device_id(1): (20, 20)})[device_id(1)]
+    assert serving.r == Fraction(1 + 9, 2 + 10) and not usage_gate_open(serving, ECON)
+    perfect = reliability_by_device_id(jobs(1, [True] * 7), ECON, {device_id(1): (7, 10)})[device_id(1)]
+    assert perfect.r == Fraction(7 + 10, 10 + 10), "3 failed real leases out of 10: r_real is the lower one"
+    one_failure = reliability_by_device_id(jobs(1, [True] * 7), ECON, {device_id(1): (0, 1)})[device_id(1)]
+    assert one_failure.r == Fraction(10, 11) < Fraction(16, 17), "a single failed real lease lowers r"
+
+
+@given(st.integers(0, 50), st.integers(0, 50), st.integers(0, 200), st.integers(0, 200), st.integers(1, 10**6))
+def test_real_leases_never_lift_reliability_above_hidden_jobs(passed: int, failed: int, real_ok: int,
+                                                              real_failed: int, extra_ok: int) -> None:
+    """J.1 property: successful real leases never lift r above the hidden-job estimate (so a phone without failed real
+    leases keeps exactly that estimate however many it adds), and a failed real lease never raises r. Successful ones
+    may only win back what failed ones took (r_real = (ok + a + b) / (total + a + b) rises with ok), never more."""
+    hidden = jobs(1, [True] * passed + [False] * failed)
+    r_hidden = reliability_for(device_id(1), reliability_by_device_id(hidden, ECON), ECON).r
+
+    def r(ok: int, failures: int) -> Fraction:
+        table = reliability_by_device_id(hidden, ECON, {device_id(1): (ok, ok + failures)})
+        return reliability_for(device_id(1), table, ECON).r
+
+    assert r(real_ok, real_failed) <= r_hidden
+    assert r(real_ok + extra_ok, real_failed) <= r_hidden
+    assert r(real_ok + extra_ok, 0) == r_hidden
+    assert r(real_ok, real_failed + 1) <= r(real_ok, real_failed)
 
 
 def test_reliability_score_rejects_bad_counts() -> None:
