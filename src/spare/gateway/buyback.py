@@ -15,7 +15,8 @@ located burn is listed, with its hotkey and its periods, in the header of the pe
 Burns are sent one at a time by a supervised loop (:meth:`BuybackService.run`), never from the ledger's close hook.
 Nothing burns twice: before it is submitted, a burn is persisted as ``pending`` with the head block and the buyback
 coldkey's account nonce. Only a refusal that proves nothing burned (a failure in an included block, or one of
-:data:`NOT_INCLUDED`) owes the amount again. When a submission's outcome is unknown
+:data:`NOT_INCLUDED`) owes the amount again, with the periods it covered; the miner's later burns that are still
+queued are owed again with it, so its next burn covers one unbroken range. When a submission's outcome is unknown
 (:class:`~spare.chain.adapter.ChainUnavailable`, or any other failure), the loop looks for its ``AddStakeBurn`` in the
 finalized blocks since, within seconds and so well inside the node's state window, and submits it again only once its
 mortal era (``ERA_BLOCKS``) is finalized without it. If those blocks are already pruned, the nonce decides: a nonce
@@ -336,30 +337,28 @@ class BuybackService:
                                           "period": burn["run_last_period"], "miner_hotkey": burn["hotkey"]})
 
     async def _refused(self, burn: dict[str, Any], reason: str) -> None:
-        """A definite refusal: the amount goes back to what the miner is owed, for the next run."""
+        """A definite refusal: the amount goes back to what the miner is owed, for the next run, with the periods the
+        burn covered. The miner's later burns that are still queued fail and are owed again with it: sent on their
+        own they would leave the next burn a range with a hole, or one that overlaps theirs."""
         BUYBACKS.inc(outcome="failed")
         log.error("buyback refused: %s", reason, extra={"event": "buyback_failed", "reason": reason,
                                                          "period": burn["run_last_period"],
                                                          "miner_hotkey": burn["hotkey"]})
+        hotkey, run = burn["hotkey"], burn["run_last_period"]
         async with self._db.transaction() as tx:
-            await tx.execute("UPDATE buyback_burns SET status='failed', updated_ms=? WHERE run_last_period=? "
-                             "AND hotkey=?", (self._clock(), burn["run_last_period"], burn["hotkey"]))
-            owed = await tx.scalar("SELECT amount_uusd FROM buyback_owed WHERE hotkey=?", (burn["hotkey"],), 0)
-            await _set_owed(tx, burn["hotkey"], int(owed) + burn["amount_uusd"])
+            queued = await tx.scalar("SELECT SUM(amount_uusd) FROM buyback_burns WHERE hotkey=? AND status='queued' "
+                                     "AND run_last_period > ?", (hotkey, run), 0)
+            await tx.execute("UPDATE buyback_burns SET status='failed', updated_ms=? WHERE hotkey=? AND "
+                             "(run_last_period=? OR (status='queued' AND run_last_period > ?))",
+                             (self._clock(), hotkey, run, run))
+            owed = await tx.one("SELECT amount_uusd, since_period FROM buyback_owed WHERE hotkey=?", (hotkey,))
+            carried, since = (int(owed[0]), owed[1]) if owed is not None else (0, None)
+            await _set_owed(tx, hotkey, carried + burn["amount_uusd"] + int(queued),
+                            burn["first_period"] if since is None else min(burn["first_period"], int(since)))
 
 
 async def _set_owed(tx: Tx, hotkey: str, amount_uusd: int, since_period: int | None = None) -> None:
-    """Record what ``hotkey`` is owed and the oldest period whose revenue that holds. Without ``since_period`` (an
-    amount owed again after a refused burn) that is the oldest of the period it was owed since and the first periods of
-    its refused burns after its last burn that was not refused."""
-    if amount_uusd <= 0:
-        since_period = None
-    elif since_period is None:
-        since_period = await tx.scalar(
-            "SELECT MIN(p) FROM (SELECT since_period AS p FROM buyback_owed WHERE hotkey=? AND amount_uusd > 0 "
-            "UNION ALL SELECT first_period FROM buyback_burns WHERE hotkey=? AND status='failed' AND run_last_period > "
-            "COALESCE((SELECT MAX(run_last_period) FROM buyback_burns WHERE hotkey=? AND status != 'failed'), -1))",
-            (hotkey, hotkey, hotkey))
+    """Record what ``hotkey`` is owed and the oldest period whose revenue that holds (none when nothing is owed)."""
     await tx.execute("INSERT INTO buyback_owed(hotkey, amount_uusd, since_period) VALUES(?, ?, ?) ON CONFLICT(hotkey) "
                      "DO UPDATE SET amount_uusd=excluded.amount_uusd, since_period=excluded.since_period",
-                     (hotkey, amount_uusd, since_period))
+                     (hotkey, amount_uusd, since_period if amount_uusd > 0 else None))

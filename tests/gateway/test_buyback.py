@@ -429,6 +429,56 @@ async def test_a_refused_burn_is_owed_again(rig: Rig, message: str, in_block: bo
         ("failed", FIRST, last), ("done", FIRST, nxt)]
 
 
+async def test_a_burn_refused_behind_a_queued_one_keeps_its_periods(rig: Rig) -> None:
+    """R4 E4: burn B1 (periods 1000-1001) is refused while the next run's burn B2 (1002-1003) of the same miner is
+    queued. B1's amount used to be owed again without its periods (B2 hid B1's refusal), so the next burn covered
+    only later periods and validators paid the lease of period 1000 nothing. B2 is owed again together with B1 now,
+    and the next run burns both amounts for one range from period 1000 on: both leases are paid in full."""
+    hotkey = rig.miners[0].hotkey_ss58
+    leaves = {FIRST: rig.leaf(1, 0, 10_000_000)}
+    await rig.close([leaves[FIRST]])
+    run1 = await rig.close([])
+    service = rig.service(RefusingChain(rig.chain, message="NotEnoughBalanceToStake", in_block=True))
+    await service.plan(run1)  # B1 is queued; the loop has not sent it yet
+    leaves[FIRST + 2] = rig.leaf(2, 0, 10_000_000)
+    await rig.close([leaves[FIRST + 2]])
+    run2 = await rig.close([])
+    await service.plan(run2)  # B2 is queued behind it
+    await service.step()  # B1 is refused
+    await service.step()
+    assert [(r["status"], r["first_period"], r["run_last_period"]) for r in await rig.rows()] == [
+        ("failed", FIRST, run1), ("failed", FIRST + 2, run2)]
+    assert await rig.burns() == []
+    async with rig.db.read() as tx:
+        assert tuple(await tx.one("SELECT amount_uusd, since_period FROM buyback_owed WHERE hotkey=?",
+                                  (hotkey,))) == (16_000_000, FIRST)
+    await rig.close([])
+    run3 = await rig.close([])
+    await service.plan(run3)
+    await service.step()
+    rows = await rig.rows()
+    assert [(r["status"], r["first_period"], r["run_last_period"], r["amount_uusd"]) for r in rows[2:]] == [
+        ("done", FIRST, run3, 16_000_000)]
+    events = await rig.burns()
+    assert [(e.hotkey, e.amount_rao) for e in events] == [(hotkey, 32_000_000)]
+    # what validators make of it: the one burn covers both leases
+    timing = rig.settings.timing
+    listed = [BuybackRef(block=r["block"], extrinsic_index=r["extrinsic_index"], hotkey=hotkey,
+                         amount_rao=r["amount_rao"], first_period=r["first_period"],
+                         last_period=r["run_last_period"]) for r in rows if r["status"] == "done"]
+    burns = card_burns(
+        listed, {(e.block, e.extrinsic_index): BuybackRow(e.block, e.extrinsic_index, e.kind, e.signer_coldkey,
+                                                          e.hotkey, e.amount_rao) for e in events},
+        first_period=FIRST, last_period=run3, known_from=FIRST, tao_usd=PRICE,
+        span=card_burn_span(timing.buyback_interval_periods, timing.settlement_periods, timing.window_periods),
+        revenue=lambda key, p: leaves[p].amount_uusd if p in leaves and key == hotkey else 0)
+    card = [PeriodLedger(p, PeriodVerdict.GOOD, (leaves[p],) if p in leaves else ()) for p in range(FIRST, run3 + 1)]
+    usage = compute_usage(periods=[], card_periods=card, devices={HEX: UsageDevice(1, hotkey, "pixel-8a")}, dw={},
+                          burns=[], card_burns=burns, debts_uusd={}, economics=rig.settings.economics,
+                          dev_network=False, emission_rao=10**18, tao_usd_uusd=PRICE, gateway_fraud=False)
+    assert usage.alloc_rao[1] * PRICE / RAO_PER_TAO == Fraction(19, 25) * 20_000_000
+
+
 class UnprovenFailureChain(LossyChain):
     """A FakeChain whose next stake burn lands, but whose answer is a failure that proves nothing (the SDK lost track of
     a shielded burn's inner extrinsic after its carrier was included, and no adapter mapped it)."""
