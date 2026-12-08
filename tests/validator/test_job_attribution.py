@@ -22,7 +22,8 @@ from spare.gateway.leases import ACTION_WAIT_MARGIN_S
 from spare.gateway.relay import MIN_NONCE_WAIT_S
 from spare.protocol.common import WireModel
 from spare.protocol.hub import ActionCommand, LeaseStart, SignNonce
-from spare.protocol.leases import ACTION_TIMEOUT_MS, ActionType
+from spare.protocol.leases import ACTION_TIMEOUT_MS, ActionType, EndReason
+from spare.protocol.renter import LeaseClosed
 from spare.protocol.status import ProbeOutcome
 from spare.validator.chainwatch import MetagraphCache
 from spare.validator.check_page import CheckPages, check_page_router
@@ -31,7 +32,7 @@ from spare.validator.hidden_jobs import HiddenJobRunner, HiddenJobSettings, JobT
 from spare.validator.probe_server import ProbeHub
 from spare.validator.probes import Prober, ProbeTarget, relay_wait_s
 from spare.validator.store import HiddenJobRow, JobOutcome, ValidatorStore, VerdictRow
-from tests.gateway.env import Env, phone
+from tests.gateway.env import Env, phone, until
 from tests.gateway.host import TestHost
 
 from .helpers import serve
@@ -181,6 +182,37 @@ async def test_a_gateway_stopped_during_an_action_aborts_the_job(env: Env, valid
     row = await validator.job(host)
     await asyncio.gather(*deploys)
     assert deploys and row.outcome is JobOutcome.ABORTED, row.reason
+
+
+async def test_a_lease_a_gateway_restart_left_open_is_released_once_it_is_back(env: Env, validator: Validator
+                                                                                  ) -> None:
+    """A job the gateway broke off (a deploy during an action) could not release its lease: it then held the phone,
+    and billed the validator, until its expiry (up to 30 minutes; seen on a localnet restart). The runner now releases
+    it again until the gateway answers."""
+    host = await env.add_host(0, [phone(0, seed=36)])
+    await env.admitted(1)
+    handle = host._handle  # noqa: SLF001
+    deploys: list[asyncio.Task[None]] = []
+
+    async def slow(message: WireModel) -> None:
+        if isinstance(message, ActionCommand) and not deploys:
+            deploys.append(asyncio.create_task(env.stop_gateway()))
+            await asyncio.sleep(1.0)
+        await handle(message)
+
+    host._handle = slow  # type: ignore[method-assign]  # noqa: SLF001
+    row = await validator.job(host)
+    await asyncio.gather(*deploys)
+    assert row.outcome is JobOutcome.ABORTED and row.lease_closed is None, row.reason
+    await env.start_gateway()
+    welcome = await host.connect()  # back within the reconnect grace: the gateway keeps the lease
+    assert row.lease_id in welcome.open_leases
+
+    async def released() -> bool:
+        state = await validator.gateway.get_lease(row.lease_id)
+        return isinstance(state, LeaseClosed) and state.lease.end_reason is EndReason.RELEASED
+
+    await until(released, within=10)
 
 
 async def test_a_silent_host_behind_the_relay_fails_the_probe(env: Env, tmp_path: Path) -> None:

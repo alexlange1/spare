@@ -18,7 +18,9 @@ steps come in a random order:
 * one to three taps and swipes at random places.
 
 Then the lease is released and the ``LeaseClosed`` document kept; :mod:`.ledger_check` later compares the job's own
-leaf with the published one byte for byte.
+leaf with the published one byte for byte. A lease a job could not release (the gateway was away) is released again,
+:data:`RELEASE_RETRY_S` doubling to :data:`RELEASE_RETRY_MAX_S`, until the gateway answers or the lease expires, so
+it neither holds the phone nor bills the validator until its expiry.
 
 A failure counts only when the miner is at fault (lead decision E.3): a lease that fails to start or ends
 ``DEVICE_LOST``, ``HOST_ERROR`` or ``PROVISIONING_FAILED``, an action the phone failed or the gateway answered
@@ -83,6 +85,9 @@ HOLD_RECEIPT_INTERVALS = (1, 4)  # a job keeps the phone for this many receipt i
 HOLD_SHARE = 0.5  # ... but at most this share of the lease's minutes
 EXTRA_ACTIONS = (1, 3)  # taps and swipes besides the two checks
 MAX_CONCURRENT_JOBS = 8
+RELEASE_RETRY_S = 1.0  # a lease a job could not release is released again after this, doubling ...
+RELEASE_RETRY_MAX_S = 30.0  # ... up to this, until the gateway answers or the lease expires
+MAX_PENDING_RELEASES = 64  # leases waiting to be released again (each job leaves at most one)
 IDLE_RETRY_S = 60.0  # with no phone to test, look again this soon (not a whole per-device interval later)
 ANSWER_MARGIN_S = 5.0  # waited beyond the gateway's own wait (it answers an action at most 2 s after its deadline)
 CHECK_PAGE_ACTIONS = 4  # the check page must show within this many action timeouts (plus a reconnect grace)
@@ -255,6 +260,7 @@ class HiddenJobRunner:
         self._available_count = 0
         self._clock_ms = clock_ms or wall_clock_ms
         self._testing: set[str] = set()  # device_pubs with a job running
+        self._releasing: set[asyncio.Task[None]] = set()  # leases a job could not release, released again
 
     # ------------------------------------------------------------------ account
 
@@ -343,6 +349,8 @@ class HiddenJobRunner:
             self._pages.close(plan.token)
             if closed is None:
                 closed = await self._close_quietly(lease.lease_id)
+            if closed is None:
+                self._release_later(lease)
         end = closed.lease.end_reason if closed is not None else None
         if outcome is JobOutcome.PASSED and end is not None and end in FAILING_END_REASONS:
             outcome, reason = JobOutcome.FAILED, f"lease ended {end.value}"
@@ -386,6 +394,31 @@ class HiddenJobRunner:
             logger.warning("could not close hidden-job lease: %s", exc, extra={"lease_id": lease_id})
             return None
         return state if isinstance(state, LeaseClosed) else None
+
+    def _release_later(self, lease: Lease) -> None:
+        """Release ``lease`` again until the gateway answers or the lease expires: a job the gateway broke off (a
+        restart, an outage) could not end it, and the lease would hold the phone, and bill this validator, until its
+        expiry (up to :data:`JOB_MINUTES`'s 30 minutes)."""
+        if len(self._releasing) >= MAX_PENDING_RELEASES:
+            return
+        task = asyncio.create_task(self._keep_releasing(lease.lease_id, lease.expires_ms), name="hidden-job-release")
+        self._releasing.add(task)
+        task.add_done_callback(self._releasing.discard)
+
+    async def _keep_releasing(self, lease_id: str, expires_ms: int | None) -> None:
+        delay = RELEASE_RETRY_S
+        while expires_ms is None or self._clock_ms() < expires_ms:
+            await asyncio.sleep(delay)
+            try:
+                await self._gateway.release(lease_id, timeout_s=self._settings.release_wait_s)
+            except GatewayRequestError:
+                return  # the gateway knows the lease and will not release it: nothing left to retry
+            except GatewayError:
+                delay = min(2 * delay, RELEASE_RETRY_MAX_S)
+                continue
+            logger.info("hidden-job lease released once the gateway was back",
+                        extra={"event": "hidden_job_lease_released", "lease_id": lease_id})
+            return
 
     # ------------------------------------------------------------------ the script
 
@@ -516,6 +549,10 @@ class HiddenJobRunner:
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            releasing = list(self._releasing)  # also those the cancelled jobs just left
+            for task in releasing:
+                task.cancel()
+            await asyncio.gather(*releasing, return_exceptions=True)
 
     async def _run_logged(self, target: JobTarget) -> HiddenJobRow | None:
         try:
