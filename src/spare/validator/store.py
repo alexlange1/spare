@@ -748,8 +748,8 @@ class ValidatorStore:
                         "SELECT v.attest_period FROM bundle_verdicts v JOIN bundles b ON b.device_pub = v.device_pub "
                         "AND b.attest_period = v.attest_period AND b.miner_hotkey = v.miner_hotkey "
                         "WHERE v.device_pub = ? AND v.miner_hotkey = ? AND v.attest_period >= ? AND v.ok = 0 "
-                        "AND v.reasons LIKE ? AND b.attempts < ?",
-                        (device_pub, miner_hotkey, min_period, f'%"{reason}"%', max_attempts)) as cursor:
+                        "AND instr(v.reasons, ?) > 0 AND b.attempts < ?",  # reasons: a JSON list of strings
+                        (device_pub, miner_hotkey, min_period, json.dumps(reason), max_attempts)) as cursor:
                     periods = [int(row[0]) for row in await cursor.fetchall()]
                 for period in periods:
                     key = (device_pub, period, miner_hotkey)
