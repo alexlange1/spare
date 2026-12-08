@@ -8,7 +8,8 @@
   Prometheus text format (0.0.4). A metric holds at most :data:`MAX_SERIES` label combinations; samples for
   further ones are added to one series whose label values are all :data:`OVERFLOW_LABEL`.
 * :func:`ops_router`: ``GET /healthz`` (alive), ``GET /readyz`` (a pluggable readiness callback) and
-  ``GET /metrics``.
+  ``GET /metrics``, which answers loopback clients only unless a metrics token is configured; then every client
+  must send it as ``Authorization: Bearer <token>`` (:func:`metrics_refusal`).
 
 Usage::
 
@@ -21,7 +22,9 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import hmac
 import inspect
+import ipaddress
 import json as _json
 import logging
 import math
@@ -32,8 +35,9 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import IO, Any
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from pydantic import SecretStr
 
 log = logging.getLogger(__name__)
 
@@ -339,13 +343,41 @@ async def check_readiness(ready: Readiness | None, timeout_s: float) -> tuple[bo
     return False, {"ready": False, "error": "bad readiness result"}
 
 
+def is_loopback(host: str | None) -> bool:
+    """True for a loopback client address (``127.0.0.0/8``, ``::1``, also IPv4-mapped)."""
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def metrics_refusal(request: Request, token: SecretStr | None) -> JSONResponse | None:
+    """Who may read ``/metrics``: with a (non-empty) ``token`` every client must send ``Authorization: Bearer
+    <token>`` (compared in constant time), else 401; without one only loopback clients may, else 403. Returns the
+    refusal, or None when the request may read the metrics."""
+    secret = token.get_secret_value() if token is not None else ""
+    if secret:
+        scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and hmac.compare_digest(credentials.strip().encode(), secret.encode()):
+            return None
+        return JSONResponse({"error": "unauthorized", "message": "metrics need Authorization: Bearer <token>"},
+                            status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    if is_loopback(request.client.host if request.client else None):
+        return None
+    return JSONResponse({"error": "forbidden", "message": "metrics are served to loopback clients only"},
+                        status_code=403)
+
+
 def ops_router(*, ready: Readiness | None = None, registry: MetricsRegistry | None = None,
-               ready_timeout_s: float = 5.0) -> APIRouter:
+               ready_timeout_s: float = 5.0, metrics_token: SecretStr | None = None) -> APIRouter:
     """``/healthz``, ``/readyz`` and ``/metrics`` for a FastAPI app (``app.include_router(ops_router(...))``).
 
     ``/healthz`` answers 200 while the process serves requests. ``/readyz`` answers 200 when ``ready`` says so
     and 503 otherwise (also when it raises or takes longer than ``ready_timeout_s``). ``/metrics`` renders
-    ``registry`` (default :data:`METRICS`).
+    ``registry`` (default :data:`METRICS`) for the clients :func:`metrics_refusal` lets in (``metrics_token``).
     """
     metrics = registry if registry is not None else METRICS
     router = APIRouter(tags=["ops"])
@@ -360,7 +392,10 @@ def ops_router(*, ready: Readiness | None = None, registry: MetricsRegistry | No
         return JSONResponse(body, status_code=200 if ok else 503)
 
     @router.get("/metrics", include_in_schema=False)
-    async def metrics_text() -> PlainTextResponse:
+    async def metrics_text(request: Request) -> Response:
+        refusal = metrics_refusal(request, metrics_token)
+        if refusal is not None:
+            return refusal
         return PlainTextResponse(metrics.render(), media_type=PROMETHEUS_CONTENT_TYPE)
 
     return router
@@ -381,6 +416,8 @@ __all__ = [
     "TextFormatter",
     "check_readiness",
     "extra_fields",
+    "is_loopback",
+    "metrics_refusal",
     "ops_router",
     "setup_logging",
 ]

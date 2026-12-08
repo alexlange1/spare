@@ -173,7 +173,8 @@ class ValidatorService:
         self.pruner = Pruner(self.store, self.runner, timing)
         self.app: FastAPI = create_app(self.hub, self_hotkey=self.hotkey, allowed=self.metagraph.is_registered,
                                        status=self.status, ready=self.ready, check_pages=self.check_pages,
-                                       nonce_store=InMemoryNonceStore())
+                                       nonce_store=InMemoryNonceStore(),
+                                       metrics_token=settings.validator.metrics_token)
 
     def _backfill_blocks(self, block_s: float) -> int:
         """Blocks to scan back on a first start: the scoring window plus two attestation periods."""

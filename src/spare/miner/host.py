@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pydantic import SecretStr
+
 from ..chain import ChainError
 from ..chain.adapter import ChainAdapter
 from ..chain.keys import KeyBundle
@@ -65,6 +67,7 @@ class HostOptions:
     gateway_hotkey: str | None = None  # None: read it from the gateway's GET /v1/trust
     plaintext_bundles: bool = True  # bundles (serial chains) also on ws:// links and the public HTTP endpoint
     status_listen: str | None = None
+    metrics_token: SecretStr | None = None  # GET /metrics of the status app
     public_listen: str | None = None
     public_url: str | None = None
     static_validators: Mapping[str, str] = field(default_factory=dict)  # hotkey -> ws url or ip:port
@@ -158,7 +161,8 @@ class MinerHost:
     async def _start_servers(self) -> None:
         opts = self.options
         if opts.status_listen:
-            app = create_status_app(status=self.status, ready=self.ready, registry=self.metrics.registry)
+            app = create_status_app(status=self.status, ready=self.ready, registry=self.metrics.registry,
+                                    metrics_token=opts.metrics_token)
             self.status_server = AsgiServer(app, opts.status_listen, name="status")
             await self.status_server.start()
             self._servers.append(self.status_server)

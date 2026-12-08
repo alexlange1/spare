@@ -103,6 +103,7 @@ def host_options(settings: Settings, signer: KeyBundle) -> HostOptions:
         gateway_url=settings.gateway_url, host=HostInfo(country=miner.country, network=miner.network),
         state_dir=settings.state_dir("miner"), gateway_hotkey=settings.owner_hotkey,
         plaintext_bundles=miner.plaintext_bundles, status_listen=miner.status_listen,
+        metrics_token=miner.metrics_token,
         public_listen=miner.public_listen, public_url=miner.public_url, static_validators=dict(miner.validators),
         discover_validators=miner.discover_validators,
     )

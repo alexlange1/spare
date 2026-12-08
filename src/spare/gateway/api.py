@@ -1,7 +1,9 @@
 """Renter REST API (ARCHITECTURE §7): accounts, balance, top-ups, offers, leases, actions, live screen.
 
 Every route except account creation and the Stripe webhook needs ``Authorization: Bearer spk_...``. Errors
-are :class:`~spare.protocol.renter.ErrorBody` with the status from ``ERROR_STATUS``.
+are :class:`~spare.protocol.renter.ErrorBody` with the status from ``ERROR_STATUS``. Sign-ups are rate-limited per
+client address (an IPv6 address by its /64) and in total; top-ups, gamma link requests and view tickets per account
+(``RATE_LIMITED``).
 """
 
 from typing import Annotated
@@ -10,7 +12,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request, WebSocket
 from fastapi import Path as PathParam
 from fastapi.responses import Response
 
-from ..net.ratelimit import TokenBucket
+from ..net.ratelimit import TokenBucket, address_key
 from ..protocol.common import CountryCode, Slug, b64d
 from ..protocol.devices import Offer
 from ..protocol.leases import Action, ActionResult, Lease, LeaseCreate, LeaseExtend
@@ -39,18 +41,21 @@ MAX_WEBHOOK_BYTES = 1024 * 1024  # Stripe events are a few KiB; the app's defaul
 def renter_router(gw: Gateway) -> APIRouter:
     router = APIRouter(prefix="/v1", tags=["renter"])
     AccountDep = Annotated[Account, Depends(gw.auth.dependency)]  # noqa: N806
-    signups = TokenBucket(rate_per_s=0.5, burst=20)
+    signups = TokenBucket(rate_per_s=0.5, burst=20)  # per client address (IPv6 by its /64)
+    new_accounts = TokenBucket(rate_per_s=5, burst=100)  # all sign-ups together
     gamma_links = TokenBucket(rate_per_s=0.2, burst=10)  # per account: challenges and links (a link checks a signature)
+    topups = TokenBucket(rate_per_s=0.1, burst=5)  # per account: a card top-up opens a Stripe Checkout session
+    view_tickets = TokenBucket(rate_per_s=1, burst=10)  # per account
 
-    def gamma_allowed(account: Account) -> None:
-        if not gamma_links.allow(account.account_id):
-            raise ApiError(ErrorCode.RATE_LIMITED, "too many gamma link requests, slow down")
+    def limit(bucket: TokenBucket, key: str, message: str) -> None:
+        if not bucket.allow(key):
+            raise ApiError(ErrorCode.RATE_LIMITED, message)
 
     @router.post("/accounts", response_model=AccountCreated)
     async def create_account(request: Request) -> AccountCreated:
-        client = request.client.host if request.client else "unknown"
-        if not signups.allow(client):
-            raise ApiError(ErrorCode.RATE_LIMITED, "too many new accounts from this address")
+        limit(signups, address_key(request.client.host if request.client else None),
+              "too many new accounts from this address")
+        limit(new_accounts, "all", "too many new accounts, try again later")
         return await gw.auth.create_account()
 
     @router.get("/balance", response_model=Balance)
@@ -62,6 +67,7 @@ def renter_router(gw: Gateway) -> APIRouter:
         rail = gw.rails[body.rail]
         if body.rail not in gw.settings.gateway.rails or not rail.enabled:
             raise ApiError(ErrorCode.RAIL_DISABLED, f"the {body.rail.value} rail is not enabled on this gateway")
+        limit(topups, account.account_id, "too many top-ups, slow down")
         return await rail.create_topup(account, body.amount_uusd)
 
     @router.get("/topups/{topup_id}", response_model=Topup)
@@ -76,12 +82,12 @@ def renter_router(gw: Gateway) -> APIRouter:
 
     @router.post("/rails/gamma/challenge", response_model=GammaChallenge)
     async def gamma_challenge(account: AccountDep) -> GammaChallenge:
-        gamma_allowed(account)
+        limit(gamma_links, account.account_id, "too many gamma link requests, slow down")
         return gw.gamma.challenge(account)
 
     @router.post("/rails/gamma/link", response_model=GammaLink)
     async def gamma_link(account: AccountDep, body: GammaLinkRequest) -> GammaLink:
-        gamma_allowed(account)
+        limit(gamma_links, account.account_id, "too many gamma link requests, slow down")
         return await gw.gamma.link(account, body)
 
     @router.post("/stripe/webhook", include_in_schema=False, max_body_size=MAX_WEBHOOK_BYTES)
@@ -131,6 +137,7 @@ def renter_router(gw: Gateway) -> APIRouter:
 
     @router.post("/leases/{lease_id}/view-ticket", response_model=ViewTicket)
     async def view_ticket(account: AccountDep, lease_id: Annotated[str, LEASE_ID]) -> ViewTicket:
+        limit(view_tickets, account.account_id, "too many view tickets, slow down")
         await gw.leases.check_viewer(account, lease_id)
         return gw.streams.issue(lease_id)
 

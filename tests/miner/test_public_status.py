@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 
 from spare.attestation.bundle import verify_nonce_signature
 from spare.chain.fake import FakeChain
@@ -134,7 +134,8 @@ async def test_host_serves_status_and_advertises_public_endpoint(tmp_path: Path,
                                                                  gateway: FakeGateway) -> None:
     chain, netuid = net
     host = make_host(tmp_path / "miner", chain, netuid, gateway.url, sim_phones(tmp_path / "phones", 2),
-                     status_listen="127.0.0.1:0", public_listen="127.0.0.1:0")
+                     status_listen="127.0.0.1:0", public_listen="127.0.0.1:0",
+                     metrics_token=SecretStr("miner-metrics-token"))
     await host.start()
     try:
         await host.hub.wait_connected(10)
@@ -172,7 +173,8 @@ async def test_host_serves_status_and_advertises_public_endpoint(tmp_path: Path,
             for phone in host.fleet.phones:
                 assert phone.transport.transport_id not in text  # type: ignore[attr-defined]
                 assert phone.transport.agent.serial not in text  # type: ignore[attr-defined]
-            metrics = (await client.get("/metrics")).text
+            assert (await client.get("/metrics")).status_code == 401  # G.1: the metrics token is required
+            metrics = (await client.get("/metrics", headers={"Authorization": "Bearer miner-metrics-token"})).text
             assert "spare_miner_bundles_total" in metrics and 'spare_miner_link_up{link="hub"} 1' in metrics
 
             await gateway.stop()
@@ -231,3 +233,7 @@ def test_validators_come_from_settings_and_the_cli(tmp_path: Path, monkeypatch: 
     assert not options.discover_validators and settings.miner.discover_validators  # the original is unchanged
     monkeypatch.setenv("SPARE_MINER__DISCOVER_VALIDATORS", "false")
     assert not host_options(load_settings(), signer).discover_validators
+    assert options.metrics_token is None
+    monkeypatch.setenv("SPARE_MINER__METRICS_TOKEN", "miner-metrics-token")
+    token = host_options(load_settings(), signer).metrics_token
+    assert token is not None and token.get_secret_value() == "miner-metrics-token"

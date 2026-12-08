@@ -117,7 +117,7 @@ def create_app(
     app = FastAPI(title="Spare gateway", version="1", lifespan=lifespan, max_body_size=MAX_BODY_BYTES)
     app.state.gateway = gw
     install_error_handlers(app)
-    app.include_router(ops_router(ready=lambda: _readiness(gw)))
+    app.include_router(ops_router(ready=lambda: _readiness(gw), metrics_token=settings.gateway.metrics_token))
     app.include_router(renter_router(gw))
     app.include_router(relay_router(owner_hotkey=keys.owner_hotkey, registry=gw.registry, hub=gw.hub,
                                     allowed=gw.relay_allowed, nonce_wait_s=2 * settings.timing.probe_timeout_s,

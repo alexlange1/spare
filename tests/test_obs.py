@@ -13,6 +13,7 @@ from enum import Enum
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import SecretStr
 
 from spare.obs import (
     MAX_SERIES,
@@ -259,3 +260,41 @@ async def test_failing_or_hanging_readiness_is_not_ready() -> None:
     assert response.status_code == 503 and response.json()["error"] == "timeout"
     ok, body = await check_readiness(lambda: "yes", 1.0)  # type: ignore[arg-type,return-value]
     assert not ok and body["error"] == "bad readiness result"
+
+
+async def get_as(app: FastAPI, client: tuple[str, int], authorization: str | None = None) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app, client=client)
+    headers = {"Authorization": authorization} if authorization is not None else {}
+    async with httpx.AsyncClient(transport=transport, base_url="http://ops") as http:
+        return await http.get("/metrics", headers=headers)
+
+
+async def test_metrics_answer_loopback_clients_only_without_a_token() -> None:
+    """NEW-2 / G.1: without a metrics token only loopback clients may read /metrics (the other ops routes stay
+    open); a remote client gets 403, also with some bearer token."""
+    app = app_with(registry=MetricsRegistry())
+    for host in ("127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"):
+        assert (await get_as(app, (host, 4000))).status_code == 200, host
+    for host in ("203.0.113.9", "10.0.0.1", "2001:db8::1", "::ffff:203.0.113.9", "testclient"):
+        refused = await get_as(app, (host, 4000), "Bearer anything")
+        assert refused.status_code == 403 and refused.json()["error"] == "forbidden", host
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("203.0.113.9", 4000)),
+                                 base_url="http://ops") as http:
+        assert (await http.get("/healthz")).status_code == 200
+
+
+async def test_metrics_need_the_token_from_every_client_once_one_is_set() -> None:
+    reg = MetricsRegistry()
+    reg.counter("spare_requests_total", "Requests.").inc()
+    app = FastAPI()
+    app.include_router(ops_router(registry=reg, metrics_token=SecretStr("s3cret-metrics-token")))
+    for client in (("127.0.0.1", 4000), ("203.0.113.9", 4000)):
+        for authorization in (None, "Bearer wrong", "Basic s3cret-metrics-token", "Bearer s3cret-metrics-tokenX"):
+            refused = await get_as(app, client, authorization)
+            assert refused.status_code == 401 and refused.headers["www-authenticate"] == "Bearer", authorization
+        ok = await get_as(app, client, "Bearer s3cret-metrics-token")
+        assert ok.status_code == 200 and "spare_requests_total 1\n" in ok.text
+    empty = FastAPI()  # an empty token is no token: loopback only
+    empty.include_router(ops_router(registry=reg, metrics_token=SecretStr("")))
+    assert (await get_as(empty, ("127.0.0.1", 4000))).status_code == 200
+    assert (await get_as(empty, ("203.0.113.9", 4000))).status_code == 403

@@ -73,6 +73,11 @@ is the keeper of the cloned phone at the gateway and at every validator.
 | miner 1, 2, 3 status | 8731, 8732, 8733 | `GET /v1/status` (phones, links, leases), `/healthz`, `/readyz`, `/metrics` |
 | subtensor localnet | 9944, 9945 | `ws://127.0.0.1:9944` |
 
+`/metrics` answers loopback clients only (403 otherwise). To scrape it from another machine, set a token per process
+(`SPARE_GATEWAY__METRICS_TOKEN`, `SPARE_VALIDATOR__METRICS_TOKEN`, `SPARE_MINER__METRICS_TOKEN`); then every client,
+loopback included, must send `Authorization: Bearer <token>` (401 otherwise). Behind a reverse proxy on the same host,
+let the proxy set `X-Forwarded-For` (uvicorn trusts it from 127.0.0.1), or configure a token.
+
 ## Run directory
 
 Default `.spare-data/run` (ignored by git). Everything a run produces lives there:
@@ -293,11 +298,16 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * Burns are sent by their own loop. If the answer to a burn is lost, the burn is found on chain a few blocks later and
   never sent twice; it is sent again only once its 128-block era is finalized without it. On a node that pruned those
   blocks the buyback coldkey's nonce decides (an `error` log line `buyback_unlocated` and the metric
-  `spare_gateway_buybacks_total{outcome="unlocated"}` mean it was included but could not be located).
+  `spare_gateway_buybacks_total{outcome="unlocated"}` mean it was included but could not be located). A burn recorded
+  at inclusion is checked again once its block is final: if a reorg dropped or moved it (`buyback_retracted`,
+  `outcome="retracted"`), it is pending again, found where it landed or sent again after its era.
 * Card refunds and disputes (the Stripe webhooks `charge.refunded` and `charge.dispute.created` on
   `POST /v1/stripe/webhook`) take the money back from the renter's unspent card balance first and then from its card
   leases, newest first, as adjustment leaves in the open period; validators charge those to the miners as a debt on
-  their weight. A dispute freezes the account. A renter's first card top-up asks for 3-D Secure.
+  their weight. A dispute freezes the account. The balance it takes back includes money that open leases hold in
+  their reservations, so when such a lease of the frozen account ends, the part of its charge that the card balance
+  no longer covers is taken back from that lease as an adjustment leaf (`card_clawback`). A renter's first card top-up
+  asks for 3-D Secure.
 * The gamma poller reads every spend at the service hotkey with one chain read per poll; an account may hold five
   open link challenges and link five hotkeys. Headers carry `gamma_spent_cum_uusd` (what the linked hotkeys spent)
   and `gamma_revenue_cum_uusd` (all gamma revenue so far); validators check that they chain, that revenue never
@@ -328,8 +338,16 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * One validator gets one nonce signature at a time per phone and four per probe interval, on every path (probe
   link, gateway relay: `rate_limited`/429, public endpoint: 429); the Android agent also queues at most four nonce
   signatures (`busy`).
-* Request bodies are capped (gateway 64 KiB, Stripe webhook 1 MiB, miner public endpoint 4 KiB) before they are
-  read or authenticated; host fault metrics use fixed reason codes, and every metric keeps at most 1000 series.
+* Request bodies are capped (gateway 64 KiB, the MCP mount included, Stripe webhook 1 MiB, miner public endpoint
+  4 KiB) before they are read or authenticated; host fault metrics use fixed reason codes, and every metric keeps at
+  most 1000 series.
+* Rate limits answer `rate_limited` (429): sign-ups per client address (an IPv6 client by its /64: 20 at once, then one
+  per 2 s) and 100 at once in total (then 5 per second); per account top-ups (5 at once, then one per 10 s: a card
+  top-up opens a Stripe Checkout session), view tickets (10, then one per second) and gamma link requests. A lease has
+  at most 4 live view tickets (a new one replaces the oldest). The rate-limit tables forget a key once its bucket is
+  full again and keep at most 100 000 keys.
+* `GET /v1/network/stats` is computed at most every 5 s, from two lease indexes, so polling it cannot hold up leases,
+  receipts or period closing; a number can therefore be up to 5 s old (the website adds its own 10 s cache).
 * Loops are supervised: a validator loop that crashes is restarted (1 s doubling to 60 s) and `/readyz` reports
   `loops` false meanwhile; a miner's attestation survives any error and its `/readyz` adds `attest` (done with the
   current or previous attestation period). A refused `sd1` is retried until the period ends.

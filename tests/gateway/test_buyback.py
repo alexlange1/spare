@@ -16,7 +16,7 @@ from spare.chain.adapter import ChainUnavailable, TxResult
 from spare.chain.fake import FakeChain
 from spare.chain.keys import KeyBundle, dev_bundle
 from spare.config import Settings
-from spare.gateway.buyback import META_LAST_PERIOD, MIN_BURN_RAO, RESUBMIT_AFTER_BLOCKS, BuybackService
+from spare.gateway.buyback import BUYBACKS, META_LAST_PERIOD, MIN_BURN_RAO, RESUBMIT_AFTER_BLOCKS, BuybackService
 from spare.gateway.db import Database
 from spare.gateway.keys import GatewayKeys, load_keys
 from spare.ledger.leaves import build_adjustment_leaf
@@ -279,6 +279,67 @@ async def test_a_never_included_burn_with_pruned_blocks_is_sent_again(rig: Rig) 
     await rig.chain.mine(RESUBMIT_AFTER_BLOCKS + 3)  # the era is finalized (finality lags two blocks)
     await service.step()
     assert [r["status"] for r in await rig.rows()] == ["done"] and len(await rig.burns()) == 1
+
+
+class ReorgChain(LossyChain):
+    """A FakeChain whose next stake burn is reported included in a block that a reorg then replaced: the burn never
+    lands (``lands=False``), or it landed in the next block instead (``lands=True``)."""
+
+    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
+        if not self.lose:
+            return await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
+        self.lose -= 1
+        if not self.lands:
+            return TxResult(True, block=await self.inner.current_block(), extrinsic_index=1)
+        landed = await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
+        assert landed.block is not None
+        return TxResult(True, block=landed.block - 1, extrinsic_index=1)
+
+
+async def _one_burn_reported_included(rig: Rig, chain: ReorgChain) -> BuybackService:
+    last = await rig.close([rig.leaf(1, 0, 10_000_000)])
+    last = await rig.close([])
+    service = rig.service(chain)
+    await service.plan(last)
+    await service.step()
+    assert [r["status"] for r in await rig.rows()] == ["done"]  # its block is not final yet
+    return service
+
+
+async def test_a_burn_a_reorg_dropped_goes_back_to_pending_and_is_sent_again(rig: Rig) -> None:
+    """G.2: a burn recorded at inclusion is re-checked once its block is final. Not there: it goes back to pending
+    (its location is dropped, so no header lists it), and once its era is over without it, it is sent again."""
+    service = await _one_burn_reported_included(rig, ReorgChain(rig.chain, lands=False))
+    assert await rig.burns() == []
+    retracted = BUYBACKS.value(outcome="retracted")
+    await rig.chain.mine(3)  # its block is final
+    await service.step()
+    [row] = await rig.rows()
+    assert (row["status"], row["block"], row["extrinsic_index"], row["period"]) == ("pending", None, None, None)
+    assert BUYBACKS.value(outcome="retracted") == retracted + 1
+    await rig.chain.mine(RESUBMIT_AFTER_BLOCKS)
+    await service.step()
+    [event] = await rig.burns()
+    [row] = await rig.rows()
+    assert row["status"] == "done" and (row["block"], row["extrinsic_index"]) == (event.block, event.extrinsic_index)
+    await rig.chain.mine(3)
+    await service.step()  # the burn sent again is in its finalized block: it stays done
+    assert [r["status"] for r in await rig.rows()] == ["done"] and len(await rig.burns()) == 1
+    assert BUYBACKS.value(outcome="retracted") == retracted + 1
+
+
+async def test_a_burn_a_reorg_moved_is_found_where_it_landed_and_never_sent_twice(rig: Rig) -> None:
+    service = await _one_burn_reported_included(rig, ReorgChain(rig.chain, lands=True))
+    [event] = await rig.burns()
+    [row] = await rig.rows()
+    assert row["block"] == event.block - 1  # recorded where the submission said, not where it is
+    await rig.chain.mine(3)
+    await service.step()  # back to pending at finality, found at once among the finalized blocks
+    [row] = await rig.rows()
+    assert row["status"] == "done" and (row["block"], row["extrinsic_index"]) == (event.block, event.extrinsic_index)
+    await rig.chain.mine(RESUBMIT_AFTER_BLOCKS + 5)
+    await service.step()
+    assert len(await rig.burns()) == 1 and [r["status"] for r in await rig.rows()] == ["done"]
 
 
 class RefusingChain(LossyChain):

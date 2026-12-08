@@ -6,13 +6,16 @@ disputed amounts (once per dispute) and what it has applied, so replayed and out
 micro-dollar once, never more than the payment credited (a refund reported before its credit is applied when the
 credit arrives). A new amount is taken:
 
-1. from the renter's card balance first (credit not spent on finished leases), as a ``refund`` balance entry;
+1. from the renter's card balance first (credit not spent on finished leases, so also money that open leases hold
+   in reservations), as a ``refund`` balance entry;
 2. the rest from the renter's card lease leaves, most recent first, as negative adjustment leaves recorded in the
    open ledger period (each lease at most down to zero). Validators charge those refunds to the miners who served
    the leases. Buybacks burn gross lease revenue, so a refund never lowers one: it comes out of the owner's margin.
 
-What neither covers (money reserved by a lease that is still open) is logged. Callers hold the ledger lock, so no
-adjustment lands in a period that is closing.
+What neither covers is logged. A dispute freezes the account, so it never pays again: when one of its card leases
+that was open at the dispute ends, the part of its charge that the card balance no longer covers was paid with the
+disputed money, and :func:`take_back_unpaid` takes it back from that lease by the same rule (an adjustment leaf, at
+most the lease's amount). Callers hold the ledger lock, so no adjustment lands in a period that is closing.
 """
 
 from __future__ import annotations
@@ -89,6 +92,21 @@ async def claw_back(tx: Tx, billing: Billing, payment_intent: str, *, period: in
         log.info("card refund taken back", extra=extra)
 
 
+async def take_back_unpaid(tx: Tx, billing: Billing, account_id: str, leaf: LedgerLeaf) -> int:
+    """Take back from a card lease of a frozen (disputed) account, which ended and was charged ``leaf.amount_uusd``
+    in this transaction, the part of the charge that the account's card balance does not cover: an adjustment leaf
+    in the lease leaf's period. Returns that part (0 for an account that is not frozen or whose balance covers it)."""
+    if not await tx.scalar("SELECT frozen FROM accounts WHERE account_id=?", (account_id,), 0):
+        return 0
+    balance = (await billing.funds(tx, account_id))[Rail.CARD].balance_uusd  # the charge included
+    unpaid = min(leaf.amount_uusd, max(0, -balance))
+    taken = await _adjust(tx, leaf, unpaid, leaf.period) if unpaid > 0 else 0
+    if taken:
+        log.warning("card lease of a disputed account ended: the unpaid charge is taken back", extra={
+            "event": "card_clawback", "account_id": account_id, "lease_id": leaf.lease_id, "amount_uusd": taken})
+    return taken
+
+
 async def _adjust_leases(tx: Tx, account_id: str, amount_uusd: int, period: int) -> int:
     """Refund up to ``amount_uusd`` of the account's card lease leaves, most recent first. Returns the total."""
     left = amount_uusd
@@ -98,18 +116,23 @@ async def _adjust_leases(tx: Tx, account_id: str, amount_uusd: int, period: int)
         "SELECT l.leaf_json FROM leaves l JOIN leases s ON s.lease_id = l.lease_id WHERE s.account_id=? "
         "AND s.rail=? AND l.adj_seq=0 ORDER BY s.ended_ms DESC, l.lease_id DESC", (account_id, Rail.CARD.value))
     for row in rows:
-        leaf = LedgerLeaf.model_validate_json(row[0])
-        earlier = [LedgerLeaf.model_validate_json(r[0]) for r in await tx.all(
-            "SELECT leaf_json FROM leaves WHERE lease_id=? AND adj_seq > 0", (leaf.lease_id,))]
-        already = sum(adj.amount_uusd for adj in earlier)
-        take = min(left, leaf.amount_uusd + already)
-        if take <= 0:
-            continue
-        seq = max((adj.adj_seq for adj in earlier), default=0) + 1
-        adjustment = build_adjustment_leaf(leaf, period=period, adj_seq=seq, amount_uusd=-take,
-                                           already_adjusted_uusd=already)
-        await tx.insert_leaf(leaf.lease_id, seq, period, adjustment.model_dump_json(), 0)
-        left -= take
+        left -= await _adjust(tx, LedgerLeaf.model_validate_json(row[0]), left, period)
         if not left:
             break
     return amount_uusd - left
+
+
+async def _adjust(tx: Tx, leaf: LedgerLeaf, amount_uusd: int, period: int) -> int:
+    """Refund up to ``amount_uusd`` of the lease leaf ``leaf`` as an adjustment leaf in ``period``, never more than
+    its earlier adjustments left of it. Returns the amount refunded."""
+    earlier = [LedgerLeaf.model_validate_json(r[0]) for r in await tx.all(
+        "SELECT leaf_json FROM leaves WHERE lease_id=? AND adj_seq > 0", (leaf.lease_id,))]
+    already = sum(adj.amount_uusd for adj in earlier)
+    take = min(amount_uusd, leaf.amount_uusd + already)
+    if take <= 0:
+        return 0
+    seq = max((adj.adj_seq for adj in earlier), default=0) + 1
+    adjustment = build_adjustment_leaf(leaf, period=period, adj_seq=seq, amount_uusd=-take,
+                                       already_adjusted_uusd=already)
+    await tx.insert_leaf(leaf.lease_id, seq, period, adjustment.model_dump_json(), 0)
+    return take

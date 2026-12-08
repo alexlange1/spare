@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Generator
 import uvicorn
 from fastapi import APIRouter, FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import SecretStr
 
 from ..net.btauth import AsyncAllowed, NonceStore
 from ..obs import MetricsRegistry, Readiness, ops_router
@@ -37,13 +38,14 @@ def status_router(status: StatusProvider) -> APIRouter:
 
 def create_app(hub: ProbeHub, *, self_hotkey: str, allowed: AsyncAllowed, status: StatusProvider,
                ready: Readiness, check_pages: CheckPages, nonce_store: NonceStore | None = None,
-               registry: MetricsRegistry | None = None) -> FastAPI:
-    """The validator's FastAPI app: probe link, status, check pages and ops routes."""
+               registry: MetricsRegistry | None = None, metrics_token: SecretStr | None = None) -> FastAPI:
+    """The validator's FastAPI app: probe link, status, check pages and ops routes (``/metrics``: loopback clients
+    only unless ``metrics_token`` is set)."""
     app = FastAPI(title="Spare validator", docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(probe_router(hub, self_hotkey=self_hotkey, allowed=allowed, nonce_store=nonce_store))
     app.include_router(status_router(status))
     app.include_router(check_page_router(check_pages))
-    app.include_router(ops_router(ready=ready, registry=registry))
+    app.include_router(ops_router(ready=ready, registry=registry, metrics_token=metrics_token))
     return app
 
 

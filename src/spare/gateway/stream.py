@@ -1,12 +1,13 @@
 """Live screen for renters: ``POST /v1/leases/{id}/view-ticket`` and ``WS /v1/leases/{id}/stream``.
 
 Browsers cannot set ``Authorization`` on a WebSocket, so a renter first mints a one-time view ticket
-(random 256 bit, 60 s, single use, bound to the lease) and sends it as the first text message
-``{"ticket": "<hex>"}``. The socket then receives binary JPEG frames (the hub's SPF1 header stripped) and JSON
-text events ``{"event": "ended", "reason": ...}``. The ``Origin`` header, when present, must be in the
-allowlist (:func:`stream_origins`: the gateway's own public origin plus ``GatewayConfig.allowed_origins``, e.g. the
-website whose console opens the stream). Frames are dropped, never queued, for slow viewers. The first viewer of a
-lease turns the host's frame stream on (``StreamControl``), the last one turns it off.
+(random 256 bit, 60 s, single use, bound to the lease; a lease has at most :data:`MAX_TICKETS_PER_LEASE` live
+tickets, a new one replaces its oldest) and sends it as the first text message ``{"ticket": "<hex>"}``. The socket
+then receives binary JPEG frames (the hub's SPF1 header stripped) and JSON text events
+``{"event": "ended", "reason": ...}``. The ``Origin`` header, when present, must be in the allowlist
+(:func:`stream_origins`: the gateway's own public origin plus ``GatewayConfig.allowed_origins``, e.g. the website
+whose console opens the stream). Frames are dropped, never queued, for slow viewers. The first viewer of a lease
+turns the host's frame stream on (``StreamControl``), the last one turns it off.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import contextlib
 import json
 import logging
 import secrets
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -29,6 +31,7 @@ from .util import Clock
 log = logging.getLogger(__name__)
 
 TICKET_TTL_MS = 60_000
+MAX_TICKETS_PER_LEASE = 4
 FIRST_MESSAGE_TIMEOUT_S = 10.0
 QUEUE_FRAMES = 2
 WS_POLICY_VIOLATION = 1008
@@ -65,7 +68,8 @@ class StreamHub:
     def __init__(self, clock: Clock, allowed_origins: Iterable[str]) -> None:
         self._clock = clock
         self._origins = frozenset(o.rstrip("/").lower() for o in allowed_origins)
-        self._tickets: dict[str, _Ticket] = {}
+        self._tickets: OrderedDict[str, _Ticket] = OrderedDict()  # in issue order, so in expiry order (one TTL)
+        self._lease_tickets: dict[str, deque[str]] = {}  # lease_id -> its live tickets, oldest first
         self._viewers: dict[str, set[asyncio.Queue[bytes | str]]] = {}
         self._control: StreamControlFn | None = None
         self._is_active: LeaseActiveFn | None = None
@@ -80,17 +84,37 @@ class StreamHub:
     # ------------------------------------------------------------------ tickets
 
     def issue(self, lease_id: str) -> ViewTicket:
-        """A single-use ticket for ``lease_id`` (the caller checked that the renter owns the active lease)."""
+        """A single-use ticket for ``lease_id`` (the caller checked that the renter owns the active lease). Expired
+        tickets are dropped from the oldest end, and the lease's oldest ticket gives way to a new one beyond
+        :data:`MAX_TICKETS_PER_LEASE`."""
         now = self._clock()
-        self._tickets = {k: v for k, v in self._tickets.items() if v.expires_ms > now}
+        while self._tickets:
+            oldest, entry = next(iter(self._tickets.items()))
+            if entry.expires_ms > now:
+                break
+            self._forget(oldest)
+        live = self._lease_tickets.get(lease_id)
+        if live is not None and len(live) >= MAX_TICKETS_PER_LEASE:
+            self._forget(live[0])
         ticket = secrets.token_hex(32)
         expires = now + TICKET_TTL_MS
         self._tickets[ticket] = _Ticket(lease_id, expires)
+        self._lease_tickets.setdefault(lease_id, deque()).append(ticket)
         return ViewTicket(ticket=ticket, expires_ms=expires)
 
     def redeem(self, ticket: str, lease_id: str) -> bool:
-        entry = self._tickets.pop(ticket, None)
+        entry = self._tickets.get(ticket)
+        self._forget(ticket)
         return entry is not None and entry.lease_id == lease_id and entry.expires_ms > self._clock()
+
+    def _forget(self, ticket: str) -> None:
+        entry = self._tickets.pop(ticket, None)
+        if entry is None:
+            return
+        live = self._lease_tickets[entry.lease_id]
+        live.remove(ticket)  # at most MAX_TICKETS_PER_LEASE entries
+        if not live:
+            del self._lease_tickets[entry.lease_id]
 
     # ------------------------------------------------------------------ fan-out
 
