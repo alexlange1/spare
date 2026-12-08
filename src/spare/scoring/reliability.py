@@ -7,9 +7,10 @@ Hidden jobs are authoritative and real leases may only lower reliability (lead d
 1 with every failed one. Successful real leases therefore never lift ``r`` above the hidden-job estimate, so renting
 one's own phone (a lease released at once costs about nothing) cannot drown failed hidden jobs; failing ordinary
 renters still costs reliability. ``real_total`` counts the leases on the phone in the window's GOOD periods (the
-available sets' ``leases``) and ``real_ok`` those that did not end ``provisioning_failed`` or ``host_error``
-(``leases - failures``). Everything is keyed by ``device_id``, so a phone's record follows it across hotkeys. Usage
-pay needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
+available sets' ``leases``: every failure, and every other lease that billed at least one receipt interval) and
+``real_ok`` those that did not fail (``leases - failures``; the failures are ``provisioning_failed``, ``host_error``
+and ``device_lost``). Everything is keyed by ``device_id``, so a phone's record follows it across hotkeys. Usage pay
+needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
 """
 
 from __future__ import annotations

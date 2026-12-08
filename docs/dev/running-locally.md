@@ -124,7 +124,9 @@ report the periods whose commit deadline passed during the outage as `late_commi
 
 The test profile (2 s periods, 0.5 s grace and end-receipt timeout, 1.4 s commit deadline) runs with a few timing
 overrides written into the env files (`scripts/devnet.py: TEST_TIMING`): attestation periods of 200 blocks of 0.1 s
-(20 s instead of 4 s, so bundles do not churn while the processes start) and probes every 2 s with a 1.5 s timeout.
+(20 s instead of 4 s, so bundles do not churn while the processes start), probes every 2 s with a 1.5 s timeout, and
+the gateway's liveness nonces every 1 s (half the probe interval, as in every profile, so they take half of a host's
+nonce budget for the gateway).
 
 The test plan feeds $400 per TAO, so a buyback burn needs about $1 of revenue per miner (the chain's 0.002 TAO
 minimum at β 0.8): short demo rentals only carry over (`buyback_planned` with `count` 0, `buybacks_rao` 0 in the
@@ -140,19 +142,33 @@ The next buyback run then burns for every miner owed $0.004 or more, with `hotke
 a burn for the card periods its header listing names, 4 periods (8 s) behind the test profile's 5-period window, so a
 burn shows in `buybacks_rao` from the period after its run for about 16 s.
 
-Observed (8 Dec 2026, contract v1.3, test profile, `--duration 540`, ten demo-renter runs: five REST, five MCP, 10
-to 25 s holds, TAO/USD lowered to $2 right after the start):
+Observed (8 Dec 2026, contract v1.4, test profile, `--duration 600`, twelve demo-renter rounds: nine rentals (three
+REST, six MCP) with 10 to 25 s holds and three REST rounds asking for `pixel-10`, which no phone attests; TAO/USD
+lowered to $2 right after the start):
 
 | Check | Result |
 |---|---|
-| ledger | 252 `sp1` commitments, all `committed`; every 5-period window `good` on both validators except the first one, which held the period before the gateway's first (`unchained`) |
-| admission | 6 phones online 10 s after the start; on both validators miner 2's clone `duplicate`, miner 3's untrusted phone rejected (`untrusted_root`) |
-| hidden jobs | validator 1: 130 passed, 5 failed; validator 2: 130 passed, 9 failed. Every failure is miner 3's unreliable phone (`lease ended provisioning_failed`), none aborted; passed jobs' leaves `match` (the newest still pending). Drawn per job: `max_minutes` 5, 10, 15 and 30 (always the lease's reservation), 1 to 3 extra taps or swipes in 17 to 18 orders among the last 25 jobs, holds 0.51 to 2.00 s |
-| renters | all ten runs billed with phone-signed receipts; two MCP runs first got miner 3's phone, which refused the session (`no_device_available`, nothing billed), and the renter rented another |
-| availability | `uptime` 1.000 for every miner; availability 0.50 / 0.34 / 0.16 for 3 / 2 / 1 verified phones; probes all OK; reliability 0.95 for miners 1 and 2, 0.87 for miner 3 (gated) |
-| burns | 33 `AddStakeBurn`s, each naming one miner hotkey (miner 1 17, miner 2 12, miner 3 4), the same rows `done` in the gateway's `buyback_burns`; both validators stored them with the hotkeys |
-| ops | `/metrics` 200 on loopback from all six processes; every `/readyz` ready (validators with `chain_history`) |
-| logs | no error line in any process; warnings only for the sim trust root, miner 3's unproven announcement and its unreliable phone's refused sessions. Every process stopped on its own (the gateway with code -15: uvicorn re-raises the SIGTERM after its graceful shutdown) |
+| ledger | 302 `sp1` commitments, all `committed`; every 5-period window `good` on both validators from the first one, and no period before the gateway's first in `GET /v1/status` |
+| admission | each of the 6 admissible phones admitted 0.5 to 1.5 s after its host connected, on the gateway's own liveness nonces, and never withdrawn: idle phones answered about 0.75 gateway nonces a second each (1.5 per 2 s probe interval, `spare_miner_nonces_total{link="hub"}`), leased ones proved themselves with their receipts; on both validators miner 2's clone `duplicate`, miner 3's untrusted phone rejected (`untrusted_root`) |
+| hidden jobs | validator 1: 151 passed, 8 failed; validator 2: 144 passed, 9 failed. 16 failures are miner 3's unreliable phone (`lease ended provisioning_failed`); one is a miner 1 lease that ended `host_error`: its second tick came 1.6 s after the first, beyond the test profile's 0.75 s (1.5 receipt intervals), while the gateway's and both validators' logs show the whole machine paused at that moment (every other tick gap: median 500 ms, max 668 ms); none aborted. Drawn per job: `max_minutes` 5, 10, 15 and 30 (always the lease's reservation), 1 to 3 extra taps or swipes in 18 to 23 orders, holds 0.52 to 1.96 s |
+| reliability | on both validators every miner's `reliability` equals `min(r_hidden, r_real)` recomputed from its hidden-job tally and the window's available entries (r_hidden binds; r_real 1.000) |
+| renters | all nine rentals billed with phone-signed receipts; one MCP run first got miner 3's phone, which refused the session (`no_device_available`, nothing billed), and the renter rented another; `pixel-10` and an invented slug answer 409 and record no unmet demand; a burst of lease requests is refused `rate_limited` after the tenth |
+| demand | the headers carry only `pixel-8a` and `pixel-9`; no unmet demand (the demo renters have no paid history) |
+| availability | `uptime` 1.000 for every miner; availability 0.50 / 0.34 / 0.16 for 3 / 2 / 1 verified phones; probes all OK |
+| burns | 77 `AddStakeBurn`s while the validators ran (miner 1 31, miner 2 29, miner 3 17), each naming one miner hotkey and listed with its period range in the header after its run (`first_period`..`last_period`, carried-over periods included; most are the 0.002 TAO minimum); the same rows `done` in the gateway's `buyback_burns` |
+| ops | `/metrics` 200 on loopback from all six processes; every `/readyz` ready (validators with `chain_history` and `probes`) |
+| logs | no error line in any process; warnings only for the sim trust root, miner 3's unproven announcement, its unreliable phone's refused sessions and the one stalled lease. Every process stopped on its own (the gateway with code -15: uvicorn re-raises the SIGTERM after its graceful shutdown) |
+
+A second run (`--duration 420 --kill-gateway-after 200 --outage 2 --graceful`) stopped the gateway with SIGTERM
+while a demo renter held a phone for 45 s and a validator's hidden job ran on another: the gateway marked itself
+stopping before uvicorn closed the hub sockets, stopped in 0.2 s and was healthy again 3.3 s after the signal. Both
+leases ended `gateway_shutdown` (the test profile's reconnect grace is 1 s; the hosts were back 4.5 to 8.7 s after the
+signal), never `device_lost`; their available entries count the renter's billed lease as a lease and no failure, and
+the hidden job was `aborted` (the gateway was unreachable), not failed. Validators judged one period `late_commit`
+(the outage spanned its 1.4 s deadline). Twice in that run all processes' logs paused for 1.5 to 1.9 s at once; the
+gateway withdrew a few connected phones for `no_liveness` and admitted them again within 50 ms, when their answers
+came in (the test plan's liveness window is 2.5 s); for those 50 ms miner 2's clone was admitted in its keeper's
+place (the gateway's keeper rule; validators count it `duplicate` all along).
 
 ## Localnet demo
 
@@ -161,6 +177,7 @@ docker run -d --rm --name spare-localnet -p 9944:9944 -p 9945:9945 ghcr.io/raofo
 .venv/bin/python -m scripts.local_stack --network local --profile demo --reset    # as soon as the node answers
 .venv/bin/python -m scripts.demo_renter --hold 30          # a few times: revenue for the buybacks
 docker stop spare-localnet                                 # when done
+# a deploy mid-run: add --kill-gateway-after 600 --outage 3 --graceful (SIGTERM, restart 3 s later)
 ```
 
 Start `local_stack` as soon as the node answers (about 10 s after `docker run`). The node keeps state for about 256
@@ -184,29 +201,32 @@ revenue already reach the chain's 0.002 TAO minimum stake):
 * Hidden jobs open the check page under `<validator public_url>/c` (`ValidatorConfig.challenge_base_url` unset);
   the validator serves it and the simulated phones fetch it over HTTP, like a phone's browser.
 
-### Observed on subtensor-localnet:v498 (8 Dec 2026, contract v1.3, demo profile, 17 minutes)
+### Observed on subtensor-localnet:v498 (8 Dec 2026, contract v1.4, demo profile, 21 minutes)
 
-Fresh container, `local_stack --network local --profile demo --reset --duration 1020` started as soon as the node
-answered (9 s after `docker run`), eight demo-renter runs (four REST, four MCP, 10 to 25 s holds) during the first
-9 minutes. Everything below was read back from the chain (`ws://127.0.0.1:9944`), the validators' `/v1/status` and
-stores, and the gateway's ledger API and database. The node made a block about every 0.32 s (3275 blocks in 17
-minutes), so an attestation period took about 6.4 minutes:
+Fresh container, `local_stack --network local --profile demo --reset --duration 1260 --kill-gateway-after 600
+--outage 3 --graceful` started as soon as the node answered (7 s after `docker run`), fifteen demo-renter rounds (REST
+and MCP, 10 to 25 s holds: ten rentals, three asking for `pixel-10`, which no phone attests, and two that found no
+Pixel 8a free after the restart) and one 80 s hold across the gateway restart. Everything below was read back from the chain (`ws://127.0.0.1:9944`), the validators' `/v1/status` and
+stores, and the gateway's ledger API and database. The node made a block about every 0.31 s (3967 blocks in 20.5
+minutes), so an attestation period took about 6.2 minutes:
 
 | Check | Result |
 |---|---|
 | bootstrap | subnet 2, uids: owner 0, validators 1-2, miners 3-5; 13 s from the node's first answer to the processes' start |
-| admission | from the start: by block 60, 4 s after the processes started, the gateway had admitted all 6 admissible phones (3 + 2 + 1) and both validators had verified 7 bundles of attestation period 0 (the clone's included) and rejected 1 (untrusted root); the same 7 + 1 for periods 1 and 2 |
-| `sd1` device-set commitments | every miner for attestation periods 0 (blocks 53-58), 1 (block 1208) and 2 (block 2409); miner 3's set counts 2 phones |
-| `sp1` ledger commitments | 16, one per 60 s period by the owner hotkey, about every 195 blocks (period 29945597 at block 170 to period 29945612 at block 3092), all `committed`; every period from the gateway's first one `good` on both validators (10 of 10 in every window from minute 11 on), the 11 before it `unchained` (`file_unavailable` in the first minute, before the first commitment) |
-| availability | every full period's header has `up_ms` 60000 and an entry of 60000 admitted ms per phone (the gateway's first period ran 29.4 s: 26.4 to 27.4 s per phone); `uptime` 1.000 for every miner; probes 120 / 80 / 40, all OK |
-| buybacks | three runs (at the close of periods 29945601, 29945606 and 29945611), each with one `AddStakeBurn` per miner hotkey, signed by the buyback coldkey: miner 2 15 666 500, miner 1 47 805 500, miner 3 3 051 000 rao (blocks 963-965); 31 965 500, 36 098 500, 5 961 500 (blocks 1922-1924); 35 801 500, 49 620 000, 5 246 500 (blocks 2901-2903). All nine `done` in the gateway's `buyback_burns` (re-checked at finality, none retracted), listed with their hotkeys in the next period's header, and stored by both validators (`buybacks_rao` 231 216 500 over the last window) |
-| hidden jobs | validator 1: 46 passed, 4 failed; validator 2: 46 passed, 3 failed; every failure is miner 3's unreliable phone (`lease ended provisioning_failed`), none aborted, and passed jobs' leaves `match` (the newest still pending). Drawn per job: `max_minutes` 5, 10, 15 and 30 (about 1 : 2 : 1 : 1, always the lease's reservation), 1 to 3 extra taps or swipes in 26 to 29 different orders, holds of 5.0 to 19.9 s |
-| weights | set about every 122 blocks by both validators (27 sets each); at the end validator 1 0.555 / 0.432 / 0.013, validator 2 0.554 / 0.432 / 0.014 |
-| incentive | on chain at block 3199: miner 1 0.5550, miner 2 0.4324, miner 3 0.0126 |
-| chain reads | per validator over its first 3192 blocks (counted by a wrapper around the `BittensorChain` methods): 0.38 `get_commitment` per block (the owner's at each scan step, every hotkey's once per 32 blocks; before, every hotkey's at every step), one block of event scan per block (block hash, events, signers when needed), 1.7 `finalized_block`, 1.0 `current_block` and 0.36 full `metagraph` reads per block. Almost all metagraph reads come from the weights loop, which checks every 4 blocks (at least 1 s) whether its interval passed, so on 0.3 s blocks about once a second (every 48 s in production) |
-| scores | miner 1 3 verified phones (r 0.985); miner 2 2 verified + 1 `duplicate` (r 0.980); miner 3 1 verified + 1 rejected (`untrusted_root`, listed with `stale_bundle` because it never verified), r 0.70 to 0.77 and gated |
-| ops | `/metrics` 200 on loopback from all six processes; every `/readyz` ready, the validators' with `chain_history` (no scan gap) |
-| logs | no errors; warnings only for the sim trust root, the refused loopback axons (`InvalidIpAddress`), miner 3's unproven announcement (`host_fault`, `unproven_announcement`) and the unreliable phone's refused sessions; every process stopped on its own (validators within 5 s, cancelling their running jobs; the gateway with code -15, uvicorn re-raising the SIGTERM after its graceful shutdown) |
+| admission | from the start: each of the 6 admissible phones (3 + 2 + 1) admitted 1 to 2 s after its host connected, on the gateway's own liveness nonces (attestation period 0 anchors at block 1), and never withdrawn while its host was connected; both validators verified 7 bundles and rejected 1 (untrusted root) in each of attestation periods 0 to 3 |
+| `sd1` device-set commitments | every miner for attestation periods 0 (blocks 55-60), 1 (blocks 1206-1207), 2 (block 2408) and 3 (block 3607); miner 3's set counts 2 phones |
+| `sp1` ledger commitments | 21, one per 60 s period (29945806 to 29945826), all `committed`; every period from the gateway's first one `good` on both validators (10 of 10 in the last window); the 29 periods before it are `unchained` in the stores and left out of `GET /v1/status` |
+| availability | every full period's header has `up_ms` 60000 except one with 58168 (a 1.8 s pause of the ledger ticker) and the restart's with 55768 (4.2 s down); `uptime` 1.000 for miners 1 and 2, 0.998 for miner 3; probes 120 / 80 / 40, all OK |
+| buybacks | four runs (at the close of periods 29945810, 815, 820 and 825), each one `AddStakeBurn` per miner hotkey signed by the buyback coldkey, 12 in all (4 082 500 to 56 144 500 rao), all `done` in the gateway's `buyback_burns` and re-checked at finality (`buyback_final_block` 4165, none retracted); each listed in the next period's header with its hotkey and range (`first_period`..`last_period`: the run's five periods, the first run from each miner's first revenue); `buybacks_rao` 222 345 500 over the last window on both validators |
+| hidden jobs | validator 1: 47 passed, 3 failed, 1 aborted; validator 2: 44 passed, 5 failed, 1 aborted. Every failure is miner 3's unreliable phone (`lease ended provisioning_failed`); the two aborted jobs ran on miner 1's phones when the gateway stopped (`ConnectError`) and were never counted; passed jobs' leaves `match` (the newest still pending). Drawn per job: `max_minutes` 5, 10, 15 and 30 (about 1 : 2 : 1 : 1, always the lease's reservation), 1 to 3 extra taps or swipes in 27 to 28 different orders, holds of 5.4 to 19.9 s |
+| reliability | on both validators every miner's `reliability` equals `min(r_hidden, r_real)` recomputed from its hidden-job tally and the window's available entries (miner 3: r_hidden 0.83 / 0.70 against r_real 0.92) |
+| gateway restart | SIGTERM after 10 minutes: the gateway marked itself stopping, stopped in 0.28 s and was healthy again 4.3 s after the signal; the hosts were back 4.3 to 5.2 s after it, within the 10 s grace. The demo renter's lease (active at the stop) went on and ended `released`, its 80 s billed; no lease ended `device_lost` or `provisioning_failed` around the restart, and the available entries of its periods count no failure. The two hidden-job leases then running stayed open until they expired 11 minutes later, holding two of the four Pixel 8a phones (two MCP rounds asking for `pixel-8a` found none free); the validator now releases such a lease once the gateway is back |
+| weights | set about every 120 blocks by both validators (33 sets each); at the end validator 1 0.521 / 0.464 / 0.015, validator 2 0.522 / 0.465 / 0.013 |
+| incentive | on chain at block 3967: miner 1 0.5208, miner 2 0.4647, miner 3 0.0145 |
+| demand | the headers carry only `pixel-8a` and `pixel-9` (served renters only); no unmet demand |
+| scores | miner 1 3 verified phones (r 0.968); miner 2 2 verified + 1 `duplicate` (r 0.957 to 0.962); miner 3 1 verified + 1 rejected (`untrusted_root`, listed with `stale_bundle` because it never verified), r 0.70 to 0.83 and gated |
+| ops | `/metrics` 200 on loopback from all six processes; every `/readyz` ready, the validators' with `chain_history` (no scan gap) and `probes` |
+| logs | no errors; warnings only for the sim trust root, the refused loopback axons (`InvalidIpAddress`), miner 3's unproven announcement (`host_fault`, `unproven_announcement`) and the unreliable phone's refused sessions; every process stopped on its own (validators within 6 s; the gateway with code -15, uvicorn re-raising the SIGTERM after its graceful shutdown) |
 
 Notes from the run:
 
@@ -224,8 +244,9 @@ Notes from the run:
   retention" below).
 * The TAO/USD oracle feed goes stale after 300 blocks (75 s). Reading the price is unaffected, but minting gamma
   (`BittensorAdmin.mint_gamma`) re-feeds it first; a gamma-rail demo needs that call or a periodic feed.
-* The outage scenario (`--kill-gateway-after`) was run on the fake chain; on the demo profile an outage must last
-  longer than period + 20 s commit deadline (more than about 2.5 minutes for two late periods).
+* The outage scenario (`--kill-gateway-after`, SIGKILL) was run on the fake chain; on the demo profile an outage must
+  last longer than period + 20 s commit deadline (more than about 2.5 minutes for two late periods). The restart
+  scenario (`--graceful`, SIGTERM) above stays well inside both.
 
 
 ## Device ownership and admission bounds
@@ -315,7 +336,8 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   gateway, so a connected but silent host gets the gateway's `action_timeout`), a wrong screenshot, or a check page
   that does not show. A gateway that errs, is unreachable or restarts during the job aborts it (`aborted`, never
   counted), also when the lease ends `device_lost` afterwards; a host that reconnects within the grace only delays the
-  job. Relayed nonces work alike: the validator waits 2 s longer than the relay (two probe timeouts, at least 1 s),
+  job. A lease the job could not release then is released again (1 s doubling to 30 s) as soon as the gateway is
+  back, so it does not hold the phone until its expiry. Relayed nonces work alike: the validator waits 2 s longer than the relay (two probe timeouts, at least 1 s),
   so a connected host that ignores one is a `timeout` probe, and only a relay without any answer leaves it `unknown`.
 * Phones a validator only reaches through the gateway relay are tested too (their screen comes from the gateway's
   offer).
@@ -424,7 +446,7 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   hotkey (for example once the operator listed a new agent signing digest and restarted) clears that rejection and is
   verified at once. `GET /v1/status` builds one document at a time for all requests waiting.
 * While its interval runs, the weights loop reads only the chain head: the due block follows from its last weight set,
-  and the metagraph is read only at the start and after a set that failed (the localnet run above measured 0.36 full
+  and the metagraph is read only at the start and after a set that failed (the v1.3 localnet run measured 0.36 full
   metagraph reads per block, almost all from this loop).
 * `kid_conflict`: a `K_id` bound to two `device_id`s by ok, unrevoked verdicts of the last 64 attestation periods is
   rejected; a phone that carries one of those `device_id`s keeps it when it attested it first (its own binding is at
@@ -494,6 +516,9 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * The first identity an adb phone enrolls is pinned in the miner's state (by the SHA-256 of its serial), so after a
   restart an app answering on the agent's socket name is refused and the phone waits for its agent. After a factory
   reset (a new `K_id`) start the host once with `spare-miner --reenroll adb:<serial>`.
+* A screenshot too large for the hub (the gateway takes messages of at most 4 MiB, but a renter may ask for 4096 px at
+  quality 95, about 5 MiB of noise) is encoded again by the host until it fits (`screenshot_shrunk` in its log), and
+  any other result that cannot fit answers `device_error`, so no renter can make the gateway drop a host's socket.
 * The agent's private DNS check is bounded (5 s connect, 5 s per read, 15 s in all) and a failing accept on its socket
   backs off (50 ms doubling to 5 s); the Android checks run without the SDK:
   `JAVA_HOME=/opt/homebrew/opt/openjdk android/tools/jvm-check.sh <deps> <out> <android-all.jar>`.

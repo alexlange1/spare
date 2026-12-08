@@ -76,10 +76,12 @@ block and commits its device set on chain as `sd1|<period>|<count>|<root>`.
 Validators score miners with one public, deterministic function and set weights on chain.
 
 - **Proof.** A phone is eligible with a verified proof for the current or previous attestation period. Between
-  proofs, validators send random challenges that the phone signs with its hardware key.
+  proofs, validators send random challenges that the phone signs with its hardware key, and the gateway sends its
+  own about twice per probe interval: a phone that stops signing them is not rented and earns no standby time.
 - **Reliability.** Validators rent your phones like customers, with hidden test jobs that look exactly like
-  paid work. Reliability is `(passed + 9) / (total + 10)` per phone, over hidden jobs and real rentals (a rental
-  your phone fails to start or ends with a host error counts as failed). Below 90% a phone earns no usage rewards.
+  paid work. Reliability is `(passed + 9) / (total + 10)` per phone over hidden jobs; real rentals can only lower
+  it (a rental your phone fails to start, ends with a host error or loses counts as failed). Below 90% a phone
+  earns no usage rewards.
 - **Usage.** Paid minutes × demand weight, from ledger periods the gateway committed on time. Demand weight
   pays more for models renters ask for but cannot get. Usage rewards are capped by the buybacks the paid
   minutes funded, so renting your own phones always loses money.

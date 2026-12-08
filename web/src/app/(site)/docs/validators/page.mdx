@@ -63,8 +63,10 @@ The score is a pure function with exact arithmetic over a window of settled peri
 
 1. Eligible phones have a verified proof for the current or previous attestation period and are not
    duplicates.
-2. Reliability per phone is `(passed + 9) / (total + 10)` over its hidden jobs and its real leases (a lease that
-   fails to start or ends in a host error counts as failed). Usage needs at least 90% and one passed hidden job.
+2. Reliability per phone is `(passed + 9) / (total + 10)` over its hidden jobs, lowered by failed real leases: the
+   lower of that and `(ok + 10) / (total + 10)` over its real leases (a lease that fails to start, ends in a host
+   error or loses its phone counts as failed; a free lease released at once counts nowhere). Real rentals never
+   raise it. Usage needs at least 90% and one passed hidden job.
 3. Usage score is the sum of paid amounts × demand weight from GOOD periods, capped per payment rail by the
    verified burn.
 4. The usage pool is the verified burn, at most 90% of the window's miner emission, filled by score under the

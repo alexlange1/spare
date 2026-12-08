@@ -13,16 +13,17 @@ Encoding rules (validators must reproduce roots byte for byte):
   ``device_pub|idle_since_ms`` for allocation candidates.
 * Availability measures time: ``up_ms`` is how long the gateway's ledger ticker ran in the period (each tick
   credits at most two tick intervals, so downtime is never credited), and an available-set entry's
-  ``admitted_ms`` how long of that the phone was admitted (verified and connected, idle or leased). Its
-  ``leases`` counts the leases on the phone that ended in the period (provisioning failures included),
-  ``failures`` those that ended ``provisioning_failed`` or ``host_error``. A phone with neither admitted time nor
-  leases has no entry (:func:`available_problems`).
+  ``admitted_ms`` how long of that the phone was admitted (verified, connected and proven alive, idle or leased).
+  Its ``leases`` counts the leases on the phone that ended in the period and failed or billed at least one receipt
+  interval (a free lease released at once counts nowhere), ``failures`` those that ended ``provisioning_failed``,
+  ``host_error`` or ``device_lost``. A phone with neither admitted time nor leases has no entry
+  (:func:`available_problems`).
 * Every period gets a header, also when it has no leaves (root of the empty tree = SHA256("")).
 * ``revenue_uusd[rail]`` equals the sum of that period's leaf amounts on that rail (net of adjustments);
   validators report a mismatch as BAD_HEADER.
 * Every buyback burns for one miner: :class:`BuybackRef` names the miner hotkey of its ``AddStakeBurn`` and the
-  periods whose card revenue it burns. Card usage counts :func:`card_usage_delay` periods after the scoring window, so
-  every card leaf is scored only once the burn that covers it is listed.
+  periods whose card revenue it burns. Card usage is scored :func:`card_usage_delay` periods behind the scoring
+  window, so every card leaf is scored only once the burn that covers it is listed.
 * Gamma: ``gamma_spent_cum_uusd`` is what the renter hotkeys linked to the gateway have spent at its service hotkey
   so far (read at the finalized ``gamma_block``, 10^3 gamma units per uusd, rounded down), and
   ``gamma_revenue_cum_uusd`` the net gamma revenue of every period up to this one (the previous header's value plus
