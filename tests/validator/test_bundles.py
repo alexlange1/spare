@@ -132,7 +132,7 @@ async def test_unfinalized_anchor_waits(world: World, service: ValidatorService)
 
 async def test_status_list_refresh_revokes_stored_devices(world: World, tmp_path: Path) -> None:
     status_file = tmp_path / "status.json"
-    status_file.write_text(json.dumps({"entries": {}}))
+    status_file.write_text(json.dumps({"entries": {"5ca1ab1e": {"status": "REVOKED"}}}))  # an empty list is refused
     svc = validator_service(world, tmp_path / "v", status_client=StatusListClient(status_file.as_uri()))
     await svc.start()
     try:

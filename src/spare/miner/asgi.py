@@ -40,7 +40,7 @@ class AsgiServer:
     def __init__(self, app: FastAPI, listen: str, *, name: str) -> None:
         host, port = split_listen(listen)
         config = uvicorn.Config(app, host=host, port=port, lifespan="off", log_config=None, access_log=False,
-                                ws="none")
+                                ws="none", ws_per_message_deflate=False)
         self._server = _Server(config)
         self._task: asyncio.Task[None] | None = None
         self._name = name

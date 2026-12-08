@@ -1,0 +1,72 @@
+"""The gateway's own liveness proofs (INC-ECO-2): a phone is admitted, and earns admitted time, only while it signs the
+gateway's nonces; a phone announced again proves itself again; hosts budget the gateway like any requester."""
+
+from __future__ import annotations
+
+import asyncio
+
+from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL, DeviceGone, DeviceUpdate, SignNonce
+
+from .env import Env, phone, until
+
+
+def _nonces(host: object, device_pub: str) -> list[SignNonce]:
+    return [m for m in host.received if isinstance(m, SignNonce) and m.device_pub == device_pub]  # type: ignore[attr-defined]
+
+
+async def test_a_phone_that_stops_signing_loses_admission_within_the_window(env: Env) -> None:
+    """The host keeps announcing the phone available, but the phone no longer signs: before, it stayed admitted and
+    kept earning admitted time on the host's word alone."""
+    host = await env.add_host(0, [phone(0), phone(1, "Pixel 9")])
+    await env.admitted(2)
+    pub, other = host.device_pubs
+    registry = env.gw.registry
+    nonces = _nonces(host, pub)
+    assert nonces and {n.validator_hotkey for n in nonces} == {env.gw.keys.gateway_key}
+    timing = env.settings.timing
+    window_s = 2 * timing.liveness_interval_s + timing.clock_skew_tolerance_ms / 1000
+    host.faults.refuse_nonces = True  # the phone answers, but signs nothing
+    await until(lambda: not registry.get(pub).admitted, within=window_s + 1)  # type: ignore[union-attr]
+    assert "no_liveness" in registry.get(pub).reasons  # type: ignore[union-attr]
+    assert registry.available_set() == []  # the ledger's ticks credit admitted time to this set only
+    assert host.connected and registry.get(pub).conn_id is not None  # type: ignore[union-attr]
+    host.faults.refuse_nonces = False
+    await env.admitted(2)
+    assert other in registry.available_set()
+
+
+async def test_a_phone_announced_again_is_admitted_only_after_a_new_proof(env: Env) -> None:
+    """The dodge: DeviceGone when a probe arrives for a phone that cannot sign, then the phone announced again a moment
+    later, admitted at once because its verdict was kept."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    pub = host.device_pubs[0]
+    registry = env.gw.registry
+    announcement = await host.announcement(host.phones[0])
+    host.faults.refuse_nonces = True
+    await host.send(DeviceGone(device_pub=pub))
+    await until(lambda: not registry.get(pub).admitted)  # type: ignore[union-attr]
+    asked = len(_nonces(host, pub))
+    await host.send(DeviceUpdate(device=announcement))
+    await until(lambda: registry.get(pub).conn_id is not None)  # type: ignore[union-attr]
+    admitted = []
+    for _ in range(30):  # three liveness intervals: the proof from before DeviceGone no longer counts
+        device = registry.get(pub)
+        assert device is not None
+        admitted.append(device.admitted)
+        await asyncio.sleep(env.settings.timing.liveness_interval_s / 10)
+    assert not any(admitted) and device.reasons == ("no_liveness",)
+    assert len(_nonces(host, pub)) > asked  # it was asked at once
+    host.faults.refuse_nonces = False
+    await env.admitted(1)
+
+
+async def test_the_gateway_asks_each_phone_twice_per_probe_interval(env: Env) -> None:
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    pub = host.device_pubs[0]
+    intervals = 4
+    before = len(_nonces(host, pub))
+    await asyncio.sleep(intervals * env.settings.timing.probe_interval_s)
+    asked = len(_nonces(host, pub)) - before
+    assert intervals <= asked <= 2 * intervals + 1 <= NONCES_PER_PROBE_INTERVAL * intervals  # within the budget

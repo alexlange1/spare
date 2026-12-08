@@ -8,9 +8,11 @@ status value is treated as revoked too (fail closed).
 
 Sources: ``https://...`` (async httpx), ``file:///path`` (a saved copy, as fresh as the file's modification time)
 and ``none`` (dev networks only: an empty list that never goes stale). :class:`StatusListClient` keeps the last
-good copy when a refresh fails; callers decide staleness with :meth:`StatusList.is_stale`. Both rails fail closed:
-a copy nobody updates goes stale, and a document with more than :data:`MAX_SKIPPED_SHARE` malformed entries (a
-format change on Google's side) is refused rather than read as a short list.
+good copy when a refresh fails; callers decide staleness with :meth:`StatusList.is_stale`. Every rail fails closed:
+a copy nobody updates goes stale, a document with more than :data:`MAX_SKIPPED_SHARE` malformed entries (a
+format change on Google's side) is refused rather than read as a short list, and so is a well-formed document with
+no entries or with fewer than :data:`MIN_KEPT_SHARE` of the last good copy's (Google only adds entries, and a
+revoked certificate is listed until it expires), each counted in ``spare_status_list_refused_total{reason}``.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from ..config import Settings
+from ..obs import METRICS
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +39,20 @@ GOOGLE_STATUS_URL = "https://android.googleapis.com/attestation/status"
 DISABLED_SOURCE = "none"
 MAX_STATUS_BYTES = 16 * 1024 * 1024
 MAX_SKIPPED_SHARE = 0.01  # share of malformed entries tolerated in one document
+MIN_KEPT_SHARE = 0.5  # a new document must keep at least this share of the last good copy's entries
 DEFAULT_TIMEOUT_S = 20.0
 _HEX = re.compile(r"^[0-9a-f]+$")
+
+REFUSED = METRICS.counter("spare_status_list_refused_total",
+                          "Well-formed status lists refused for their size (empty, shrunk).", ("reason",))
 
 
 class StatusListError(RuntimeError):
     """The status list could not be fetched or parsed."""
+
+
+class StatusListRefused(StatusListError):
+    """A well-formed status list that cannot be right (no entries, or far fewer than the last good copy)."""
 
 
 def serial_key(serial_number: int) -> str:
@@ -178,25 +189,40 @@ class StatusListClient:
         return self._current
 
     async def fetch(self) -> StatusList:
-        """Fetch and parse the list now. Raises :class:`StatusListError`; the last good copy is unchanged.
-        A ``file:`` copy counts as fetched when the file was last modified."""
+        """Fetch and parse the list now. Raises :class:`StatusListError` (:class:`StatusListRefused` for a document
+        with no entries or fewer than :data:`MIN_KEPT_SHARE` of the last good copy's); the last good copy is
+        unchanged. A ``file:`` copy counts as fetched when the file was last modified."""
         if self._source == DISABLED_SOURCE:
             snapshot = StatusList.disabled_list(now=datetime.now(UTC))
-        elif self._source.startswith("file:"):
-            payload, modified = await self._read_file()
-            snapshot = StatusList.parse(payload, fetched_at=modified, source=self._source)
         else:
-            snapshot = StatusList.parse(await self._download(), fetched_at=datetime.now(UTC), source=self._source)
+            if self._source.startswith("file:"):
+                payload, modified = await self._read_file()
+                snapshot = StatusList.parse(payload, fetched_at=modified, source=self._source)
+            else:
+                snapshot = StatusList.parse(await self._download(), fetched_at=datetime.now(UTC), source=self._source)
+            self._check_size(snapshot)
         self._current = snapshot
         logger.info("attestation status list loaded: %d entries from %s", len(snapshot.entries), self._source)
         return snapshot
+
+    def _check_size(self, snapshot: StatusList) -> None:
+        last = self._current
+        if not snapshot.entries:
+            reason, detail = "empty", "no entries"
+        elif last is not None and len(snapshot.entries) < MIN_KEPT_SHARE * len(last.entries):
+            reason, detail = "shrunk", f"{len(snapshot.entries)} entries after {len(last.entries)}"
+        else:
+            return
+        REFUSED.inc(reason=reason)
+        raise StatusListRefused(f"status list refused: {detail}")
 
     async def refresh(self) -> StatusList | None:
         """Try to fetch; on failure log and keep the last good copy. Returns the current snapshot."""
         try:
             return await self.fetch()
         except StatusListError as exc:
-            logger.warning("attestation status list refresh failed, keeping last good copy: %s", exc)
+            level = logging.ERROR if isinstance(exc, StatusListRefused) else logging.WARNING
+            logger.log(level, "attestation status list refresh failed, keeping last good copy: %s", exc)
             return self._current
 
     async def _download(self) -> bytes:

@@ -29,6 +29,7 @@ from spare.config import (
 )
 from spare.gateway.app import create_app
 from spare.gateway.context import Gateway
+from spare.gateway.main import WS_SETTINGS
 from spare.phones.sim import build_sim_phones
 from spare.protocol.common import RAO_PER_TAO
 from spare.protocol.ledger import Rail
@@ -131,7 +132,7 @@ class Env:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", self.port))
         config = uvicorn.Config(self.app, log_level="warning", lifespan="on", timeout_graceful_shutdown=2,
-                                ws_max_size=16 * 1024 * 1024)
+                                **WS_SETTINGS)  # the production gateway's WebSocket settings
         self.server = uvicorn.Server(config)
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]))
         deadline = time.monotonic() + 10

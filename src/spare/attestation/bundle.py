@@ -249,12 +249,21 @@ def _checker_failed(exc: Exception) -> Violation:
 # ---------------------------------------------------------------------------------------------- K_id
 
 
+OWNERSHIP_RULES = frozenset({Rule.ROOT, Rule.CHAIN, Rule.CHALLENGE})
+"""Findings that never let a chain prove ownership, whatever the policy modes say."""
+
+
 def proves_ownership(identity: IdentityVerdict, device_pub: str) -> bool:
     """True if ``identity`` proves that its announcer holds ``device_pub``'s ``K_id``: the chain verifies for the
     announcing hotkey (``K_id`` was attested with that hotkey's enrollment challenge, so no other hotkey can present
     a verifying chain for it) and its leaf key is ``device_pub``. Only a proven announcement may claim a
-    ``device_pub`` on the gateway hub or a validator's probe link."""
-    return identity.ok and identity.device_pub == device_pub
+    ``device_pub`` on the gateway hub or a validator's probe link.
+
+    The policy modes do not change this: a fatal finding or one of :data:`OWNERSHIP_RULES` (a chain that does not
+    verify up to a pinned root, or was enrolled for another hotkey) proves nothing, also where a dev network relaxed
+    those rules."""
+    return (identity.ok and identity.device_pub == device_pub
+            and not any(f.fatal or f.rule in OWNERSHIP_RULES for f in identity.findings))
 
 
 def verify_identity_chain(identity_chain: Sequence[bytes], *, miner_hotkey: str,

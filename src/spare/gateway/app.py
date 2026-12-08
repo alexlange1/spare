@@ -4,8 +4,9 @@ The lifespan connects the chain, refuses a chain that is not the configured netw
 (:func:`~spare.config.check_chain_matches_network`), opens the database, pins the attestation trust anchors to the
 connected chain's genesis, loads the status list, recovers open leases, starts the background loops (lease timers,
 ledger writer, buyback burns, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
-hub pings, heartbeat) and enters the MCP session manager. Shutdown closes host sockets (leases survive for
-the reconnect grace and are recovered on the next start), stops every loop and closes the database.
+hub pings, phone liveness (:mod:`spare.gateway.liveness`), heartbeat) and enters the MCP session manager. Shutdown
+closes host sockets (leases survive for the reconnect grace and are recovered on the next start), stops every loop
+and closes the database.
 
 Without a status list no bundle can be verified, so a failed first fetch is retried within seconds (backing off
 to :data:`STATUS_LIST_RETRY_MAX_S`), ``/readyz`` reports ``status_list`` false meanwhile, and every new list
@@ -44,16 +45,17 @@ from .buyback import BuybackService
 from .context import Gateway
 from .db import Database
 from .errors import install_error_handlers
-from .hub import Hub
+from .hub import AbortableWebSockets, Hub
 from .keys import GatewayKeys, load_keys, load_pepper
 from .leases import LeaseService
 from .ledger_api import ledger_router
 from .ledger_writer import LedgerWriter
+from .liveness import Liveness
 from .mcp_server import build_mcp, mcp_http_app
 from .neurons import NeuronCache
 from .rails import CardRail, FakeRail, GammaRail
 from .registry import Registry
-from .relay import relay_router
+from .relay import MIN_NONCE_WAIT_S, relay_router
 from .stats import StatsService
 from .stream import StreamHub, stream_origins
 from .trust import build_trust
@@ -115,6 +117,7 @@ def create_app(
             await _shutdown(gw, manage_chain)
 
     app = FastAPI(title="Spare gateway", version="1", lifespan=lifespan, max_body_size=MAX_BODY_BYTES)
+    app.add_middleware(AbortableWebSockets)  # the hub aborts sockets whose host stopped reading
     app.state.gateway = gw
     install_error_handlers(app)
     app.include_router(ops_router(ready=lambda: _readiness(gw), metrics_token=settings.gateway.metrics_token))
@@ -152,7 +155,8 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
     billing = Billing(db, settings.economics, clock, settings.gateway.rails)
     price = settings.economics.price_uusd_per_min
     registry = Registry(chain, clock, lambda: _status_list(lists), attest_period_blocks=timing.attest_period_blocks,
-                        price_uusd_per_min=price, offline_ttl_ms=int(timing.lease_reconnect_grace_s * 1000))
+                        price_uusd_per_min=price, offline_ttl_ms=int(timing.lease_reconnect_grace_s * 1000),
+                        liveness_window_ms=int(2 * timing.liveness_interval_s * 1000) + timing.clock_skew_tolerance_ms)
     neurons = NeuronCache(chain, settings.netuid, refresh_s=max(2.0, timing.hub_ping_s * 3))
     hub = Hub(settings, registry, clock, owner_hotkey=keys.owner_hotkey, is_registered=neurons.is_registered,
               nonce_store=nonce_store)
@@ -212,6 +216,11 @@ async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | No
     sup.start("ledger", gw.ledger.run)
     sup.start("neurons", gw.neurons.run)
     sup.start("hub_ping", gw.hub.ping_loop)
+    timing = gw.settings.timing
+    liveness = Liveness(gw.registry, gw.hub, gw.clock, requester=gw.keys.gateway_key,
+                        interval_s=timing.liveness_interval_s,
+                        wait_s=max(MIN_NONCE_WAIT_S, 2 * timing.probe_timeout_s))
+    sup.start("liveness", liveness.run)
     sup.start("attest_period", lambda: _attest_period_loop(gw))
     sup.start("heartbeat", lambda: _heartbeat_loop(gw))
     if gw.gamma.enabled:

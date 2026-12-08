@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .protocol.devices import ScreenInfo, SecurityLevel
+from .protocol.hub import NONCES_PER_PROBE_INTERVAL
 from .protocol.jobs import CHECK_PATH_PREFIX
 from .protocol.ledger import Rail
 
@@ -79,6 +80,7 @@ class Timing(BaseModel):
     receipt_interval_s: float = Field(gt=0)
     probe_interval_s: float = Field(gt=0)
     probe_timeout_s: float = Field(gt=0)
+    liveness_interval_s: float = Field(gt=0)  # the gateway's own nonce to each idle phone (probe interval / 2)
     hidden_job_interval_s: float = Field(gt=0)
     action_timeout_s: float = Field(gt=0)
     weights_interval_blocks: int = Field(ge=1)
@@ -94,6 +96,9 @@ class Timing(BaseModel):
         problems = []
         if self.probe_timeout_s > self.probe_interval_s:
             problems.append("probe_timeout_s must be <= probe_interval_s")
+        if self.liveness_interval_s * NONCES_PER_PROBE_INTERVAL < self.probe_interval_s:
+            problems.append("liveness_interval_s must be >= probe_interval_s / NONCES_PER_PROBE_INTERVAL (the "
+                            "gateway's liveness nonces must fit a host's nonce budget per requester)")
         if self.ledger_grace_s < self.end_receipt_timeout_s:
             problems.append("ledger_grace_s must be >= end_receipt_timeout_s")
         if self.commit_deadline_s <= self.ledger_grace_s:
@@ -121,8 +126,8 @@ PROFILES: dict[Profile, Timing] = {
     Profile.PROD: Timing(
         ledger_period_s=3600, ledger_grace_s=120, end_receipt_timeout_s=15, commit_deadline_s=600,
         commit_min_interval_blocks=1, settlement_periods=2, window_periods=24, attest_period_blocks=7200,
-        receipt_interval_s=60, probe_interval_s=600, probe_timeout_s=10, hidden_job_interval_s=86400,
-        action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=24,
+        receipt_interval_s=60, probe_interval_s=600, probe_timeout_s=10, liveness_interval_s=300,
+        hidden_job_interval_s=86400, action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=24,
         demand_window_periods=168, hub_ping_s=20, lease_reconnect_grace_s=30, clock_skew_tolerance_ms=5000,
         status_list_max_age_s=72 * 3600,
     ),
@@ -131,23 +136,26 @@ PROFILES: dict[Profile, Timing] = {
     Profile.TESTNET: Timing(
         ledger_period_s=600, ledger_grace_s=60, end_receipt_timeout_s=15, commit_deadline_s=240,
         commit_min_interval_blocks=1, settlement_periods=2, window_periods=36, attest_period_blocks=1800,
-        receipt_interval_s=30, probe_interval_s=300, probe_timeout_s=10, hidden_job_interval_s=3600,
-        action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=6, demand_window_periods=144,
-        hub_ping_s=20, lease_reconnect_grace_s=30, clock_skew_tolerance_ms=5000, status_list_max_age_s=72 * 3600,
+        receipt_interval_s=30, probe_interval_s=300, probe_timeout_s=10, liveness_interval_s=150,
+        hidden_job_interval_s=3600, action_timeout_s=15, weights_interval_blocks=360, buyback_interval_periods=6,
+        demand_window_periods=144, hub_ping_s=20, lease_reconnect_grace_s=30, clock_skew_tolerance_ms=5000,
+        status_list_max_age_s=72 * 3600,
     ),
     Profile.DEMO: Timing(
         ledger_period_s=60, ledger_grace_s=8, end_receipt_timeout_s=5, commit_deadline_s=20,
         commit_min_interval_blocks=1, settlement_periods=1, window_periods=10, attest_period_blocks=1200,
-        receipt_interval_s=5, probe_interval_s=15, probe_timeout_s=5, hidden_job_interval_s=90,
-        action_timeout_s=8, weights_interval_blocks=120, buyback_interval_periods=5, demand_window_periods=20,
-        hub_ping_s=10, lease_reconnect_grace_s=10, clock_skew_tolerance_ms=2000, status_list_max_age_s=72 * 3600,
+        receipt_interval_s=5, probe_interval_s=15, probe_timeout_s=5, liveness_interval_s=7.5,
+        hidden_job_interval_s=90, action_timeout_s=8, weights_interval_blocks=120, buyback_interval_periods=5,
+        demand_window_periods=20, hub_ping_s=10, lease_reconnect_grace_s=10, clock_skew_tolerance_ms=2000,
+        status_list_max_age_s=72 * 3600,
     ),
     Profile.TEST: Timing(
         ledger_period_s=2, ledger_grace_s=0.5, end_receipt_timeout_s=0.5, commit_deadline_s=1.4,
         commit_min_interval_blocks=1, settlement_periods=1, window_periods=5, attest_period_blocks=40,
-        receipt_interval_s=0.5, probe_interval_s=1.0, probe_timeout_s=0.5, hidden_job_interval_s=20,
-        action_timeout_s=5, weights_interval_blocks=8, buyback_interval_periods=2, demand_window_periods=10,
-        hub_ping_s=2, lease_reconnect_grace_s=1.0, clock_skew_tolerance_ms=500, status_list_max_age_s=72 * 3600,
+        receipt_interval_s=0.5, probe_interval_s=1.0, probe_timeout_s=0.5, liveness_interval_s=0.5,
+        hidden_job_interval_s=20, action_timeout_s=5, weights_interval_blocks=8, buyback_interval_periods=2,
+        demand_window_periods=10, hub_ping_s=2, lease_reconnect_grace_s=1.0, clock_skew_tolerance_ms=500,
+        status_list_max_age_s=72 * 3600,
     ),
 }
 
@@ -378,7 +386,8 @@ class Settings(BaseSettings):
         default_factory=dict,
         description=("rule -> enforce|shadow|off; rules: root, chain, expiry, revocation, lost_device, status_list, "
                      "unknown_tag, security_level, locked, verified_boot, challenge, key_params, app_id, id_fields, "
-                     "patch_age, model_match, bundle_sig, anchor, freshness, rkp_required"),
+                     "patch_age, model_match, bundle_sig, anchor, freshness, rkp_required, factory_layers; root, "
+                     "chain, challenge and bundle_sig can only be relaxed on mock/local"),
     )
     attestation_max_patch_age_months: int = Field(default=24, ge=1)
     attestation_rkp_required_models: list[str] = Field(

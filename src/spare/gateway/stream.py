@@ -3,11 +3,14 @@
 Browsers cannot set ``Authorization`` on a WebSocket, so a renter first mints a one-time view ticket
 (random 256 bit, 60 s, single use, bound to the lease; a lease has at most :data:`MAX_TICKETS_PER_LEASE` live
 tickets, a new one replaces its oldest) and sends it as the first text message ``{"ticket": "<hex>"}``. The socket
-then receives binary JPEG frames (the hub's SPF1 header stripped) and JSON text events
-``{"event": "ended", "reason": ...}``. The ``Origin`` header, when present, must be in the allowlist
-(:func:`stream_origins`: the gateway's own public origin plus ``GatewayConfig.allowed_origins``, e.g. the website
-whose console opens the stream). Frames are dropped, never queued, for slow viewers. The first viewer of a lease
-turns the host's frame stream on (``StreamControl``), the last one turns it off.
+needs no key until then, so that message is looked at only if it is text of at most :data:`MAX_FIRST_MESSAGE_BYTES`
+(else the socket closes with 1009, unparsed) and is then read strictly (an object whose ``ticket`` is 64 lower-case
+hex). The socket then receives binary JPEG frames (the hub's SPF1 header stripped) and JSON text events
+``{"event": "ended", "reason": ...}``; a viewer only listens, so anything it sends ends its stream. The ``Origin``
+header, when present, must be in the allowlist (:func:`stream_origins`: the gateway's own public origin plus
+``GatewayConfig.allowed_origins``, e.g. the website whose console opens the stream). Frames are dropped, never
+queued, for slow viewers. The first viewer of a lease turns the host's frame stream on (``StreamControl``), the last
+one turns it off.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import secrets
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable
@@ -33,8 +37,11 @@ log = logging.getLogger(__name__)
 TICKET_TTL_MS = 60_000
 MAX_TICKETS_PER_LEASE = 4
 FIRST_MESSAGE_TIMEOUT_S = 10.0
+MAX_FIRST_MESSAGE_BYTES = 256  # {"ticket": "<64 hex>"} is under 80 bytes
 QUEUE_FRAMES = 2
 WS_POLICY_VIOLATION = 1008
+WS_TOO_BIG = 1009
+_TICKET = re.compile(r"[0-9a-f]{64}")
 
 StreamControlFn = Callable[[str, bool], Awaitable[None]]
 LeaseActiveFn = Callable[[str], bool]
@@ -160,33 +167,40 @@ class StreamHub:
                         await self._control(lease_id, False)
 
     async def _check_ticket(self, ws: WebSocket, lease_id: str) -> bool:
+        ticket = None
         try:
             async with asyncio.timeout(FIRST_MESSAGE_TIMEOUT_S):
-                first = await ws.receive_text()
-            ticket = json.loads(first).get("ticket")
-        except (TimeoutError, ValueError, AttributeError, KeyError, WebSocketDisconnect):
-            ticket = None
+                first = await ws.receive()
+        except (TimeoutError, WebSocketDisconnect, RuntimeError):
+            pass  # no ticket in time
+        else:
+            if first["type"] == "websocket.disconnect":
+                return False
+            text = first.get("text")
+            if text is None or len(text) > MAX_FIRST_MESSAGE_BYTES:  # binary or too long: never parsed
+                await _close(ws, WS_TOO_BIG, "the first message must be a ticket of a few bytes")
+                return False
+            ticket = _ticket_of(text)
         active = self._is_active is not None and self._is_active(lease_id)
-        if not isinstance(ticket, str) or not self.redeem(ticket, lease_id) or not active:
-            with contextlib.suppress(RuntimeError, OSError):
-                await ws.close(code=WS_POLICY_VIOLATION, reason="invalid ticket or lease not active")
+        if ticket is None or not self.redeem(ticket, lease_id) or not active:
+            await _close(ws, WS_POLICY_VIOLATION, "invalid ticket or lease not active")
             return False
         return True
 
     @staticmethod
     async def _pump(ws: WebSocket, queue: asyncio.Queue[bytes | str]) -> None:
-        async def watch_close() -> None:
-            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                while (await ws.receive())["type"] != "websocket.disconnect":
-                    pass
-
-        watcher = asyncio.create_task(watch_close())
+        """Send the queued frames and events until the lease ends or the viewer goes; anything the viewer sends
+        ends its stream (it is never read on)."""
+        listener = asyncio.create_task(ws.receive())
         try:
-            while not watcher.done():
+            while True:
                 getter = asyncio.create_task(queue.get())
-                done, _ = await asyncio.wait({getter, watcher}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({getter, listener}, return_when=asyncio.FIRST_COMPLETED)
                 if getter not in done:
                     getter.cancel()
+                    message = None if listener.cancelled() or listener.exception() else listener.result()
+                    if message is not None and message["type"] != "websocket.disconnect":
+                        await _close(ws, WS_POLICY_VIOLATION, "viewers send nothing")
                     return
                 item = getter.result()
                 if isinstance(item, bytes):
@@ -198,9 +212,24 @@ class StreamHub:
         except (WebSocketDisconnect, RuntimeError, OSError):
             return
         finally:
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
+            listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                await listener
+
+
+def _ticket_of(text: str) -> str | None:
+    """The ticket of a first message ``{"ticket": "<64 lower-case hex>"}``, or None."""
+    try:
+        message = json.loads(text)
+    except ValueError:
+        return None
+    ticket = message.get("ticket") if isinstance(message, dict) else None
+    return ticket if isinstance(ticket, str) and _TICKET.fullmatch(ticket) else None
+
+
+async def _close(ws: WebSocket, code: int, reason: str) -> None:
+    with contextlib.suppress(RuntimeError, OSError):
+        await ws.close(code=code, reason=reason)
 
 
 def _offer(queue: asyncio.Queue[bytes | str], item: bytes | str) -> None:

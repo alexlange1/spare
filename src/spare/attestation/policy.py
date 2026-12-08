@@ -8,13 +8,17 @@ Every check produces :class:`Violation` objects naming a :class:`Rule`. Each rul
 * ``shadow`` — a violation is reported (``shadow_reasons``) but does not reject;
 * ``off`` — the rule is ignored.
 
-Defaults: every rule enforces, except ``unknown_tag`` and ``rkp_required`` which start in shadow. The
-cryptographic core rules (``root``, ``chain``, ``bundle_sig``) can only be relaxed on dev networks, and a *fatal*
-violation (input that cannot be parsed at all) always rejects whatever the mode.
+Defaults: every rule enforces, except ``unknown_tag``, ``rkp_required`` and ``factory_layers`` which start in
+shadow. The core rules (``root``, ``chain``, ``bundle_sig``, and ``challenge``, which binds ``K_id`` to one miner
+hotkey and so decides who owns a ``device_pub``) can only be relaxed on dev networks, and a *fatal* violation (input
+that cannot be parsed at all) always rejects whatever the mode.
 
 ``rkp_required``: a phone whose attested model is in ``PolicyConfig.rkp_required_models`` (models that ship with
 remote key provisioning) must present RKP chains for both keys. A factory (keybox) chain on such a model is what a
 leaked keybox produces: whoever holds one can sign any attestation.
+
+``factory_layers``: a factory chain longer than Google's (leaf, batch key, Google's intermediate, root). Only the
+holder of a batch key can put certificates below it, for example one per phone to vary what sits under the leaf.
 
 This module also holds the record-level checks (security level, root of trust, key parameters, app id, ID
 fields, patch age, provisioning info). They are pure functions of parsed records and an explicit time.
@@ -83,6 +87,7 @@ class Rule(StrEnum):
     ANCHOR = "anchor"
     FRESHNESS = "freshness"
     RKP_REQUIRED = "rkp_required"
+    FACTORY_LAYERS = "factory_layers"
 
 
 RULE_REASON: Mapping[Rule, RejectReason] = MappingProxyType({
@@ -106,10 +111,11 @@ RULE_REASON: Mapping[Rule, RejectReason] = MappingProxyType({
     Rule.ANCHOR: RejectReason.ANCHOR,
     Rule.FRESHNESS: RejectReason.STALE_BUNDLE,
     Rule.RKP_REQUIRED: RejectReason.RKP_REQUIRED,
+    Rule.FACTORY_LAYERS: RejectReason.FACTORY_FANOUT,  # a keybox signal like the fan-out of one batch key
 })
 
-CORE_RULES = frozenset({Rule.ROOT, Rule.CHAIN, Rule.BUNDLE_SIG})
-SHADOW_BY_DEFAULT = frozenset({Rule.UNKNOWN_TAG, Rule.RKP_REQUIRED})
+CORE_RULES = frozenset({Rule.ROOT, Rule.CHAIN, Rule.CHALLENGE, Rule.BUNDLE_SIG})
+SHADOW_BY_DEFAULT = frozenset({Rule.UNKNOWN_TAG, Rule.RKP_REQUIRED, Rule.FACTORY_LAYERS})
 DEFAULT_MODES: Mapping[Rule, Mode] = MappingProxyType(
     {rule: (Mode.SHADOW if rule in SHADOW_BY_DEFAULT else Mode.ENFORCE) for rule in Rule})
 

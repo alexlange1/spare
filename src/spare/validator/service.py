@@ -311,7 +311,7 @@ class ValidatorService:
 def uvicorn_config(app: FastAPI, host: str, port: int) -> uvicorn.Config:
     """The embedded server's config: no lifespan, no access log (requests are logged by the app's events)."""
     return uvicorn.Config(app, host=host, port=port, lifespan="off", log_config=None, access_log=False,
-                          ws_max_size=8 * 1024 * 1024)
+                          ws_max_size=8 * 1024 * 1024, ws_per_message_deflate=False)
 
 
 def _resolve_ip(host: str) -> str:

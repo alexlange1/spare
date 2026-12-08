@@ -5,20 +5,37 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import socket
+import time
 from typing import Any
 
 import pytest
 import websockets
 
-from spare.gateway.hub import HOST_FAULTS
+from spare.gateway import hub as hub_module
+from spare.gateway import stream as stream_module
+from spare.gateway.hub import HOST_FAULTS, HostGone
 from spare.gateway.leases import RECEIPTS_REJECTED, RECEIPTS_STALLED
+from spare.net.btauth import websocket_headers
+from spare.protocol.common import new_nonce_hex
 from spare.protocol.devices import DeviceStatus
-from spare.protocol.hub import Ack, DeviceUpdate, Hello, LeaseEnded, LeaseStop, ReceiptPush, Welcome
+from spare.protocol.hub import (
+    MAX_HOST_MESSAGE_BYTES,
+    Ack,
+    DeviceUpdate,
+    Hello,
+    LeaseEnded,
+    LeaseExpiry,
+    LeaseStop,
+    Ping,
+    ReceiptPush,
+    Welcome,
+)
 from spare.protocol.leases import EndReason
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.renter import LeaseClosed
 
-from .env import Env, phone, until
+from .env import Env, EnvFactory, phone, until
 from .host import _GATEWAY_MESSAGE, TestHost
 
 
@@ -276,3 +293,161 @@ async def test_host_fault_metrics_have_a_fixed_set_of_labels(env: Env) -> None:
         assert await close_code(ws) == 1008
     assert len(HOST_FAULTS.samples()) <= before + 1
     assert HOST_FAULTS.value(reason="bad_message") == bad + 20
+
+
+# ---------------------------------------------------------------------------------------------- round 3
+
+
+def pings(host: TestHost) -> int:
+    return sum(1 for m in host.received if isinstance(m, Ping))
+
+
+async def test_nothing_reaches_a_host_before_its_welcome(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PROT2-3: the hub published a new socket, then verified its Hello's chains before Welcome; a Ping, LeaseStop or
+    LeaseExpiry sent meanwhile reached the host first and broke its handshake."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    await host.drop()
+    announce = env.gw.registry.announce
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.5)  # a cold identity cache after a gateway restart
+        return await announce(*args, **kwargs)
+
+    monkeypatch.setattr(env.gw.registry, "announce", slow)
+    ws = await host.open_socket()
+    await ws.send((await host.hello()).model_dump_json())
+    await until(lambda: env.gw.hub.connection(host.hotkey) is not None)
+    lid = "ls_" + "0" * 24
+    sends = asyncio.gather(env.gw.hub.send_to(host.hotkey, Ping(t_ms=1)),
+                           env.gw.hub.send_to(host.hotkey, LeaseStop(lease_id=lid, reason=EndReason.RELEASED)),
+                           env.gw.hub.send_to(host.hotkey, LeaseExpiry(lease_id=lid, expires_ms=1)))
+    assert isinstance(_GATEWAY_MESSAGE.validate_json(await asyncio.wait_for(ws.recv(), 5)), Welcome)
+    assert await sends == [True, True, True]
+    seen: set[type] = set()
+    while not {Ping, LeaseStop, LeaseExpiry} <= seen:
+        seen.add(type(_GATEWAY_MESSAGE.validate_json(await asyncio.wait_for(ws.recv(), 5))))
+    await ws.close()
+
+
+async def test_a_host_that_stops_reading_is_dropped_and_holds_nothing_up(env: Env,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """security NEW-1: a host that kept its TCP window shut wedged every send to it forever: it was never detached,
+    its phones stayed admitted, relayed nonces hung past their timeout, the shared ping loop stalled and the gateway
+    could not shut down."""
+    monkeypatch.setattr(hub_module, "HOST_SEND_TIMEOUT_S", 1.0)
+    attacker = await env.add_host(0, [phone(0)])
+    honest = await env.add_host(1, [phone(1)])
+    await env.admitted(2)
+    pub = attacker.device_pubs[0]
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"device_pub": pub, "max_minutes": 1})).json()["lease_id"]
+    receipt = env.gw.leases._live[lid].receipts[0]  # noqa: SLF001 - a real receipt of the attacker's own lease
+    await client.delete(f"/v1/leases/{lid}")
+    await attacker.drop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.connect(("127.0.0.1", env.port))
+    headers = websocket_headers(attacker.miner, env.hub_url, receiver_ss58=env.owner.hotkey_ss58)
+    raw = await websockets.connect(env.hub_url, sock=sock, additional_headers=headers, compression=None, max_queue=1,
+                                   ping_interval=None)
+    await raw.send((await attacker.hello()).model_dump_json())
+    assert isinstance(_GATEWAY_MESSAGE.validate_json(await asyncio.wait_for(raw.recv(), 5)), Welcome)
+    conn = env.gw.hub.connection(attacker.hotkey)
+    assert conn is not None
+    started = time.monotonic()
+    for i in range(100_000):  # every replayed receipt of its ended lease is acknowledged; the Acks are never read
+        try:
+            await asyncio.wait_for(raw.send(ReceiptPush(lease_id=lid, receipt=receipt, outbox_id=i + 1)
+                                            .model_dump_json()), 1.0)
+        except (TimeoutError, websockets.ConnectionClosed):
+            break
+    timing = env.settings.timing
+    await until(lambda: conn.detached, within=1.0 + 3 * timing.hub_ping_s + 2)
+    assert time.monotonic() - started < 30
+    device = env.gw.registry.get(pub)
+    assert env.gw.hub.connection(attacker.hotkey) is None and (device is None or not device.admitted)
+    with pytest.raises(HostGone):
+        await asyncio.wait_for(env.gw.hub.request_nonce(pub, new_nonce_hex(), env.validator.hotkey_ss58, 0.5), 1.5)
+    before = pings(honest)
+    await asyncio.sleep(2.5 * timing.hub_ping_s)
+    assert pings(honest) > before and honest.connected
+    started = time.monotonic()
+    await env.stop_gateway()
+    assert time.monotonic() - started < 5
+    raw.transport.abort()
+
+
+async def test_a_host_that_answers_no_pings_is_dropped(make_env: EnvFactory) -> None:
+    env = await make_env(settings_kwargs={"timing": {"hub_ping_s": 0.3}})
+    honest = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    silent = TestHost(ws_url=env.hub_url, miner=env.miners[1], owner_hotkey=env.owner.hotkey_ss58, phones=[],
+                      chain=env.chain, attest_period_blocks=honest.attest_period_blocks, receipt_interval_s=0.5)
+    faults = HOST_FAULTS.value(reason="no_pong")
+    ws = await silent.open_socket()
+    await ws.send(Hello(miner_hotkey=silent.hotkey, host_version="silent", boot_ms=0).model_dump_json())
+    await until(lambda: env.gw.hub.connection(silent.hotkey) is not None)
+    await until(lambda: env.gw.hub.connection(silent.hotkey) is None, within=3)
+    assert HOST_FAULTS.value(reason="no_pong") == faults + 1
+    assert honest.connected and env.gw.hub.connection(honest.hotkey) is not None
+    with pytest.raises(websockets.ConnectionClosed):
+        for _ in range(100):
+            await asyncio.wait_for(ws.recv(), 5)
+
+
+async def test_no_websocket_compression_is_negotiated(env: Env) -> None:
+    """INC-SEC-2: with permessage-deflate, 8 KiB on the wire inflated to 8 MiB before any check."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    ws = await host.open_socket()  # the websockets client offers permessage-deflate
+    assert "Sec-WebSocket-Extensions" not in ws.response.headers
+    await ws.close()
+    stream = await websockets.connect(f"ws://127.0.0.1:{env.port}/v1/leases/ls_{'0' * 24}/stream")
+    assert "Sec-WebSocket-Extensions" not in stream.response.headers
+    await stream.close()
+
+
+async def test_an_oversized_hub_message_is_refused_before_it_is_parsed(env: Env,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    parsed: list[int] = []
+    parse = hub_module._parse
+
+    def counting(text: str) -> Any:
+        parsed.append(len(text))
+        return parse(text)
+
+    monkeypatch.setattr(hub_module, "_parse", counting)
+    faults = HOST_FAULTS.value(reason="message_too_large")
+    await host.send_raw("x" * (MAX_HOST_MESSAGE_BYTES + 1))
+    await until(lambda: not host.connected)
+    assert HOST_FAULTS.value(reason="message_too_large") == faults + 1 and parsed == []
+
+
+async def test_the_live_stream_reads_only_a_small_text_ticket(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """INC-SEC-2: the anonymous live-stream socket ran json.loads on its first message, whatever its size."""
+    await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 1})).json()["lease_id"]
+    parsed: list[str] = []
+    ticket_of = stream_module._ticket_of
+    monkeypatch.setattr(stream_module, "_ticket_of", lambda text: parsed.append(text) or ticket_of(text))
+    url = f"ws://127.0.0.1:{env.port}/v1/leases/{lid}/stream"
+
+    async def first(message: str | bytes) -> int:
+        ws = await websockets.connect(url, max_size=None)
+        await ws.send(message)
+        return await close_code(ws)
+
+    assert await first("x" * 1_000_000) == 1009 and await first(b"\x00" * 64) == 1009 and parsed == []
+    ticket = (await client.post(f"/v1/leases/{lid}/view-ticket")).json()["ticket"]
+    assert await first(json.dumps({"ticket": ticket.upper()})) == 1008  # read strictly: 64 lower-case hex
+    ticket = (await client.post(f"/v1/leases/{lid}/view-ticket")).json()["ticket"]
+    ws = await websockets.connect(url)
+    await ws.send(json.dumps({"ticket": ticket}))
+    assert isinstance(await asyncio.wait_for(ws.recv(), 5), bytes)  # frames flow
+    await ws.send("a viewer only listens")
+    assert await close_code(ws) == 1008

@@ -2,8 +2,10 @@
 
 A chain is DER certificates, **leaf first**, root last. Checks:
 
-* length 2..8, every certificate parses, each one is directly issued by the next (issuer name + signature,
-  ``verify_directly_issued_by``) and the root is self-issued;
+* length 2..8, every certificate parses, every key that signs (certificates 1 onwards) is one Google's attestation
+  CAs use (EC P-256 or P-384, RSA up to 4096 bits with e = 65537; anything else is refused before any signature is
+  checked, so a crafted chain cannot buy milliseconds of RSA per check), each certificate is directly issued by the
+  next (issuer name + signature, ``verify_directly_issued_by``) and the root is self-issued;
 * the root is pinned by SPKI SHA-256 (:class:`~spare.attestation.roots.TrustAnchors`);
 * the KeyDescription extension (``...2.1.17``) is on the leaf and only there; the RKP provisioning-info
   extension (``...2.1.30``), if present, is on certificate 1 only;
@@ -14,6 +16,11 @@ A chain is DER certificates, **leaf first**, root last. Checks:
   is fine: ``K_ser`` is created after its anchor block anyway (its challenge commits to the anchor hash), so an
   RKP key provisioned later in the period is legitimate. The leaf's dates are set by the device and are never
   checked.
+
+Chain kinds are read by position from the root, because only the certificates Google issues are beyond a key
+holder's reach (:func:`chain_kind`): an RKP chain is exactly Google's RKP shape, and the batch key of a factory
+(keybox) chain is the certificate two below the root (:attr:`ChainReport.factory_batch`). A factory chain longer
+than Google's is reported under ``factory_layers`` (shadow by default).
 
 :func:`verify_chain` is total: ``cryptography`` parses names, keys and dates lazily, so :func:`_load` reads every
 field the checks use while loading, and anything that still fails maps to a fatal ``CHAIN`` violation.
@@ -33,6 +40,7 @@ from enum import Enum
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
 from ..protocol.common import MAX_CERT_BYTES
@@ -46,10 +54,15 @@ OID_KEY_DESCRIPTION = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.1.17")
 OID_PROVISIONING_INFO = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.1.30")
 MIN_CHAIN_LENGTH = 2
 MAX_CHAIN_LENGTH = 8
+RKP_CHAIN_LENGTH = 5  # leaf, attestation key (O=TEE|StrongBox), Droid CA3, Droid CA2, root
+FACTORY_CHAIN_LENGTH = 4  # leaf, batch key, Google's factory intermediate, root
+ISSUER_CURVES = (ec.SECP256R1, ec.SECP384R1)
+MAX_ISSUER_RSA_BITS = 4096
+ISSUER_RSA_EXPONENT = 65537
 
 
 class ChainKind(str, Enum):  # noqa: UP042 - keeps str() and format() of the members unchanged
-    RKP = "rkp"  # leaf <- O=TEE|StrongBox <- Droid CA3 <- Droid CA2 <- root
+    RKP = "rkp"  # exactly leaf <- O=TEE|StrongBox <- Droid CA3 <- Droid CA2 <- root
     FACTORY = "factory"  # keybox: intermediates carry a SERIALNUMBER RDN
     OTHER = "other"
 
@@ -79,9 +92,13 @@ class ChainReport:
 
     @property
     def factory_batch(self) -> str | None:
-        """For a factory (keybox) chain, the SPKI SHA-256 of cert 1: the batch attestation key many phones share,
-        and the key a leaked keybox signs with. None for other chains."""
-        return spki_sha256(self.certs[1]) if self.kind is ChainKind.FACTORY else None
+        """For a factory (keybox) chain, the SPKI SHA-256 of the batch attestation key many phones share, and the key
+        a leaked keybox signs with: the certificate two below the root (``leaf <- batch <- intermediate <- root``),
+        or the one below the root of a 3-certificate chain. Google issues it, so certificates a keybox holder adds
+        below it never change it. None for other chains."""
+        if self.kind is not ChainKind.FACTORY:
+            return None
+        return spki_sha256(self.certs[-3] if len(self.certs) >= FACTORY_CHAIN_LENGTH else self.certs[1])
 
 
 def chain_fingerprint(chain_der: Sequence[bytes]) -> str:
@@ -101,22 +118,40 @@ def _attribute(name: x509.Name, oid: x509.ObjectIdentifier) -> str | None:
     return value if isinstance(value, str) else value.decode("utf-8", errors="replace")
 
 
+def _google_ca(cert: x509.Certificate, common_name: str) -> bool:
+    return (_attribute(cert.subject, NameOID.COMMON_NAME) == common_name
+            and _attribute(cert.subject, NameOID.ORGANIZATION_NAME) == "Google LLC")
+
+
 def chain_kind(certs: Sequence[x509.Certificate]) -> ChainKind:
-    """RKP if an intermediate is ``CN=Droid CA2, O=Google LLC``; factory if one has a SERIALNUMBER RDN."""
-    intermediates = certs[1:-1]
-    for cert in intermediates:
-        if (_attribute(cert.subject, NameOID.COMMON_NAME) == "Droid CA2"
-                and _attribute(cert.subject, NameOID.ORGANIZATION_NAME) == "Google LLC"):
-            return ChainKind.RKP
-    if any(_attribute(cert.subject, NameOID.SERIAL_NUMBER) is not None for cert in intermediates):
+    """RKP only for Google's RKP shape, anchored at the root: exactly ``leaf <- O=TEE|StrongBox <- Droid CA3 <-
+    Droid CA2 <- root``. Whoever holds a key can issue any name below it, so a ``Droid CA2`` further down proves
+    nothing. Otherwise factory if an intermediate has a SERIALNUMBER RDN."""
+    if (len(certs) == RKP_CHAIN_LENGTH and _google_ca(certs[-2], "Droid CA2") and _google_ca(certs[-3], "Droid CA3")
+            and _attribute(certs[1].subject, NameOID.ORGANIZATION_NAME) in ("TEE", "StrongBox")):
+        return ChainKind.RKP
+    if any(_attribute(cert.subject, NameOID.SERIAL_NUMBER) is not None for cert in certs[1:-1]):
         return ChainKind.FACTORY
     return ChainKind.OTHER
 
 
+def _issuer_key_problem(cert: x509.Certificate) -> str | None:
+    """Why the key of a certificate that signs another one is not an attestation CA key, or None."""
+    key = cert.public_key()
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        return None if isinstance(key.curve, ISSUER_CURVES) else f"has an EC {key.curve.name} key"
+    if isinstance(key, rsa.RSAPublicKey):
+        if key.key_size > MAX_ISSUER_RSA_BITS or key.public_numbers().e != ISSUER_RSA_EXPONENT:
+            return "has an RSA key attestation CAs never use"
+        return None
+    return f"has a {type(key).__name__} key"
+
+
 def _load(chain_der: Sequence[bytes]) -> tuple[list[x509.Certificate], bytes | None, list[Violation]]:
     """Parse every certificate and read every field the checks use (key, names, serial, dates), so a malformed
-    certificate is one fatal violation here rather than an exception in a later check. Returns the certificates
-    and the leaf's SubjectPublicKeyInfo."""
+    certificate is one fatal violation here rather than an exception in a later check, and refuse issuer keys no
+    attestation CA uses before any signature is checked. Returns the certificates and the leaf's
+    SubjectPublicKeyInfo."""
     if not MIN_CHAIN_LENGTH <= len(chain_der) <= MAX_CHAIN_LENGTH:
         return [], None, [Violation(Rule.CHAIN, f"chain length {len(chain_der)} outside 2..8", fatal=True)]
     certs: list[x509.Certificate] = []
@@ -131,8 +166,11 @@ def _load(chain_der: Sequence[bytes]) -> tuple[list[x509.Certificate], bytes | N
         try:
             spkis.append(spki_der(cert))
             _ = (cert.serial_number, cert.subject, cert.issuer, cert.not_valid_after_utc)
+            problem = _issuer_key_problem(cert) if index else None  # the leaf's key signs no certificate
         except Exception as exc:  # an unsupported key, a malformed name or date
             return [], None, [Violation(Rule.CHAIN, f"cert {index} is malformed ({type(exc).__name__})", fatal=True)]
+        if problem is not None:
+            return [], None, [Violation(Rule.CHAIN, f"cert {index} {problem}", fatal=True)]
         certs.append(cert)
     return certs, spkis[0], []
 
@@ -223,6 +261,8 @@ def verify_chain(chain_der: Sequence[bytes], anchors: TrustAnchors, *, expiry: E
         if root_label is None:
             violations.append(Violation(Rule.ROOT, "root is not a pinned attestation root"))
         kind = chain_kind(certs)
+        if kind is ChainKind.FACTORY and len(certs) > FACTORY_CHAIN_LENGTH:
+            violations.append(Violation(Rule.FACTORY_LAYERS, f"factory chain of {len(certs)} certificates"))
         violations.extend(_check_signatures(certs))
         violations.extend(_check_validity(certs, kind, expiry, as_of))
         kd, provisioning, extension_problems = _check_extensions(certs)

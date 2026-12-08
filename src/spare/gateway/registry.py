@@ -7,13 +7,14 @@
 An announcement that proves nothing never takes, blocks or redirects a ``device_pub``: it is kept for its socket
 only, to show why the phone is not admitted, and dropped when that socket lets go of it. A proven announcement
 replaces such a record. Two hotkeys can both prove one ``device_pub`` only with a leaked keybox; the live holder
-then keeps it.
+then keeps it. An announcement whose socket closed while its chain was verified binds nothing, and a ``DeviceGone``
+changes only a phone of the socket that sends it (:meth:`Registry.gone`).
 
 A phone is **admitted** (rentable when idle) only while all of these hold:
 
 1. it is owned (above);
 2. a bundle for the current or previous attestation period verifies, with the anchor block hash and timestamp
-   read from the chain by the gateway itself;
+   read from the chain by the gateway itself, and no bundle of the current period was refused as revoked;
 3. the announced :class:`~spare.protocol.devices.DeviceSpec` names the attested device (manufacturer, brand, model,
    model slug). Android release, SDK and patch level change with every OTA update, so they are not compared:
    offers and the ``android_min`` filter take the release from the attestation;
@@ -21,18 +22,25 @@ A phone is **admitted** (rentable when idle) only while all of these hold:
    for that ``device_id``, persisted by the gateway across restarts) wins whenever it is otherwise admissible;
    another phone with that ``device_id`` is admitted only while no other one is admitted and the keeper is away
    (so a clone can neither block the original nor take its place after a reconnect or a gateway restart);
-5. its host socket is connected and the host reports it ``available`` (or ``leased`` by our own lease).
+5. its host socket is connected and the host reports it ``available`` (or ``leased`` by our own lease);
+6. the phone itself proved that it is alive within the liveness window (:meth:`Registry.mark_alive`: the gateway's
+   own nonces, :mod:`spare.gateway.liveness`, and a lease's ``LeaseReady`` and accepted receipts).
+   A phone announced again on a socket (after ``DeviceGone`` or a reconnect) needs a new proof, so a host cannot
+   keep a phone that cannot sign admitted on its word alone.
 
 **Bundles.** Only an owned phone's bundles are taken, only for the previous, current or next attestation period
 and only with that period's anchor block (checked before any chain read). Once a period has an ``ok`` verdict
-it stands; a rejected bundle may be replaced up to :data:`MAX_BUNDLES_PER_PERIOD` times per period. A bundle that
-cannot be checked yet (no status list, anchor not produced, chain unreachable) waits and is checked again by
-:meth:`Registry.reverify`. Verification runs in a worker thread. Only bundles that verified are relayed.
+it stands, until a new status list lists one of its certificates (then it becomes a ``revoked`` rejection, as on
+validators); a rejected bundle may be replaced up to :data:`MAX_BUNDLES_PER_PERIOD` times per period. A bundle
+that cannot be checked yet (no status list, anchor not produced, chain unreachable) waits and is checked again by
+:meth:`Registry.reverify`; one whose anchor block is beyond the head costs no chain read until the attestation-period
+loop has moved the head past it. Verification runs on the attestation verifier's threads. Only bundles that
+verified are relayed.
 
 **Bounds.** At most :data:`~spare.protocol.hub.MAX_DEVICES_PER_HOST` announced phones per socket (the hub enforces
-it); records of offline phones without a lease are dropped after ``offline_ttl_ms`` (the keepers are persisted);
-the duplicate rule looks only at phones sharing a ``device_id`` (an index), and the full re-evaluation runs once
-per attestation period.
+it); records of offline phones without a lease are dropped after ``offline_ttl_ms`` (:meth:`Registry.evict_offline`,
+once per liveness tick; the keepers are persisted); the duplicate rule looks only at phones sharing a ``device_id``
+(an index), and the full re-evaluation runs once per attestation period.
 
 The published allocation rule (ARCHITECTURE §7): among rentable phones that match the filter, take the one
 idle the longest; ties go to the lowest ``SHA256(lease_id || device_pub)`` (ASCII concatenation). The
@@ -41,11 +49,10 @@ candidates (``device_pub|idle_since_ms``) are recorded in the leaf.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from ..attestation.bundle import (
@@ -55,7 +62,7 @@ from ..attestation.bundle import (
     proves_ownership,
     verify_bundle,
 )
-from ..attestation.cache import AnchorCache, IdentityCache
+from ..attestation.cache import AnchorCache, IdentityCache, run_verifier
 from ..attestation.status import StatusList
 from ..chain.adapter import ChainAdapter, ChainError
 from ..ledger.leaves import Candidate
@@ -97,6 +104,7 @@ class Device:
     lease_id: str | None = None
     idle_since_ms: int | None = None
     offline_since_ms: int | None = None
+    alive_ms: int | None = None  # the newest proof that the phone is alive, on its current socket
     admitted: bool = False
     admitted_ms: int | None = None
     reasons: tuple[str, ...] = ()
@@ -115,7 +123,11 @@ class Device:
         return self.announcement.host.country
 
     def best_verdict(self, current_period: int) -> BundleVerdict | None:
-        """The ok verdict for the current period, else for the previous one."""
+        """The ok verdict for the current period, else for the previous one; none once the current period's bundle
+        was refused as revoked (a revoked key never falls back to an older bundle)."""
+        current = self.verdicts.get(current_period)
+        if current is not None and RejectReason.REVOKED in current.reasons:
+            return None
         for period in (current_period, current_period - 1):
             verdict = self.verdicts.get(period)
             if verdict is not None and verdict.ok:
@@ -134,18 +146,21 @@ def allocation_key(lease_id: str, device: Device) -> tuple[int, bytes]:
 
 
 class Registry:
-    """In-memory device registry (rebuilt from host announcements after a restart)."""
+    """In-memory device registry (rebuilt from host announcements after a restart).
+
+    ``liveness_window_ms``: how old a phone's newest liveness proof may be for it to stay admitted (2 liveness
+    intervals plus the clock tolerance, so one lost proof does not withdraw it)."""
 
     def __init__(self, chain: ChainAdapter, clock: Clock, status_list: Callable[[], StatusList | None], *,
-                 attest_period_blocks: int, price_uusd_per_min: int, offline_ttl_ms: int,
+                 attest_period_blocks: int, price_uusd_per_min: int, offline_ttl_ms: int, liveness_window_ms: int,
                  config: VerifierConfig | None = None) -> None:
-        self._chain = chain
         self._config = config
         self._attest_period_blocks = attest_period_blocks
         self._clock = clock
         self._status_list = status_list
         self._price = price_uusd_per_min
         self._offline_ttl_ms = offline_ttl_ms
+        self._liveness_window_ms = liveness_window_ms
         self._devices: dict[str, Device] = {}
         self._by_device_id: dict[str, set[str]] = {}
         self._identities = IdentityCache()
@@ -249,6 +264,12 @@ class Registry:
                              idle_since_ms=None if leased else d.idle_since_ms))
         return out
 
+    def liveness_targets(self) -> list[Device]:
+        """Owned phones on a connected socket: the gateway's liveness nonces go to those without a recent proof (a
+        leased phone's receipts normally prove it, so it is asked only while its lease is starting or ending)."""
+        return [d for d in self._devices.values()
+                if d.owned and d.conn_id is not None and d.identity_spki_der is not None]
+
     def relay_bundles(self) -> list[AttestationBundle]:
         """Bundles that verified, of connected phones, for the current and previous attestation period."""
         out = []
@@ -263,17 +284,21 @@ class Registry:
 
     # ------------------------------------------------------------------ host events
 
-    async def announce(self, conn_id: int, miner_hotkey: str, announcement: DeviceAnnouncement) -> Device | None:
+    async def announce(self, conn_id: int, miner_hotkey: str, announcement: DeviceAnnouncement, *,
+                       live: Callable[[], bool] = lambda: True) -> Device | None:
         """Record an announcement made on host socket ``conn_id``.
 
         Returns the phone's record (``owned`` when the announcement proved the ``device_pub``), or None when the
-        announcement was ignored: it proves nothing and the ``device_pub`` is owned or announced on another live
-        socket, or it proves a ``device_pub`` that another hotkey holds live (a leaked keybox). Never raises for
-        bad input and never blocks anyone.
+        announcement was ignored: the socket is no longer ``live`` once the chain is verified (it closed or was
+        replaced meanwhile), it proves nothing and the ``device_pub`` is owned or announced on another live socket,
+        or it proves a ``device_pub`` that another hotkey holds live (a leaked keybox). A phone bound to another
+        socket than before needs a new liveness proof. Never raises for bad input and never blocks anyone.
         """
         pub = announcement.device_pub
         identity = await self._identities.verdict([b64d(c) for c in announcement.identity_chain],
                                                   miner_hotkey=miner_hotkey, config=self._verifier())
+        if not live():  # nothing below awaits, so a record is bound only to a socket that is still there
+            return None
         owned = proves_ownership(identity, pub)
         existing = self._devices.get(pub)
         if owned:
@@ -294,18 +319,25 @@ class Registry:
             device = Device(device_pub=pub, miner_hotkey=miner_hotkey, announcement=announcement, conn_id=conn_id,
                             owned=owned)
             self._replace(existing, device)
+        if device.conn_id != conn_id:
+            device.alive_ms = None  # announced on another socket than its proof: it proves itself again
         device.announcement, device.conn_id, device.identity = announcement, conn_id, identity
         device.offline_since_ms = None
         self._evaluate(device)
         return device
 
-    def gone(self, conn_id: int, device_pub: str) -> None:
+    def gone(self, conn_id: int, device_pub: str) -> bool:
+        """The host of socket ``conn_id`` reports ``device_pub`` gone. Returns True if the phone was on that socket
+        (an owned phone goes offline, an unproven record is dropped); False if another socket or nobody holds it,
+        and then nothing changes."""
         device = self._devices.get(device_pub)
-        if device is not None and device.conn_id == conn_id:
-            self._went_offline(device)
+        if device is None or device.conn_id != conn_id:
+            return False
+        self._went_offline(device)
+        return True
 
     def disconnect(self, conn_id: int) -> list[Device]:
-        """Mark every phone of a closed host socket offline. Returns them."""
+        """Mark every phone of a closed host socket offline (idempotent). Returns them."""
         lost = [d for d in self._devices.values() if d.conn_id == conn_id]
         for device in lost:
             self._went_offline(device)
@@ -317,8 +349,28 @@ class Registry:
             self._remove(device)
             return
         device.conn_id = None
+        device.alive_ms = None
         device.offline_since_ms = self._clock()
         self._evaluate(device)
+
+    def mark_alive(self, device_pub: str, now_ms: int) -> None:
+        """``device_pub`` proved at ``now_ms`` that it is alive: it signed one of the gateway's liveness nonces, or
+        its lease's ``LeaseReady`` or a receipt was accepted. Admission needs a proof within the liveness window.
+        Ignored for a phone that is unknown, unproven or offline (a reconnect needs a proof of its own)."""
+        device = self._devices.get(device_pub)
+        if device is None or not device.owned or device.conn_id is None:
+            return
+        if device.alive_ms is None or now_ms > device.alive_ms:
+            device.alive_ms = now_ms
+            if not device.admitted:
+                self._evaluate(device)
+
+    def check_liveness(self) -> None:
+        """Withdraw the admitted phones whose newest liveness proof left the window (each liveness tick)."""
+        cutoff = self._clock() - self._liveness_window_ms
+        for device in [d for d in self._devices.values()
+                       if d.admitted and (d.alive_ms is None or d.alive_ms < cutoff)]:
+            self._evaluate(device)
 
     async def add_bundle(self, conn_id: int, bundle: AttestationBundle) -> BundleVerdict | None:
         """Take a bundle pushed on ``conn_id`` and verify it (or keep it waiting, see the module docstring).
@@ -348,20 +400,19 @@ class Registry:
         return await self._verify(device, period)
 
     async def _verify(self, device: Device, period: int) -> BundleVerdict | None:
-        """Verify ``device``'s waiting bundle of ``period`` if it can be checked now; None if it keeps waiting."""
+        """Verify ``device``'s waiting bundle of ``period`` if it can be checked now; None if it keeps waiting (an
+        anchor block beyond the head costs no chain read: the attestation-period loop moves the head)."""
         key = (device.device_pub, period)
         status_list = self._status_list()
         if key in self._verifying or status_list is None:
             return device.verdicts.get(period)
         bundle = device.bundles[period]
+        if bundle.anchor_block > self._head:
+            return None
         self._verifying.add(key)
         try:
-            if bundle.anchor_block > self._head:
-                self.refresh(await self._chain.current_block())
-                if bundle.anchor_block > self._head:
-                    return None
             anchor = await self._anchors.anchor(bundle.anchor_block, final=bundle.anchor_block <= self._finalized)
-            verdict = await asyncio.to_thread(
+            verdict = await run_verifier(
                 verify_bundle, bundle, config=self._verifier(), anchor=anchor,
                 current_attest_period=self._attest_period, status_list=status_list,
                 now=datetime.fromtimestamp(self._clock() / 1000, UTC), identity=device.identity,
@@ -382,8 +433,10 @@ class Registry:
 
     async def reverify(self, *, stale_status_list: bool = False) -> None:
         """Verify the bundles that wait (each attestation-period tick and after a status-list refresh). With
-        ``stale_status_list`` (a fresh status list arrived), bundles rejected only for a stale list are checked
-        again too."""
+        ``stale_status_list`` (a new status list arrived), ok verdicts with a certificate on it become ``revoked``
+        rejections (:meth:`_revoke_listed`), and bundles rejected only for a stale list are checked again."""
+        if stale_status_list:
+            self._revoke_listed()
         for device in list(self._devices.values()):
             if not device.owned or device.conn_id is None:
                 continue
@@ -392,6 +445,29 @@ class Registry:
                                    if v.reasons == (RejectReason.STATUS_LIST_STALE,) and p in device.bundles}
             for period in sorted(device.pending):
                 await self._verify(device, period)
+
+    def _revoke_listed(self) -> None:
+        """Turn every ok verdict whose certificates the current status list names into a ``revoked`` rejection, as
+        validators do: the phone is withdrawn (its running lease is not touched) and does not fall back to an older
+        bundle."""
+        status_list = self._status_list()
+        if status_list is None:
+            return
+        for device in list(self._devices.values()):
+            revoked = {period: replace(verdict, ok=False, reasons=(RejectReason.REVOKED,), device_id=None)
+                       for period, verdict in device.verdicts.items()
+                       if verdict.ok and status_list.revoked_among(verdict.cert_serials)}
+            if not revoked:
+                continue
+            log.warning("a verified bundle's certificate was revoked", extra={
+                "event": "device_revoked", "device_pub": device.device_pub, "miner_hotkey": device.miner_hotkey})
+            freed = device.device_ids
+            device.verdicts.update(revoked)
+            self._index(device)
+            self._evaluate(device)
+            for device_id in freed:  # a phone it kept out as a duplicate may be admitted now
+                for other in self._same_device_id(device, device_id):
+                    self._evaluate(other)
 
     # ------------------------------------------------------------------ leases
 
@@ -411,8 +487,8 @@ class Registry:
     # ------------------------------------------------------------------ admission
 
     def refresh(self, head: int, finalized: int | None = None) -> None:
-        """Advance to chain ``head`` (and ``finalized``). A new attestation period drops older bundles and
-        re-evaluates every phone (admitted first); offline phones past the TTL are dropped on every call."""
+        """Advance to chain ``head`` (and ``finalized``). Only a new attestation period costs more than O(1): it drops
+        older bundles and re-evaluates every phone (admitted first)."""
         self._head = max(self._head, head)
         if finalized is not None:
             self._finalized = max(self._finalized, finalized)
@@ -429,6 +505,10 @@ class Registry:
             ordered = sorted(self._devices.values(), key=lambda d: (not d.admitted, d.admitted_ms or 0, d.device_pub))
             for device in ordered:
                 self._evaluate(device)
+
+    def evict_offline(self) -> None:
+        """Forget the offline phones without a lease whose host left more than ``offline_ttl_ms`` ago (each liveness
+        tick)."""
         cutoff = self._clock() - self._offline_ttl_ms
         for device in [d for d in self._devices.values() if d.conn_id is None and d.lease_id is None
                        and d.offline_since_ms is not None and d.offline_since_ms <= cutoff]:
@@ -501,6 +581,8 @@ class Registry:
             reasons.append("host_status_leased")
         elif status not in (DeviceStatus.AVAILABLE, DeviceStatus.LEASED):
             reasons.append(f"host_status_{status.value}")
+        if device.alive_ms is None or device.alive_ms < self._clock() - self._liveness_window_ms:
+            reasons.append("no_liveness")
         return reasons
 
     def _evaluate(self, device: Device) -> None:
