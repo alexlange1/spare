@@ -56,6 +56,24 @@ async def test_good_periods(world: World, service: ValidatorService) -> None:
     assert _own(world, await _check(world, service)) == verdicts
 
 
+async def test_periods_before_the_gateways_first_are_neither_good_nor_bad(world: World,
+                                                                           service: ValidatorService) -> None:
+    """Lead decision P: the periods before the gateway's first ledger period were judged unchained (there is no file
+    for them) and the status API showed them, so the website painted them red; scoring and the status leave them
+    out (they add nothing, like a period with up_ms 0)."""
+    await world.advance(8)
+    verdicts = await _check(world, service)
+    first = world.gateway.first_period
+    assert {verdicts[p] for p in verdicts if p < first} == {V.UNCHAINED}  # still judged by the ledger checks
+    assert await service.store.meta_int(META_FIRST_LEDGER_PERIOD) == first
+    current = await service.runner.score_round()
+    assert current is not None and current.window.first_period < first <= current.window.last_period
+    assert [p.period for p in current.inputs.periods] == list(range(first, current.window.last_period + 1))
+    status = await service.runner.status()
+    assert sorted(status.periods) == list(range(first, current.window.last_period + 1))
+    assert set(status.periods.values()) == {V.GOOD}
+
+
 async def test_a_restart_is_never_taken_for_the_first_ledger_period(world: World, service: ValidatorService) -> None:
     """ECO2-1: a header with prev = zeros is the gateway's first period only when no file of the period before it is
     stored; a restart in the middle of the ledger never becomes it, also for a validator that starts after the real

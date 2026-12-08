@@ -410,10 +410,11 @@ class WeightRunner:
         return snapshots
 
     async def _periods(self, first: int, last: int) -> tuple[tuple[PeriodLedger, ...], dict[int, PeriodHeader]]:
-        """The periods ``[first, last]`` (none before period 0) with verdict, leaves, claims and, where the available
-        set verified, ``up_ms`` and each phone's entry (a GOOD period whose set is not verified yet adds no time); also
-        the headers of the GOOD ones."""
-        first = max(0, first)
+        """The periods ``[first, last]`` with verdict, leaves, claims and, where the available set verified, ``up_ms``
+        and each phone's entry (a GOOD period whose set is not verified yet adds no time); also the headers of the GOOD
+        ones. None before period 0, and none before the gateway's first ledger period: those are neither good nor bad
+        (lead decision P), so they add nothing, like a period with ``up_ms`` 0, and the status leaves them out."""
+        first = max(0, first, await self._store.meta_int(META_FIRST_LEDGER_PERIOD) or 0)
         verdicts = await self._store.period_verdicts(first, last)
         available = await self._store.verified_available(first, last)
         ledgers, headers = [], {}
