@@ -246,6 +246,36 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   moves to schema 4 and starts its ledger checks over from the gateway's head (the stored period files of the old
   format are dropped).
 
+## Messaging, links and safety rails
+
+* Every process checks the chain it connected to against `SPARE_NETWORK` before anything else: mock and local refuse
+  Finney's and testnet's genesis, test and finney require their own. A local network needs `SPARE_CHAIN_ENDPOINT`
+  (the scripts always set it), and stake burns are sent unshielded only on a chain that is really a localnet.
+* The host deletes an outbox row (`LeaseReady`, `ReceiptPush`, `LeaseEnded`) only when the gateway answers `Ack`
+  after storing it; a gateway killed mid-message loses nothing, the host replays after reconnecting.
+* A tick that fails is retried within the same receipt interval with the same seq; a phone that already signed it
+  sends the same receipt again, so one adb or agent hiccup costs no billing. A lease whose connected host delivers
+  no receipt for three receipt intervals ends `host_error` (metric `spare_gateway_receipts_stalled_total`).
+* A host gives a phone `provision_timeout - 2 s` to start a session, less than the gateway waits, and ends a
+  session the gateway stopped while it was starting; the gateway stops a lease a host reports that it no longer
+  has open.
+* Probe links: the validator signs its welcome for the connection (miner hotkey, btauth nonce, time) and the host
+  sends phones and bundles only after that verified. Axons are plain `ws://`, so bundles (serial chains) cross the
+  network in clear text there and on the public HTTP endpoint; `SPARE_MINER__PLAINTEXT_BUNDLES=false` keeps them
+  on `wss://` links only (validators then read them from the gateway relay, which is TLS in production).
+* One validator gets one nonce signature at a time per phone and four per probe interval, on every path (probe
+  link, gateway relay: `rate_limited`/429, public endpoint: 429); the Android agent also queues at most four nonce
+  signatures (`busy`).
+* Request bodies are capped (gateway 64 KiB, Stripe webhook 1 MiB, miner public endpoint 4 KiB) before they are
+  read or authenticated; host fault metrics use fixed reason codes, and every metric keeps at most 1000 series.
+* Loops are supervised: a validator loop that crashes is restarted (1 s doubling to 60 s) and `/readyz` reports
+  `loops` false meanwhile; a miner's attestation survives any error and its `/readyz` adds `attest` (done with the
+  current or previous attestation period). A refused `sd1` is retried until the period ends.
+* A real phone's agent must prove `K_id` after every reconnect (an app squatting its socket name cannot), and the
+  gateway re-checks its newest ledger commitment once final, committing again if a reorg dropped it.
+* `SPARE_FORBIDDEN_COLDKEYS` entries match by public key in any SS58 format, also against the coldkey that signs,
+  and a malformed entry stops the process; a wallet whose coldkey file and `coldkeypub.txt` differ is refused.
+
 ## Reset
 
 * Fake chain: every `local_stack --network mock` run starts a fresh chain and wipes `<run>/data` and `<run>/logs`.
