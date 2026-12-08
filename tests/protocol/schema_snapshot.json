@@ -9712,7 +9712,7 @@
       },
       "usage_debt_uusd": {
         "default": 0,
-        "description": "the refunds charged to it in the window (each refund of the debt lookback charges a seventh of itself to whoever holds its phone now), deducted from its weight",
+        "description": "the refunds charged to it in the window (each refund of the debt lookback charges a seventh of itself to the hotkey that earned its lease, and what that hotkey's weight cannot absorb to whoever holds its phone now), deducted from its weight",
         "minimum": 0,
         "title": "Usage Debt Uusd",
         "type": "integer"
@@ -10062,7 +10062,7 @@
           },
           "usage_debt_uusd": {
             "default": 0,
-            "description": "the refunds charged to it in the window (each refund of the debt lookback charges a seventh of itself to whoever holds its phone now), deducted from its weight",
+            "description": "the refunds charged to it in the window (each refund of the debt lookback charges a seventh of itself to the hotkey that earned its lease, and what that hotkey's weight cannot absorb to whoever holds its phone now), deducted from its weight",
             "minimum": 0,
             "title": "Usage Debt Uusd",
             "type": "integer"
