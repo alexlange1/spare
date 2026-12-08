@@ -13,9 +13,10 @@ deterministically from chain data, never by who was seen first:
 ``KID_CONFLICT`` (lead decision P, amending D5): the bindings are the ``(device_pub, device_id, attest_period)`` of the
 validator's ``ok``, unrevoked verdicts within its history, so a revoked or aged-out verdict binds nothing. A ``K_id``
 (one ``device_pub``) bound to two ``device_id`` s is always rejected. A phone carrying one of those ``device_id`` s is
-rejected only if its own bindings do not show it (no verified history of its own) or show it first later than the
-conflicting ``K_id`` did; otherwise the keeper rule decides among the phones that carry it. So a leaked keybox that
-attests a victim's serial cannot take the ``device_id`` from a phone that attested it before. A record that never
+rejected only if its own bindings do not show it (no verified history of its own) or show it first more than one
+period after the conflicting ``K_id`` did (a binding can be dated one period back, so one period proves nothing);
+otherwise the keeper rule decides among the phones that carry it. So a leaked keybox that attests a victim's serial
+cannot take the ``device_id`` from a phone that attested it before. A record that never
 verified carries a placeholder ``device_id`` and no binding: anyone can make one appear by pushing junk for an
 abandoned ``device_pub``, so it takes no part.
 """
@@ -58,7 +59,7 @@ class DedupeResult:
 def kid_conflicts(devices: Iterable[DeviceRecord], bindings: Iterable[KidBinding] = ()) -> frozenset[str]:
     """The ``device_pub`` s rejected with ``KID_CONFLICT`` (see the module docstring): every ``K_id`` the bindings
     bind to two ``device_id`` s, and every other device that carries one of those ``device_id`` s without a binding
-    of its own to it at least as old as the conflicting ``K_id``'s."""
+    of its own to it at most one period newer than the conflicting ``K_id``'s."""
     first: dict[tuple[str, str], int] = {}  # (device_pub, device_id) -> the earliest attestation period binding them
     for b in bindings:
         key = (b.device_pub, b.device_id)
@@ -76,7 +77,9 @@ def kid_conflicts(devices: Iterable[DeviceRecord], bindings: Iterable[KidBinding
     for d in devices:
         if d.device_pub not in conflicted and d.device_id in claimed:
             own = first.get((d.device_pub, d.device_id))
-            if own is None or own > claimed[d.device_id]:
+            # a binding can be dated one period back (a previous-period bundle still verifies), so a claim only
+            # one period older than the device's own first binding proves nothing
+            if own is None or own > claimed[d.device_id] + 1:
                 rejected.add(d.device_pub)
     return frozenset(rejected)
 

@@ -98,6 +98,8 @@ class PolicyEnforcer(private val context: Context) {
      * the framework's `PrivateDnsConnectivityChecker`, whose connect has no timeout, so it could hold the exclusive
      * lane or the boot receiver for minutes; [PrivateDnsProbe] bounds it, and the two global settings that method
      * writes are set directly (both are on the device-owner allowlist of `DevicePolicyManagerService`).
+     * `setGlobalSetting` drops a key it does not allow without an error, so the step counts as applied only once
+     * the values read back show it ([PolicyPlan.privateDnsApplied]).
      */
     private fun setPrivateDns(host: String): Boolean {
         if (!dnsProbe.reachable(host)) {
@@ -106,6 +108,12 @@ class PolicyEnforcer(private val context: Context) {
         }
         dpm.setGlobalSetting(admin, PolicyPlan.SETTING_PRIVATE_DNS_SPECIFIER, host)
         dpm.setGlobalSetting(admin, PolicyPlan.SETTING_PRIVATE_DNS_MODE, PolicyPlan.PRIVATE_DNS_MODE_HOSTNAME)
+        val mode = dpm.getGlobalPrivateDnsMode(admin)
+        val applied = dpm.getGlobalPrivateDnsHost(admin)
+        if (!PolicyPlan.privateDnsApplied(mode, applied, host)) {
+            Log.w(TAG, "private DNS was not applied: the device reports mode $mode, host $applied")
+            return false
+        }
         return true
     }
 

@@ -127,6 +127,19 @@ class PolicyPlanTest {
     }
 
     @Test
+    fun privateDnsCountsOnlyWhenTheValuesReadBackShowIt() {
+        val host = PolicyPlan.PRIVATE_DNS_HOST
+        assertTrue(PolicyPlan.privateDnsApplied(PolicyPlan.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME, host, host))
+        // DevicePolicyManager.PRIVATE_DNS_MODE_UNKNOWN, _OFF and _OPPORTUNISTIC: the write was dropped
+        for (mode in 0..2) assertFalse(PolicyPlan.privateDnsApplied(mode, host, host))
+        assertFalse(PolicyPlan.privateDnsApplied(PolicyPlan.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME, null, host))
+        assertFalse(PolicyPlan.privateDnsApplied(PolicyPlan.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME, "dns.example", host))
+        val recorder = PolicyRecorder { _, _ -> }
+        recorder.step(PolicyPlan.STEP_PRIVATE_DNS) { PolicyPlan.privateDnsApplied(2, null, host) }
+        assertEquals(listOf(PolicyPlan.STEP_PRIVATE_DNS), recorder.report().failed)
+    }
+
+    @Test
     fun recorderKeepsGoingAfterFailures() {
         val failures = ArrayList<String>()
         val recorder = PolicyRecorder { step, _ -> failures.add(step) }

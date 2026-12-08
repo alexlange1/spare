@@ -339,6 +339,9 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   job. A lease the job could not release then is released again (1 s doubling to 30 s) as soon as the gateway is
   back, so it does not hold the phone until its expiry. Relayed nonces work alike: the validator waits 2 s longer than the relay (two probe timeouts, at least 1 s),
   so a connected host that ignores one is a `timeout` probe, and only a relay without any answer leaves it `unknown`.
+  A host that drops or replaces its hub socket while a relayed nonce waits for its answer gets `action_timeout` too
+  (a `timeout` probe); `device_lost` (`unknown`) is only for a host that was not connected when the relay asked, or
+  a gateway that is shutting down.
 * Phones a validator only reaches through the gateway relay are tested too (their screen comes from the gateway's
   offer).
 
@@ -471,9 +474,10 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   and the metagraph is read only at the start and after a set that failed (the v1.3 localnet run measured 0.36 full
   metagraph reads per block, almost all from this loop).
 * `kid_conflict`: a `K_id` bound to two `device_id`s by ok, unrevoked verdicts of the last 64 attestation periods is
-  rejected; a phone that carries one of those `device_id`s keeps it when it attested it first (its own binding is at
-  least as old), else it is rejected too. A leaked keybox that attests a victim's serial no longer takes the victim's
-  phone out of the scoring.
+  rejected; a phone that carries one of those `device_id`s keeps it when it attested it first (its own first binding
+  is at most one attestation period newer: a bundle can be dated one period back), else it is rejected too. A leaked
+  keybox that attests a victim's serial no longer takes the victim's phone out of the scoring, and a new status list
+  that revokes the keybox ends all its bindings at once, old ones included.
 * State from before this change: the validator store moves to schema 6 on its first start (the `kid_bindings` table
   is dropped: a binding is an ok verdict now; nothing else changes). Every migration step is one transaction: a step
   that fails (a full disk) leaves the store at the schema it had, and the next start runs it again once the cause is
@@ -534,14 +538,17 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   counted in `spare_miner_nonce_refusals_total{reason}` and logged in one line a minute. The public endpoint answers
   503 beyond 1024 requests at once.
 * A refused `sd1` commitment no longer holds back the phones whose attestation failed: they are retried every few
-  seconds while the commitment waits for its next attempt.
+  seconds while the commitment waits for its next attempt, and every attempt commits the phones attested by then.
+  A phone attested after the commitment landed does not break it: validators also try the bundles that had arrived
+  by the commitment's block time (their own clock against the chain's, so keep validator clocks in sync).
 * The first identity an adb phone enrolls is pinned in the miner's state (by the SHA-256 of its serial), so after a
   restart an app answering on the agent's socket name is refused and the phone waits for its agent. After a factory
   reset (a new `K_id`) start the host once with `spare-miner --reenroll adb:<serial>`.
 * A screenshot too large for the hub (the gateway takes messages of at most 4 MiB, but a renter may ask for 4096 px at
   quality 95, about 5 MiB of noise) is encoded again by the host until it fits (`screenshot_shrunk` in its log), and
   any other result that cannot fit answers `device_error`, so no renter can make the gateway drop a host's socket.
-* The agent's private DNS check is bounded (5 s connect, 5 s per read, 15 s in all) and a failing accept on its socket
+* The agent's private DNS check is bounded (5 s connect, 5 s per read, 15 s in all), the `private_dns` step counts as
+  applied only when the mode and host read back from the device show it, and a failing accept on its socket
   backs off (50 ms doubling to 5 s); the Android checks run without the SDK:
   `JAVA_HOME=/opt/homebrew/opt/openjdk android/tools/jvm-check.sh <deps> <out> <android-all.jar>`.
 

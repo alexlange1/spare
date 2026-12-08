@@ -25,7 +25,8 @@ relays go only to the socket that proved the phone, and a ``DeviceGone`` touches
 the phone is on the socket that sends it (else host fault ``foreign_device_gone``).
 
 Requests that expect an answer (actions, nonce relays) carry a ``req_id`` and are correlated with futures
-per connection; a dropped socket fails them with :class:`HostGone`. Their send counts against their own wait.
+per connection; a socket that goes away fails them with :class:`HostDropped` (the host had the request), or with
+plain :class:`HostGone` when the gateway itself is shutting down. Their send counts against their own wait.
 Binary frames are decoded only to read the lease id and handed to the stream fan-out (frames of a lease that is not
 live are dropped).
 
@@ -118,6 +119,11 @@ class HubViolation(Exception):
 
 class HostGone(Exception):
     """The host socket closed (or is not connected) before an answer arrived."""
+
+
+class HostDropped(HostGone):
+    """The host had the request and its socket went away before the answer: it closed or replaced the socket, or was
+    dropped for a rule it broke or for not reading. Never raised once the gateway is shutting down."""
 
 
 class AbortableWebSockets:
@@ -236,15 +242,23 @@ class HostConnection:
         self.pending[req_id] = future
         return future
 
-    def fail_pending(self) -> None:
+    def fail_pending(self, *, shutting_down: bool) -> None:
+        """Fail the requests still waiting for an answer: :class:`HostDropped`, or plain :class:`HostGone` when the
+        gateway's own shutdown closed the socket."""
+        gone = HostGone if shutting_down else HostDropped
         for future in self.pending.values():
             if not future.done():
-                future.set_exception(HostGone("host socket closed"))
+                future.set_exception(gone("host socket closed"))
         self.pending.clear()
 
 
 class LeaseEvents(Protocol):
-    """What the hub reports to the lease service."""
+    """What the hub reports to the lease service, and the gateway's shutdown flag it reads there."""
+
+    @property
+    def shutting_down(self) -> bool:
+        """The gateway is stopping: sockets that close from now on are not the hosts' doing."""
+        ...
 
     async def lease_owner(self, lease_id: str) -> str | None:
         """Miner hotkey of the lease, or None if the gateway does not know it."""
@@ -338,7 +352,7 @@ class Hub:
         """Run an action on the host and wait up to ``wait_s`` (the send included) for ``ActionDone``.
 
         Raises:
-            HostGone: the host is not connected or dropped the socket.
+            HostGone: the host is not connected or dropped the socket (:class:`HostDropped` once it had the command).
             TimeoutError: no answer in time.
         """
         conn = self.connection(miner_hotkey)
@@ -361,7 +375,10 @@ class Hub:
         gateway's own liveness check), waiting up to ``wait_s``, the send included.
 
         Raises:
-            HostGone: the phone is not on a connected socket. TimeoutError: no answer in time.
+            HostGone: the phone is not on a connected socket, or the gateway is shutting down.
+            HostDropped: the host's socket went away after it had the ``SignNonce`` (a host cannot turn a nonce it
+                will not answer into "not connected" by dropping the socket).
+            TimeoutError: no answer in time.
         """
         device = self._registry.get(device_pub)
         conn = self.connection(device.miner_hotkey) if device is not None and device.owned else None
@@ -459,7 +476,7 @@ class Hub:
             return
         conn.detached = True
         conn.mark_closed()
-        conn.fail_pending()
+        conn.fail_pending(shutting_down=self._require_events().shutting_down)
         if self._by_miner.get(conn.miner_hotkey) is conn:
             del self._by_miner[conn.miner_hotkey]
         HOSTS_CONNECTED.set(len(self.connected_miners()))

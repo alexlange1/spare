@@ -217,6 +217,7 @@ META_SAMPLE_KEY = "audit_sample_key"
 META_LAST_STATUS = "last_status"
 META_SCHEMA_VERSION = "schema_version"
 _IN_CHUNK = 500  # values per SQL IN (...) list
+_NO_LIMIT_MS = 2**63 - 1  # the largest SQLite integer: "until any time"
 
 
 class JobOutcome(StrEnum):
@@ -674,12 +675,13 @@ class ValidatorStore:
         return changed > 0
 
     async def replace_bundle(self, device_pub: str, attest_period: int, miner_hotkey: str, bundle_json: str,
-                             source: str, now_ms: int, *, max_attempts: int) -> bool:
-        """Replace a stored bundle unless ``max_attempts`` bundles were stored for that key. True if replaced."""
+                             source: str, *, max_attempts: int) -> bool:
+        """Replace a stored bundle unless ``max_attempts`` bundles were stored for that key. True if replaced.
+        ``received_ms`` stays the arrival of the key's first bundle (:meth:`pushed_device_pubs` cuts by it)."""
         changed = await self._write(
-            "UPDATE bundles SET bundle_json = ?, source = ?, received_ms = ?, attempts = attempts + 1 "
+            "UPDATE bundles SET bundle_json = ?, source = ?, attempts = attempts + 1 "
             "WHERE device_pub = ? AND attest_period = ? AND miner_hotkey = ? AND attempts < ?",
-            (bundle_json, source, now_ms, device_pub, attest_period, miner_hotkey, max_attempts))
+            (bundle_json, source, device_pub, attest_period, miner_hotkey, max_attempts))
         return changed > 0
 
     async def prune_bundles(self, before_period: int) -> int:
@@ -692,13 +694,17 @@ class ValidatorStore:
                               "miner_hotkey = ?", (device_pub, attest_period, miner_hotkey))
         return None if row is None else str(row[0])
 
-    async def pushed_device_pubs(self, miner_hotkey: str, attest_period: int) -> frozenset[str]:
+    async def pushed_device_pubs(self, miner_hotkey: str, attest_period: int, *, until_ms: int | None = None
+                                 ) -> frozenset[str]:
         """Every ``device_pub`` ``miner_hotkey`` pushed a bundle for in ``attest_period``: the stored bundles plus
-        the verdicts (a bundle of an unproven identity leaves only its rejection, and old bundles are pruned)."""
+        the verdicts (a bundle of an unproven identity leaves only its rejection, and old bundles are pruned). With
+        ``until_ms`` only those whose first bundle had arrived (without a stored bundle: whose verdict stood) by
+        then, on this validator's clock."""
+        until = until_ms if until_ms is not None else _NO_LIMIT_MS
         rows = await self._all(
-            "SELECT device_pub FROM bundles WHERE miner_hotkey = ? AND attest_period = ? "
-            "UNION SELECT device_pub FROM bundle_verdicts WHERE miner_hotkey = ? AND attest_period = ?",
-            (miner_hotkey, attest_period, miner_hotkey, attest_period))
+            "SELECT device_pub FROM bundles WHERE miner_hotkey = ? AND attest_period = ? AND received_ms <= ? "
+            "UNION SELECT device_pub FROM bundle_verdicts WHERE miner_hotkey = ? AND attest_period = ? "
+            "AND verified_ms <= ?", (miner_hotkey, attest_period, until, miner_hotkey, attest_period, until))
         return frozenset(str(r[0]) for r in rows)
 
     async def unverified_bundles(self, min_period: int, max_period: int) -> list[tuple[str, int, str]]:

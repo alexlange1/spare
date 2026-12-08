@@ -28,9 +28,10 @@ stored bundle from two periods back to the next one that has no verdict yet:
 
 No input can stop the queue: a bundle that cannot be checked gets a ``bad_chain`` verdict and the loop goes on.
 Verdicts are persisted (an ``ok`` one binds its ``device_pub`` to its ``device_id`` for its period, the ``K_id``
-binding ``KID_CONFLICT`` reads). After every status-list refresh the stored certificate serials of recent ``ok``
-verdicts are re-checked and newly revoked devices are marked. Stored bundles older than :data:`BUNDLE_KEEP_PERIODS`
-periods and announcements not refreshed for ``device_ttl_ms`` are pruned.
+binding ``KID_CONFLICT`` reads). After every status-list refresh the stored certificate serials of every ``ok``
+verdict the store keeps (the bindings' whole history) are re-checked and newly revoked ones are marked. Stored
+bundles older than :data:`BUNDLE_KEEP_PERIODS` periods and announcements not refreshed for ``device_ttl_ms`` are
+pruned.
 """
 
 from __future__ import annotations
@@ -152,7 +153,7 @@ class BundleService:
         else:  # a different bundle for the same period may fix a rejected one; an ok verdict stands
             if await self._store.has_verdict(*key, ok=True):
                 return
-            if not await self._store.replace_bundle(*key, raw, source, now_ms(), max_attempts=MAX_BUNDLES_PER_PERIOD):
+            if not await self._store.replace_bundle(*key, raw, source, max_attempts=MAX_BUNDLES_PER_PERIOD):
                 self._refuse(bundle, "too_many_bundles")
                 return
             await self._store.delete_verdict(*key)
@@ -305,8 +306,10 @@ class BundleService:
     # ------------------------------------------------------------------ revocation
 
     async def refresh_status_list(self) -> int:
-        """Refresh the status list and re-check stored ``ok`` verdicts. Returns how many were newly revoked. A
-        fresh list also re-verifies the bundles refused only because the list was stale."""
+        """Refresh the status list and re-check every stored ``ok`` verdict, the whole device history: an old verdict
+        is a ``K_id`` binding for as long as it is kept, so a revoked keybox's bindings stop counting at once, not
+        only its newest ones. Returns how many were newly revoked. A fresh list also re-verifies the bundles refused
+        only because the list was stale."""
         status_list = await self._status.refresh()
         if status_list is None:
             return 0
@@ -315,7 +318,7 @@ class BundleService:
                 (RejectReason.STATUS_LIST_STALE.value,), current - 1):
             self._wake.set()
         revoked = 0
-        for row in await self._store.verdicts(min_period=max(0, current - 2)):
+        for row in await self._store.verdicts():
             if row.ok and not row.revoked and status_list.revoked_among(row.cert_serials):
                 await self._store.mark_revoked(row.device_pub, row.attest_period, row.miner_hotkey)
                 revoked += 1

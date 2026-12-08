@@ -29,6 +29,16 @@ object PolicyPlan {
     const val SETTING_PRIVATE_DNS_SPECIFIER = "private_dns_specifier"
     const val PRIVATE_DNS_MODE_HOSTNAME = "hostname"
 
+    /** `DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME`: what `getGlobalPrivateDnsMode` reports for it. */
+    const val PRIVATE_DNS_MODE_PROVIDER_HOSTNAME = 3
+
+    /**
+     * True if the values read back after the write (`getGlobalPrivateDnsMode`, `getGlobalPrivateDnsHost`) show
+     * strict private DNS on [host]. Anything else (off, opportunistic, another or no host) is not applied.
+     */
+    fun privateDnsApplied(mode: Int, appliedHost: String?, host: String): Boolean =
+        mode == PRIVATE_DNS_MODE_PROVIDER_HOSTNAME && appliedHost == host
+
     /** `Settings.Global.STAY_ON_WHILE_PLUGGED_IN`: AC | USB | wireless. */
     const val STAY_ON_ALL_PLUGS = "7"
 

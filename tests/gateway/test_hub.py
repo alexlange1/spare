@@ -78,6 +78,28 @@ async def test_reconnect_within_grace_keeps_the_lease(env: Env) -> None:
     assert closed.receipts[-1].body.kind is ReceiptKind.END
 
 
+async def test_an_action_pending_when_the_host_drops_is_still_a_reconnecting_host(env: Env) -> None:
+    """VAL3-1: the hub now fails requests a dropped socket leaves open with ``HostDropped`` (the relay's failed
+    probe). For a lease it stays what it was: the host is reconnecting, and the lease waits out the grace."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"max_minutes": 2})).json()["lease_id"]
+    host.faults.ignore_actions = True
+    conn = env.gw.hub.connection(host.hotkey)
+    assert conn is not None
+    pending = asyncio.create_task(client.post(f"/v1/leases/{lid}/actions", json={"action": "list_apps"}))
+    await until(lambda: bool(conn.pending))
+    await host.drop()
+    busy = await asyncio.wait_for(pending, 5)
+    assert busy.status_code == 409 and "reconnecting" in busy.json()["message"]
+    assert env.gw.leases.is_active(lid)
+    host.faults.ignore_actions = False
+    await host.connect()
+    await until(lambda: env.gw.leases._live[lid].lost_since_ms is None)  # noqa: SLF001
+    assert (await client.post(f"/v1/leases/{lid}/actions", json={"action": "list_apps"})).status_code == 200
+
+
 async def test_host_away_beyond_grace_ends_device_lost(env: Env) -> None:
     host = await env.add_host(0, [phone(0)])
     await env.admitted(1)

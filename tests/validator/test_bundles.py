@@ -209,6 +209,31 @@ async def test_a_keybox_kid_cannot_take_a_victims_device_id(world: World, servic
     assert result.reasons[stolen.device_pub] == (RejectReason.KID_CONFLICT,)
 
 
+async def test_a_new_status_list_revokes_bindings_of_the_whole_history(world: World, tmp_path: Path) -> None:
+    """DT2-3 residual: a refresh re-checked only the verdicts of the last three periods, so an older ok verdict of a
+    keybox revoked since stayed a K_id binding (and could still plant a KID_CONFLICT) until it aged out."""
+    status_file = tmp_path / "status.json"
+    status_file.write_text(json.dumps({"entries": {"5ca1ab1e": {"status": "REVOKED"}}}))
+    svc = validator_service(world, tmp_path / "v", status_client=StatusListClient(status_file.as_uri()))
+    await svc.start()
+    try:
+        miner = await world.add_miner(1, [SimPhoneSpec(index=0, seed=9)])
+        period = await world.current_attest_period()
+        await world.enter_attest_period(period)
+        bundle = await make_bundle(world, miner, miner.phones[0], period)
+        await _admit(world, svc, bundle)
+        row = await _verdict(svc, bundle.device_pub, period)
+        assert kid_bindings([row]) == (KidBinding(bundle.device_pub, row.device_id or "", period),)
+        await world.enter_attest_period(period + 5)  # the binding is history now, not a recent verdict
+        status_file.write_text(json.dumps({"entries": {row.cert_serials[1]: {"status": "REVOKED"}}}))
+        assert await svc.bundles.refresh_status_list() == 1
+        rows = await svc.store.verdicts()
+        assert [r.revoked for r in rows] == [True] and kid_bindings(rows) == ()
+        assert await svc.bundles.refresh_status_list() == 0  # marked once
+    finally:
+        await svc.close()
+
+
 def test_only_ok_unrevoked_verdicts_bind_a_kid() -> None:
     """DT2-3: the all-time binding table outlived revocations; a binding now stands only while its verdict is ok and
     unrevoked (and in the verdict history scoring reads)."""

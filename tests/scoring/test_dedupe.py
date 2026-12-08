@@ -125,6 +125,21 @@ def test_a_phone_newer_than_the_conflicting_binding_or_without_one_of_its_own_is
         assert result.reasons[device_pub(pub)] == (RejectReason.KID_CONFLICT,)
 
 
+def test_a_binding_backdated_one_period_cannot_take_the_device_id_of_the_phone_that_attested_it_first() -> None:
+    """VAL3-2: the victim's first ok bundle is for CUR - 1. A keybox holder who then sees the serial pushes a bundle
+    for CUR - 2 (a previous-period bundle still verifies), so its binding is one period older than the victim's. One
+    period proves nothing: the victim stays. Two periods cannot be backdated: that phone is rejected."""
+    victim = record(1, uid=1, dev_id=7)
+    keybox = record(9, uid=9, dev_id=99)
+    own = [binding(1, 7, CUR - 1), binding(1, 7, CUR), binding(9, 99, CUR - 1)]
+    backdated = [*own, binding(9, 7, CUR - 2)]
+    assert kid_conflicts([victim, keybox], backdated) == {device_pub(9)}
+    result = dedupe([victim, keybox], [], CUR, backdated)
+    assert result.eligible == {device_pub(1)}
+    assert result.reasons[device_pub(1)] == ()
+    assert kid_conflicts([victim, keybox], [*own, binding(9, 7, CUR - 3)]) == {device_pub(1), device_pub(9)}
+
+
 def test_kid_conflicts_helper() -> None:
     bindings = [binding(1, 1, CUR - 1), binding(1, 5, CUR)]
     assert kid_conflicts([record(1, uid=1, dev_id=1)], bindings) == {device_pub(1)}
@@ -162,8 +177,9 @@ def test_a_kid_bound_to_two_device_ids_is_never_eligible(data: st.DataObject) ->
 @settings(max_examples=200)
 @given(st.data())
 def test_no_kid_takes_a_device_id_from_the_phone_that_attested_it_first(data: st.DataObject) -> None:
-    """DT2-3: whatever K_ids attest a phone's serial after the phone first did (keyboxes attest any serial), the phone
-    is never KID_CONFLICT and, fresh and alone with its device_id, it stays eligible."""
+    """DT2-3, VAL3-2: whatever K_ids attest a phone's serial after the phone first did (keyboxes attest any serial),
+    also in a bundle dated one period back, the phone is never KID_CONFLICT and, fresh and alone with its device_id,
+    it stays eligible."""
     devices = data.draw(device_records(max_devices=6))
     victim = record(50, uid=1, dev_id=50)
     first = data.draw(st.integers(CUR - 8, CUR - 1))
@@ -173,7 +189,7 @@ def test_no_kid_takes_a_device_id_from_the_phone_that_attested_it_first(data: st
         dev_id = data.draw(st.sampled_from([50, 60 + k]))  # its newest verdict: either serial
         keyboxes.append(record(60 + k, uid=data.draw(st.integers(0, 3)), dev_id=dev_id))
         bindings += [binding(60 + k, 60 + k, data.draw(st.integers(CUR - 8, CUR))),
-                     binding(60 + k, 50, data.draw(st.integers(first, CUR)))]
+                     binding(60 + k, 50, data.draw(st.integers(first - 1, CUR)))]  # backdated one period at most
     phones = (*devices, victim, *keyboxes)
     result = dedupe(data.draw(st.permutations(phones)), data.draw(commits_for(phones)), CUR,
                     data.draw(st.permutations(bindings)))

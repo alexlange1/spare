@@ -244,8 +244,9 @@ async def test_a_refused_commitment_is_retried_within_the_period(tmp_path: Path,
 
 async def test_a_refused_commitment_never_holds_back_a_phone_retry(tmp_path: Path, net: Net) -> None:
     """ROB2-4: while a refused sd1 commitment waits for its next attempt, a phone whose attestation failed at the
-    start of the period is retried every retry_s (not only once the commitment landed), and the commitment still
-    names the period's first-round device set, once."""
+    start of the period is retried every retry_s (not only once the commitment landed). VAL3-3: the attempt that
+    lands names every phone attested by then, once. It used to keep the first round's set, which no validator
+    holding the retried phone's bundle could reproduce."""
     chain, netuid = net
     good, flaky = sim_phones(None, 2)
     fleet = Fleet([good, flaky], miner_hotkey=MINER.hotkey_ss58, host=HOST_INFO)
@@ -261,19 +262,22 @@ async def test_a_refused_commitment_never_holds_back_a_phone_retry(tmp_path: Pat
 
     flaky.serial_attestation = fails_once  # type: ignore[method-assign]
     refusing = True
+    refused: list[str] = []
     commits: list[str] = []
     original_commit = chain.commit
 
     async def commit(net_id: int, data: str, signer: Any) -> TxResult:
         if refusing:
+            refused.append(data)
             return TxResult(False, message="Priority is too low")
         commits.append(data)
         return await original_commit(net_id, data, signer)
 
     chain.commit = commit  # type: ignore[method-assign]
+    published: list[str] = []
 
     async def publish(bundle: AttestationBundle) -> None:
-        return None
+        published.append(bundle.device_pub)
 
     flaky_pub = fleet.phones[1].device_pub
     async with MinerStore(tmp_path / "s.sqlite3") as store:
@@ -285,12 +289,15 @@ async def test_a_refused_commitment_never_holds_back_a_phone_retry(tmp_path: Pat
             await until(lambda: attestor.bundle_for(flaky_pub or "") is not None, within=1.5)
             assert len(attempts) == 2 and not task.done() and commits == []  # the commitment is still refused
             refusing = False
-            await asyncio.wait_for(task, 10)
+            built = await asyncio.wait_for(task, 10)
         finally:
             task.cancel()
         recorded = await store.commit_for(period)
         first_round = device_set_payload(period, 1, sorted_ascii_root([fleet.phones[0].device_pub or ""]))
-        assert commits == [first_round] and recorded is not None and recorded[0] == first_round
+        both = device_set_payload(period, 2, sorted_ascii_root(published))
+        assert refused[0] == first_round and sorted(published) == sorted(p.device_pub or "" for p in fleet.phones)
+        assert commits == [both] and recorded is not None and recorded[0] == both
+        assert sorted(b.device_pub for b in built) == sorted(published)
     await fleet.close()
 
 
