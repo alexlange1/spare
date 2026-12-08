@@ -44,8 +44,9 @@ balance on the gateway.
   TEE or StrongBox keys, a locked bootloader, verified boot, a recent patch level, the Spare agent as the key's
   owner and a challenge bound to the current block and the miner's hotkey. The serial in the proof is kept
   only as a hash, so each phone counts once.
-- **Liveness.** Random challenges that the phone signs with its hardware key. If neither the direct link nor
-  the gateway relay answers, the probe is unknown and does not count against the miner.
+- **Liveness.** Random challenges that the phone signs with its hardware key. A phone that is reached but does
+  not sign fails the probe. If neither the direct link nor the gateway relay reaches the phone's host, the probe
+  is unknown and does not count against the miner.
 - **Service.** Hidden test rentals that look exactly like paid work, checked field by field against the
   lease the gateway reports.
 - **Ledger.** Every period (an hour on mainnet, 10 minutes on testnet) has a signed header chained to the one

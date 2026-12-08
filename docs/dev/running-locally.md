@@ -134,10 +134,10 @@ What to expect (demo profile: 60 s ledger periods, 8 s grace, 20 s commit deadli
 of 0.25 s blocks, buybacks every 5 periods, weights every 120 blocks, TAO/USD fed at $2 so that a few cents of
 revenue already reach the chain's 0.002 TAO minimum stake):
 
-* Phones are admitted from the start, also on a fresh container: attestation period 0 anchors at block 1
-  (`spare.protocol.attest.anchor_block`), because the genesis block has no timestamp to check `K_ser` against.
-  (Before contract v1.2 period 0 anchored at block 0, its bundles failed with `bad_chain` and the phones were only
-  admitted from block 1200 on; the run below shows that.)
+* Attestation period 0 anchors at block 1 (`spare.protocol.attest.anchor_block`), because the genesis block has no
+  timestamp to check `K_ser` against, so phones should be admitted from the start on a fresh container too (tested
+  on the fake chain; the localnet run below predates the change: period 0 then anchored at block 0, its bundles
+  failed with `bad_chain` and the phones were only admitted from block 1200 on).
 * The miners get both validators as static probe links (`SPARE_MINER__VALIDATORS` in their env files): subtensor
   refuses loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
 * Periods before the gateway's first period are reported `unchained` by the validators (there is no file for them).
