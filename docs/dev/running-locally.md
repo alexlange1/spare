@@ -289,8 +289,8 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   a tick credits at most two tick intervals, so downtime is never credited) and `GET /v1/ledger/periods/<p>/available`
   serves one entry per phone, `device_pub|admitted_ms|leases|failures`: the time the phone was admitted (verified,
   connected and recently proven alive, idle or leased), the leases that ended on it in the period (every failure, and
-  every other lease that billed at least one receipt interval: a free lease released at once counts nowhere) and the
-  failures among them (`provisioning_failed`, `host_error`, `device_lost`). Validators score a phone's admitted share
+  of the others one per renter that was requested by filter and billed at least one receipt interval: a free lease
+  released at once counts nowhere) and the failures among them (`provisioning_failed`, `host_error`, `device_lost`). Validators score a phone's admitted share
   of the up time of the window's GOOD periods, times its probe success while admitted; a gateway outage shrinks both
   alike and costs miners nothing. Real lease failures lower a phone's reliability next to the hidden jobs.
 * A host that ends an active lease on its own may report only `expired` (at the lease's expiry), `device_lost` or
@@ -413,8 +413,8 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   nothing in its first few windows and then its full share. The fake rail (mock, local) still counts in the window
   itself. A miner owed less than the minimum is carried to the next run until its oldest revenue would leave the card
   window; then the gateway burns the 0.002 TAO minimum for it.
-* Refunds are debts on whoever holds the refunded phone now (a phone moved to another hotkey takes its refunds with
-  it; otherwise the miner's own hotkey), a seventh of each refund per window for seven windows. `GET /v1/status`
+* Refunds are debts on the hotkey that earned the refunded lease, then on whoever holds the refunded phone now (see
+  round 4 below), a seventh of each refund per window for seven windows. `GET /v1/status`
   shows per miner `usage_debt_uusd` (this window's share) and `unrecovered_refunds` / `unrecovered_refunds_uusd` for
   refunds nobody can be charged for.
 * Adjustment leaves exist only on the card rail (any other makes its period `bad_leaf`), and the gamma count never
@@ -426,6 +426,28 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * State from before this change: a gateway database moves to schema 4 only if it holds no closed period (its headers
   list burns without their periods); otherwise use `--reset` (localnet) or a new run directory. This change needs no
   validator store migration (the validator round below moves the store to schema 6).
+
+### Round 4: who repays a refund, which leases count, refunds in steps
+
+* A refund is a debt of the hotkey that earned the refunded lease first, while it is registered; only what that
+  hotkey's weight cannot absorb passes to whoever holds the phone now. Moving the phone to a fresh hotkey therefore
+  sheds nothing (it used to cap the debt at that one phone's weight). `usage_debt_uusd` shows what each of the two
+  is charged in the window.
+* A phone's `leases` count every failure, but a lease that did not fail only once per renter and period, and only
+  if it was requested by filter and billed a receipt interval. Renting a phone by its `device_pub` (the validators'
+  hidden jobs do) or again and again adds nothing, so paid self-rentals cannot win back reliability that failed
+  real leases cost.
+* A card payment refunded in several steps (Stripe reports the cumulative amount) takes each lease it paid for its
+  part once; the gateway keeps what each payment's refunds took per lease (`card_refund_leases`).
+* A refused burn is owed again with its periods, together with the same miner's later burns that were still queued,
+  so the next burn covers one unbroken range of periods.
+* A lease that waited for its host since a gateway restart ends `gateway_shutdown` also when the host comes back
+  without it.
+* Known limit, accepted for now: a miner whose card revenue stays under the chain's minimum burn per buyback run
+  (β × revenue below 0.002 TAO) is paid 56 to 77 % of its usage pay, depending on where in the run its rentals fall,
+  because revenue carried to a later run is paid only in the windows after that run's burn.
+* State from before this change: a gateway database moves from schema 4 to 5 on its first start and keeps its
+  ledger. What earlier refunds took per lease is not known for payments refunded before the step.
 
 ### Round 3: validator operations
 
