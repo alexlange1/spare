@@ -83,6 +83,13 @@ export function recentPeriods(
     .slice(-limit);
 }
 
+/** How a period verdict is shown: good, excluded without blame (`unknown`: the validator could not read the
+ *  chain blocks its commitment may be in yet), or not good. */
+export function verdictTone(verdict: string): "good" | "neutral" | "bad" {
+  if (verdict === "good") return "good";
+  return verdict === "unknown" ? "neutral" : "bad";
+}
+
 /** Minutes per day as the gateway sent them, oldest first. Missing days are not filled in. */
 export function sortedDays(days: readonly { day: string; minutes: number }[]): { day: string; minutes: number }[] {
   return [...days].sort((a, b) => a.day.localeCompare(b.day));

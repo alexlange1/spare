@@ -15,6 +15,7 @@ import {
   rankMiners,
   recentPeriods,
   sortedDays,
+  verdictTone,
   verifiedPhones,
   type MinerRow,
   type NetworkSnapshot,
@@ -145,6 +146,14 @@ describe("derived numbers", () => {
       { period: 11, verdict: "good" },
     ]);
     assert.deepEqual(sortedDays(STATS.minutes_by_day).map((d) => d.day), ["2026-12-07", "2026-12-08"]);
+  });
+
+  it("shows an unknown period as not judged, never as the gateway's fault", () => {
+    assert.equal(verdictTone("good"), "good");
+    assert.equal(verdictTone("unknown"), "neutral");
+    for (const verdict of ["missing_commit", "late_commit", "unchained", "bad_header", "file_unavailable"]) {
+      assert.equal(verdictTone(verdict), "bad");
+    }
   });
 
   it("uses the 90 % reliability gate", () => {
