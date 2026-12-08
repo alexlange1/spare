@@ -119,6 +119,18 @@ export function isLive(asOfMs: number, nowMs: number): boolean {
   return nowMs - asOfMs <= LIVE_MAX_AGE_MS;
 }
 
+/** An upstream answer older than this is not an answer any more: when a refresh fails, the server's data cache
+ *  keeps serving its last good copy, and a network that stopped hours ago must not read as running. */
+export const STALE_AFTER_MS = 300_000;
+
+/** Turn an "ok" answer that was generated too long ago into "unreachable" (detail "stale"). */
+export function dropStale<T extends { generated_ms: number }>(source: SourceState<T>, nowMs: number): SourceState<T> {
+  if (source.state === "ok" && nowMs - source.data.generated_ms > STALE_AFTER_MS) {
+    return { state: "unreachable", detail: "stale" };
+  }
+  return source;
+}
+
 /** What the dashboard shows after a poll: a source that stopped answering keeps its last good data,
  *  marked stale, so a short outage never blanks the page or invents a value. */
 export type LiveView = { snapshot: NetworkSnapshot; gatewayStale: boolean; validatorStale: boolean };

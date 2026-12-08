@@ -2,6 +2,7 @@ import "server-only";
 
 import { gatewayUrl, validatorUrl } from "./env.ts";
 import {
+  dropStale,
   parseNetworkStats,
   parseValidatorStatus,
   type NetworkSnapshot,
@@ -42,5 +43,6 @@ export async function getNetworkSnapshot(): Promise<NetworkSnapshot> {
     fetchSource(gatewayUrl(), "/v1/network/stats", parseNetworkStats),
     fetchSource(validatorUrl(), "/v1/status", parseValidatorStatus),
   ]);
-  return { fetched_ms: Date.now(), gateway, validator };
+  const now = Date.now();
+  return { fetched_ms: now, gateway: dropStale(gateway, now), validator: dropStale(validator, now) };
 }

@@ -5,6 +5,7 @@ import fc from "fast-check";
 
 import {
   carryForward,
+  dropStale,
   hiddenJobPassRate,
   isHealthy,
   isLive,
@@ -15,6 +16,7 @@ import {
   rankMiners,
   recentPeriods,
   sortedDays,
+  STALE_AFTER_MS,
   verdictTone,
   verifiedPhones,
   type MinerRow,
@@ -183,6 +185,16 @@ describe("live view", () => {
     assert.equal(view.gatewayStale, false);
     assert.equal(view.snapshot.gateway.state, "unreachable");
     assert.equal(view.snapshot.validator.state, "not_configured");
+  });
+
+  it("treats an answer the server cache kept past its time as no answer", () => {
+    const at = ok.state === "ok" ? ok.data.generated_ms : 0;
+    assert.equal(dropStale(ok, at + STALE_AFTER_MS), ok);
+    assert.deepEqual(dropStale(ok, at + STALE_AFTER_MS + 1), { state: "unreachable", detail: "stale" });
+    assert.deepEqual(dropStale(down.gateway, at + 10 * STALE_AFTER_MS), down.gateway);
+    // The page then keeps the numbers it already showed, marked stale, and a fresh page shows none.
+    const kept = carryForward(carryForward(null, up), { ...up, gateway: dropStale(ok, at + STALE_AFTER_MS + 1) });
+    assert.equal(kept.gatewayStale, true);
   });
 
   it("calls a snapshot live only while it is fresh", () => {
