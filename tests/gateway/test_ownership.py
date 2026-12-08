@@ -112,6 +112,24 @@ async def test_a_gateway_restart_race_cannot_lock_hosts_out(env: Env) -> None:
     await thief.close()
 
 
+async def test_another_miners_device_gone_never_ends_a_lease(env: Env) -> None:
+    """INC-SEC-1: a squatter announces a leased phone it cannot prove, then sends DeviceGone for it. The lease is not
+    marked lost: past the reconnect grace it is still active and its actions still work."""
+    victim = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    pub = victim.device_pubs[0]
+    _key, client = await env.renter()
+    lid = (await client.post("/v1/leases", json={"device_pub": pub, "max_minutes": 2})).json()["lease_id"]
+    assert (await client.post(f"/v1/leases/{lid}/actions", json={"action": "list_apps"})).status_code == 200
+    thief = await squatter(env, 1, [junk(await victim.announcement(victim.phones[0]))])
+    await thief.send(DeviceGone(device_pub=pub).model_dump_json())
+    await asyncio.sleep(env.settings.timing.lease_reconnect_grace_s + 0.5)
+    assert (await client.post(f"/v1/leases/{lid}/actions", json={"action": "list_apps"})).status_code == 200
+    assert (await client.get(f"/v1/leases/{lid}")).json()["status"] == "active"
+    await thief.close()
+    assert (await client.delete(f"/v1/leases/{lid}")).json()["lease"]["end_reason"] == "released"
+
+
 async def test_a_squat_in_a_device_gone_window_keeps_the_host_up(env: Env) -> None:
     victim = await env.add_host(0, [phone(0), phone(1, "Pixel 9")])
     await env.admitted(2)

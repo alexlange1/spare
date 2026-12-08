@@ -4,6 +4,7 @@ gateway's nonces; a phone announced again proves itself again; hosts budget the 
 from __future__ import annotations
 
 import asyncio
+import time
 
 from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL, DeviceGone, DeviceUpdate, SignNonce
 
@@ -70,3 +71,28 @@ async def test_the_gateway_asks_each_phone_twice_per_probe_interval(env: Env) ->
     await asyncio.sleep(intervals * env.settings.timing.probe_interval_s)
     asked = len(_nonces(host, pub)) - before
     assert intervals <= asked <= 2 * intervals + 1 <= NONCES_PER_PROBE_INTERVAL * intervals  # within the budget
+
+
+async def test_a_leased_phone_stays_admitted_through_its_receipts(env: Env) -> None:
+    """R.6: the gateway wires LeaseService's on_alive to Registry.mark_alive, so a lease's LeaseReady and accepted
+    receipts prove its phone alive. A leased phone that signs none of the gateway's own nonces stays admitted (and
+    earns admitted time) for as long as its receipts come; released, it leaves admission within the window."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    pub = host.device_pubs[0]
+    registry = env.gw.registry
+    _key, client = await env.renter()
+    lease = (await client.post("/v1/leases", json={"max_minutes": 2})).json()
+    assert env.gw.leases.is_active(lease["lease_id"])
+    host.faults.refuse_nonces = True  # from now on only the lease's receipts can prove the phone alive
+    timing = env.settings.timing
+    window_s = 2 * timing.liveness_interval_s + timing.clock_skew_tolerance_ms / 1000
+    deadline = time.monotonic() + 3 * window_s
+    while time.monotonic() < deadline:
+        device = registry.get(pub)
+        assert device is not None and device.admitted, device.reasons if device else None
+        await asyncio.sleep(timing.liveness_interval_s / 10)
+    assert pub in registry.available_set()
+    assert (await client.delete(f"/v1/leases/{lease['lease_id']}")).status_code == 200
+    await until(lambda: not registry.get(pub).admitted, within=window_s + 1)  # type: ignore[union-attr]
+    assert registry.get(pub).reasons == ("no_liveness",)  # type: ignore[union-attr]

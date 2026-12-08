@@ -6,7 +6,8 @@ connected chain's genesis, loads the status list, recovers open leases, starts t
 ledger writer, buyback burns, gamma poller, metagraph refresh, attestation-period refresh, status-list refresh,
 hub pings, phone liveness (:mod:`spare.gateway.liveness`), heartbeat) and enters the MCP session manager. Shutdown
 closes host sockets (leases survive for the reconnect grace and are recovered on the next start), stops every loop
-and closes the database.
+and closes the database. The server marks the gateway as stopping (:func:`begin_shutdown`) before it closes any
+socket, so the leases a shutdown cuts off end ``gateway_shutdown``, never as a phone's failure.
 
 Without a status list no bundle can be verified, so a failed first fetch is retried within seconds (backing off
 to :data:`STATUS_LIST_RETRY_MAX_S`), ``/readyz`` reports ``status_list`` false meanwhile, and every new list
@@ -162,7 +163,8 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
               nonce_store=nonce_store)
     streams = StreamHub(clock, stream_origins(settings.gateway.public_url,
                                               [*settings.gateway.allowed_origins, *(allowed_origins or ())]))
-    leases = LeaseService(settings, db, registry, hub, billing, streams, clock, pepper, supervisor)
+    leases = LeaseService(settings, db, registry, hub, billing, streams, clock, pepper, supervisor,
+                          on_alive=registry.mark_alive)  # a lease's start and receipts prove its phone alive
     hub.bind(leases, streams.publish)
     streams.bind(leases.stream_control, leases.is_active)
     ledger = LedgerWriter(settings, db, chain, keys, registry, clock, leases.ledger_lock)
@@ -182,6 +184,15 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
         stats=StatsService(db, registry, ledger, clock, netuid=settings.netuid, price_uusd_per_min=price),
         trust=build_trust(settings, keys, trust_file), supervisor=supervisor, status_lists=lists,
         nonce_store=nonce_store)
+
+
+def begin_shutdown(app: FastAPI) -> None:
+    """Tell the gateway of ``app`` that it is stopping, before the server closes any socket
+    (:class:`spare.gateway.main.GatewayServer`): leases the shutdown cuts off then end ``gateway_shutdown``, which is
+    never a phone's failure. The lifespan's shutdown, which runs only after the server closed every connection, calls
+    it too."""
+    gateway: Gateway = app.state.gateway
+    gateway.leases.begin_shutdown()
 
 
 def _status_list(client: StatusListClient | None) -> StatusList | None:
@@ -235,6 +246,7 @@ async def _startup(gw: Gateway, anchors: TrustAnchors | None, sim_root: str | No
 
 
 async def _shutdown(gw: Gateway, manage_chain: bool) -> None:
+    gw.leases.begin_shutdown()  # normally already set by the server (begin_shutdown), before it closed the sockets
     try:
         await gw.hub.close_all()
         await gw.supervisor.stop()

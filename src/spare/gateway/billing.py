@@ -102,6 +102,14 @@ class Billing:
                 return rail
         return None
 
+    @staticmethod
+    async def has_paid(tx: Tx, account_id: str, *, credited_before_ms: int) -> bool:
+        """Whether the account has paid before: a charged lease, or a credit (top-up or gamma spend) written before
+        ``credited_before_ms``."""
+        return await tx.scalar(
+            "SELECT 1 FROM balance_entries WHERE account_id=? AND (kind='charge' OR (kind='credit' "
+            "AND created_ms < ?)) LIMIT 1", (account_id, credited_before_ms)) is not None
+
     # ------------------------------------------------------------------ money steps
 
     async def credit(self, tx: Tx, account_id: str, rail: Rail, amount_uusd: int, ref: str, rail_ref: str) -> bool:

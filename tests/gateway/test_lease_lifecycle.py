@@ -17,7 +17,7 @@ from spare.gateway.registry import DeviceFilter
 from spare.ledger.receipts import find_overlaps
 from spare.protocol.hub import LeaseEnded, LeaseExpiry, LeaseStop
 from spare.protocol.leases import EndReason
-from spare.protocol.ledger import PeriodFile
+from spare.protocol.ledger import AvailableEntry, PeriodFile
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.renter import LeaseClosed
 
@@ -197,7 +197,8 @@ async def test_an_ending_cut_short_by_a_restart_is_finished_after_it(make_env: E
 
 async def test_a_lost_lease_expiry_is_sent_again_after_a_reconnect(env: Env) -> None:
     """PB-9: the LeaseExpiry of an extension dies with the host's socket; after the reconnect the host gets the new
-    expiry again, so it does not hard-stop the lease at the old one. An early EXPIRED from a host is a host fault."""
+    expiry again, so it does not hard-stop the lease at the old one. An early EXPIRED from a host is a host fault, and
+    the lease ends host_error (J.3)."""
     host = await env.add_host(0, [phone(0)])
     await env.admitted(1)
     _key, client = await env.renter()
@@ -220,8 +221,63 @@ async def test_a_lost_lease_expiry_is_sent_again_after_a_reconnect(env: Env) -> 
     faults = HOST_FAULTS.value(reason="early_expiry")
     await host.send(LeaseEnded(lease_id=a, reason=EndReason.EXPIRED, last_seq=host.sessions[a].last_seq))
     closed: LeaseClosed = await until(lambda: closed_lease(client, a))
-    assert closed.lease.end_reason is not None and closed.lease.end_reason.value == "expired"
+    assert closed.lease.end_reason is not None and closed.lease.end_reason.value == "host_error"
     assert HOST_FAULTS.value(reason="early_expiry") == faults + 1
+
+
+async def phone_entry(env: Env, client: Any, period: int, device_pub: str) -> AvailableEntry | None:
+    """The phone's entry in ``period``'s available set, once the period is closed."""
+    period_ms = env.gw.ledger.period_ms
+    await until(lambda: env.gw.ledger.min_open_ms() > period * period_ms, within=6)
+    entries = map(AvailableEntry.parse, (await client.get(f"/v1/ledger/periods/{period}/available")).json())
+    return next((e for e in entries if e.device_pub == device_pub), None)
+
+
+@pytest.mark.parametrize("reason", [EndReason.RELEASED, EndReason.GATEWAY_SHUTDOWN, EndReason.EXPIRED])
+async def test_a_failing_host_cannot_end_its_lease_as_a_success(env: Env, reason: EndReason) -> None:
+    """protocol NEW-1, INC-ECO-4 (J.3): the phone stops signing and its host ends the lease itself, before the
+    receipt watchdog would, as released, gateway_shutdown or an expiry minutes early. The renter sees host_error, the
+    host fault is counted and the phone's entry counts the failure."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    _key, client = await env.renter()
+    lid = (await rent(client))["lease_id"]
+    await asyncio.sleep(0.8)
+    host.faults.stop_ticks = True
+    fault = "early_expiry" if reason is EndReason.EXPIRED else "bad_end_reason"
+    before = HOST_FAULTS.value(reason=fault)
+    await host.send(LeaseEnded(lease_id=lid, reason=reason, last_seq=host.sessions[lid].last_seq))
+    closed: LeaseClosed = await until(lambda: closed_lease(client, lid))
+    assert closed.lease.end_reason is EndReason.HOST_ERROR and HOST_FAULTS.value(reason=fault) == before + 1
+    assert closed.lease.ended_ms is not None
+    entry = await phone_entry(env, client, closed.lease.ended_ms // env.gw.ledger.period_ms, host.device_pubs[0])
+    assert entry is not None and (entry.leases, entry.failures) == (1, 1)
+
+
+@pytest.mark.parametrize("close_code", [1000, 1012])
+async def test_a_host_socket_dropped_during_provisioning_fails_the_lease(env: Env, monkeypatch: pytest.MonkeyPatch,
+                                                                         close_code: int) -> None:
+    """J.4 control: while the gateway runs, a host socket that closes during provisioning fails the lease as the
+    phone's failure, also when the host closes it with 1012 itself: a close code never passes for a gateway
+    shutdown."""
+    host = await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    starting = host.phones[0]
+    start_session = starting.start_session
+
+    async def slow(*args: Any) -> Any:
+        await asyncio.sleep(30)
+        return await start_session(*args)
+
+    monkeypatch.setattr(starting, "start_session", slow)
+    _key, client = await env.renter()
+    creating = asyncio.create_task(client.post("/v1/leases", json={"max_minutes": 1}))
+    await until(lambda: bool(env.gw.leases._live))  # noqa: SLF001 - allocated, the phone is starting the session
+    await host._ws.close(code=close_code)  # noqa: SLF001
+    failed = (await creating).json()
+    assert (failed["status"], failed["end_reason"]) == ("failed", "provisioning_failed")
+    entry = await phone_entry(env, client, failed["ended_ms"] // env.gw.ledger.period_ms, host.device_pubs[0])
+    assert entry is not None and (entry.leases, entry.failures) == (1, 1)
 
 
 @pytest.mark.parametrize("renter_retries", [True, False])

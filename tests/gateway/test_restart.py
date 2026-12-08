@@ -12,7 +12,7 @@ from spare.config import FINNEY_GENESIS, NetworkMismatch
 from spare.gateway.app import DB_FILE, create_app
 from spare.ledger.period import verify_period_file
 from spare.protocol.common import ZERO_HASH
-from spare.protocol.ledger import PeriodFile, parse_commitment_payload
+from spare.protocol.ledger import AvailableEntry, PeriodFile, parse_commitment_payload
 from spare.protocol.renter import LeaseClosed
 from spare.protocol.status import PeriodVerdict
 
@@ -64,8 +64,11 @@ async def test_long_outage_ends_leases_and_closes_missed_periods_in_order(make_e
     gw = env.gw
     same_key = env.client(key)
     closed: LeaseClosed = await until(lambda: _closed(same_key, lid), within=5)
-    assert closed.lease.end_reason.value == "device_lost"
+    assert closed.lease.end_reason.value == "gateway_shutdown"  # the outage was the gateway's: no failure (J.4)
     assert closed.leaf is not None and closed.leaf.billed_ms <= closed.receipts[-1].body.served_ms
+    await until(lambda: gw.ledger.min_open_ms() > closed.leaf.period * period_ms, within=5)  # type: ignore[union-attr]
+    entries = (await same_key.get(f"/v1/ledger/periods/{closed.leaf.period}/available")).json()
+    assert [e for e in map(AvailableEntry.parse, entries) if e.failures] == []
     # Every period missed during the outage gets a header, chained oldest first. The newest closed period is
     # committed and its prev chain covers the missed ones, which are not committed one by one.
     last_missed = gw.clock() // period_ms - 1

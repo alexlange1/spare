@@ -389,21 +389,31 @@ async def test_a_burn_a_reorg_moved_is_found_where_it_landed_and_never_sent_twic
 
 
 class RefusingChain(LossyChain):
-    """A FakeChain that refuses the next stake burn (as on a drained buyback coldkey)."""
+    """A FakeChain that refuses the next stake burn: in its block (as on a drained buyback coldkey), or with a refusal
+    that proves it was never included."""
+
+    def __init__(self, inner: FakeChain, *, message: str, in_block: bool) -> None:
+        super().__init__(inner)
+        self.message = message
+        self.in_block = in_block
 
     async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
         if self.lose:
             self.lose -= 1
-            return TxResult(False, block=await self.inner.current_block(), extrinsic_index=1,
-                            message="NotEnoughBalanceToStake")
+            if self.in_block:
+                return TxResult(False, block=await self.inner.current_block(), extrinsic_index=1, message=self.message)
+            return TxResult(False, message=self.message)
         return await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
 
 
-async def test_a_refused_burn_is_owed_again(rig: Rig) -> None:
-    """A refused burn's amount is owed again with the periods it covered, so the next burn covers them too."""
+@pytest.mark.parametrize(("message", "in_block"), [("NotEnoughBalanceToStake", True), ("ShieldInnerExpired", False),
+                                                   ("AncientBirthBlock", False)])
+async def test_a_refused_burn_is_owed_again(rig: Rig, message: str, in_block: bool) -> None:
+    """A refused burn's amount is owed again with the periods it covered, so the next burn covers them too: a failure
+    in a block, or a refusal that proves it never reached one."""
     last = await rig.close([rig.leaf(1, 0, 10_000_000)])
     last = await rig.close([])
-    service = rig.service(RefusingChain(rig.chain))
+    service = rig.service(RefusingChain(rig.chain, message=message, in_block=in_block))
     await service.plan(last)
     await service.step()
     assert [r["status"] for r in await rig.rows()] == ["failed"]
@@ -417,6 +427,74 @@ async def test_a_refused_burn_is_owed_again(rig: Rig) -> None:
     assert [(e.hotkey, e.amount_rao) for e in await rig.burns()] == [(rig.miners[0].hotkey_ss58, 16_000_000)]
     assert [(r["status"], r["first_period"], r["run_last_period"]) for r in await rig.rows()] == [
         ("failed", FIRST, last), ("done", FIRST, nxt)]
+
+
+class UnprovenFailureChain(LossyChain):
+    """A FakeChain whose next stake burn lands, but whose answer is a failure that proves nothing (the SDK lost track of
+    a shielded burn's inner extrinsic after its carrier was included, and no adapter mapped it)."""
+
+    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
+        result = await self.inner.stake_burn(netuid, amount_rao, signer, **kw)
+        if not self.lose:
+            return result
+        self.lose -= 1
+        return TxResult(False, message="could not determine whether the shielded inner transaction expired")
+
+
+async def test_a_failure_that_proves_nothing_is_reconciled_and_never_burned_twice(rig: Rig) -> None:
+    """ROB2-3: only a refusal that proves nothing burned owes the amount again. A failure without a block or a known
+    refusal stays pending, the reconciliation adopts the burn that landed, and the next run burns nothing again."""
+    service = await _one_pending_burn(rig, UnprovenFailureChain(rig.chain))
+    await rig.chain.mine(3)
+    await service.step()
+    [event] = await rig.burns()
+    [row] = await rig.rows()
+    assert row["status"] == "done" and (row["block"], row["extrinsic_index"]) == (event.block, event.extrinsic_index)
+    nxt = await rig.close([])
+    nxt = await rig.close([])
+    await service.plan(nxt)
+    await service.step()
+    assert len(await rig.burns()) == 1
+    async with rig.db.read() as tx:
+        assert await tx.scalar("SELECT COALESCE(SUM(amount_uusd), 0) FROM buyback_owed") == 0
+
+
+class ShieldedChain(LossyChain):
+    """A FakeChain that MEV-shields its stake burns as the real chain does: a burn uses two of the buyback coldkey's
+    nonces, its carrier's (an included extrinsic that burns nothing) and its own. The first answer is lost, and with
+    ``inner_lands`` False only that first burn's carrier landed (its inner burn expired)."""
+
+    stake_burn_nonces = 2
+
+    def __init__(self, inner: FakeChain, *, inner_lands: bool) -> None:
+        super().__init__(inner)
+        self.inner_lands = inner_lands
+
+    async def stake_burn(self, netuid: int, amount_rao: int, signer: KeyBundle, **kw: Any) -> TxResult:
+        carrier = await self.inner.stake_burn(netuid, 1, signer, **kw)  # below the minimum stake: burns nothing
+        assert not carrier.success
+        if self.lose and not self.inner_lands:
+            self.lose -= 1
+            raise ChainUnavailable("connection lost after the carrier was included")
+        return await super().stake_burn(netuid, amount_rao, signer, **kw)
+
+
+@pytest.mark.parametrize("inner_lands", [False, True])
+async def test_a_shielded_burn_settled_by_the_nonce_needs_both_of_its_nonces(rig: Rig, inner_lands: bool) -> None:
+    """robustness NEW-2: on pruned blocks the nonce decides, and a shielded burn uses two. Its carrier alone (the inner
+    burn expired) advanced the nonce by one and burned nothing: the burn is sent again after its era, once. A burn
+    that ran advanced it by two: recorded unlocated, never sent again."""
+    service = await _one_pending_burn(rig, ShieldedChain(rig.chain, inner_lands=inner_lands))
+    await rig.chain.set_state_pruning(256)
+    await rig.chain.mine(300)
+    await service.step()
+    [row] = await rig.rows()
+    [event] = await rig.burns()
+    assert row["status"] == "done"
+    if inner_lands:
+        assert row["block"] is None  # included, not located
+    else:
+        assert (row["block"], row["extrinsic_index"]) == (event.block, event.extrinsic_index)
 
 
 # ---------------------------------------------------------------------------------------------- what miners are paid

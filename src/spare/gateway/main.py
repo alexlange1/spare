@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import socket
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ from ..chain import chain_from_settings
 from ..config import Network, Profile, Settings, load_settings
 from ..obs import setup_logging
 from ..protocol.hub import MAX_HELLO_BYTES, MAX_HOST_MESSAGE_BYTES
-from .app import create_app
+from .app import begin_shutdown, create_app
 from .keys import GatewayConfigError
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,23 @@ WS_SETTINGS: dict[str, Any] = {
 """uvicorn's WebSocket settings: no message larger than the hub protocol's largest (a little slack, so the hub's own
 check names the violation), and no permessage-deflate: a compressed message is inflated up to the size limit before
 anyone can look at it, a thousand times what crossed the wire."""
+
+
+class GatewayServer(uvicorn.Server):
+    """uvicorn's server, but it calls ``before_shutdown`` before it closes any socket.
+
+    On SIGTERM uvicorn closes every connection, the hub's host sockets included, and runs the lifespan shutdown only
+    afterwards; the gateway must know it is stopping first, or each lease still provisioning would end as its phone's
+    failure (``begin_shutdown``). A host can close its own socket with any code, so the gateway never infers a
+    shutdown from one."""
+
+    def __init__(self, config: uvicorn.Config, *, before_shutdown: Callable[[], None]) -> None:
+        super().__init__(config)
+        self._before_shutdown = before_shutdown
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        self._before_shutdown()
+        await super().shutdown(sockets)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -108,7 +126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     config = uvicorn.Config(app, host=host, port=port, proxy_headers=True, log_config=None, lifespan="on",
                             **WS_SETTINGS)
-    uvicorn.Server(config).run()
+    GatewayServer(config, before_shutdown=lambda: begin_shutdown(app)).run()
     return 0
 
 

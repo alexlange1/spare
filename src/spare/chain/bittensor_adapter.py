@@ -22,7 +22,8 @@ Mapping of the contract onto the SDK (verified against the installed source and 
   turned shielding off. By default the adapter decides on :meth:`BittensorChain.connect`, from the chain itself:
   off only for the ``local`` network on a chain whose genesis is not Finney's or testnet's (a localnet, where the
   SDK's 8-block shield era is anchored at a finalized head that trails by 5-8 fast blocks and the pool rejects the
-  carrier), on everywhere else.
+  carrier), on everywhere else. A shielded burn uses two account nonces (``stake_burn_nonces``), and an SDK error
+  that names no error raises ``ChainUnavailable`` (the burn is a spend: its refusal must be proven).
 * ``buyback_events`` — ``AddStakeBurn`` and ``GammaMinted`` events per block (see :mod:`spare.chain.events`).
 * ``emission_snapshot`` — ``SubnetAlphaOutEmission`` × tempo × the miner slot of the subnet's emission
   weights, plus the EMA price ``SubnetMovingPrice``.
@@ -234,16 +235,22 @@ class BittensorChain:
             raise ChainUnavailable(f"{type(exc).__name__}: {exc}") from exc
 
     async def submit(
-        self, op: Callable[[], Awaitable[ExtrinsicResult]], names: dict[ErrorCode, str] | None = None
+        self, op: Callable[[], Awaitable[ExtrinsicResult]], names: dict[ErrorCode, str] | None = None, *,
+        spend: bool = False,
     ) -> TxResult:
         """Run one SDK submission and translate its outcome (see the module docstring); ``names`` maps the
         codes of client-side refusals to the chain's error names.
 
         Pool rejections that prove the extrinsic was never admitted and that a fresh signature fixes
         (``AncientBirthBlock``, ``BadProof``: on fast-block chains the MEV-shield era of 8 blocks is anchored
-        at a finalized head that can trail by more) are retried, one block apart, up to 3 attempts."""
+        at a finalized head that can trail by more) are retried, one block apart, up to 3 attempts.
+
+        With ``spend`` (a stake burn) a refusal must be proven: an SDK error that names no error and carries no
+        classified code raises ``ChainUnavailable`` instead of returning a failed result. Such errors come, among
+        others, after a shielded carrier was included, when the SDK cannot follow its inner extrinsic ("could not
+        determine whether the shielded inner transaction expired"), so the burn may well have landed."""
         for attempt in range(1, SUBMIT_ATTEMPTS + 1):
-            tx = await self._submit_once(op, names)
+            tx = await self._submit_once(op, names, spend=spend)
             if tx.success or tx.message not in RESUBMITTABLE_REJECTIONS or attempt == SUBMIT_ATTEMPTS:
                 return tx
             logger.warning("pool rejected the extrinsic (%s), resubmitting (attempt %d)", tx.message, attempt)
@@ -251,13 +258,15 @@ class BittensorChain:
         return tx
 
     async def _submit_once(
-        self, op: Callable[[], Awaitable[ExtrinsicResult]], names: dict[ErrorCode, str] | None
+        self, op: Callable[[], Awaitable[ExtrinsicResult]], names: dict[ErrorCode, str] | None, *, spend: bool
     ) -> TxResult:
         try:
             result = await op()
         except SdkChainError as exc:
             if _is_transport_failure(exc):
                 raise ChainUnavailable(str(exc)) from exc
+            if spend and exc.name is None and exc.code is ErrorCode.UNKNOWN:
+                raise ChainUnavailable(f"spend outcome unknown: {exc}") from exc
             logger.info("transaction refused before submission: %s", exc)
             return TxResult(False, message=_error_name(exc, str(exc), names))
         except OFFLINE_ERRORS as exc:
@@ -506,7 +515,13 @@ class BittensorChain:
             limit_price=limit_price_rao,
             hotkey_ss58=hotkey_ss58,
         )
-        return await self.submit(self._execute(intent, signer, shielded=shielded and self._shield is not False))
+        execute = self._execute(intent, signer, shielded=shielded and self._shield is not False)
+        return await self.submit(execute, spend=True)
+
+    @property
+    def stake_burn_nonces(self) -> int:
+        """2 while stake burns are MEV-shielded (the carrier signs nonce n, the burn inside it n + 1), else 1."""
+        return 1 if self._shield is False else 2
 
     async def serve_endpoint(self, netuid: int, ip: str, port: int, signer: KeyBundle) -> TxResult:
         axon_endpoint(ip, port)

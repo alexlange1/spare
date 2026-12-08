@@ -45,6 +45,7 @@ class RemoteFakeChain:
     """A :class:`spare.chain.fake.FakeChain` behind ``spare-fakechain``, used over HTTP."""
 
     network: str = FAKE_NETWORK
+    stake_burn_nonces: int = 1  # the fake never MEV-shields
 
     def __init__(
         self,

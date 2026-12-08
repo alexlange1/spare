@@ -7,11 +7,13 @@ Only dev URIs on an in-memory chain; the gateway runs on a random localhost port
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from spare.config import Network
@@ -21,6 +23,7 @@ from spare.phones.sim import SimPhone, build_sim_phones
 from spare.phones.transport import PhoneError
 from spare.protocol.devices import HostInfo
 from spare.protocol.hub import ReceiptPush
+from spare.protocol.ledger import AvailableEntry
 from spare.protocol.receipts import Receipt, ReceiptKind
 from spare.protocol.renter import LeaseClosed
 from tests.gateway.env import CA, Env, phone, until
@@ -120,6 +123,33 @@ async def test_a_receipt_the_gateway_did_not_store_is_delivered_again(env: Env, 
     await asyncio.sleep(2.0)
     closed = LeaseClosed.model_validate((await client.delete(f"/v1/leases/{lid}")).json())
     assert_billed_in_full(closed)
+
+
+async def test_a_gateway_deploy_during_provisioning_costs_the_phone_nothing(env: Env,
+                                                                           host: tuple[MinerHost, FaultyPhone]) -> None:
+    """economics NEW-1, PROT2-2 (J.4): a graceful gateway stop (SIGTERM: uvicorn closes the hub sockets before the
+    lifespan shutdown runs) while the phone is starting a session ends that lease gateway_shutdown, which is not the
+    phone's failure: after the restart its period entry counts neither a lease nor a failure."""
+    _, faulty = host
+    faulty.start_delay_s = 3.0
+    key, client = await env.renter()
+    creating = asyncio.create_task(client.post("/v1/leases", json={"max_minutes": 1}))
+    await until(lambda: bool(env.gw.leases._live))  # noqa: SLF001 - allocated, the phone is starting the session
+    (lease_id,) = env.gw.leases._live  # noqa: SLF001
+    await env.stop_gateway()
+    with contextlib.suppress(httpx.HTTPError):
+        await creating
+    await env.start_gateway()
+    async with env.gw.db.read() as tx:
+        rec = await tx.lease(lease_id)
+    assert rec is not None and (rec.status, rec.end_reason) == ("failed", "gateway_shutdown")
+    assert rec.ended_ms is not None
+    period_ms = env.gw.ledger.period_ms
+    period = rec.ended_ms // period_ms
+    await until(lambda: env.gw.ledger.min_open_ms() > period * period_ms, within=8)
+    entries = (await env.client(key).get(f"/v1/ledger/periods/{period}/available")).json()
+    pub = faulty.inner.agent.device_pub
+    assert [(e.leases, e.failures) for e in map(AvailableEntry.parse, entries) if e.device_pub == pub] in ([], [(0, 0)])
 
 
 @pytest.mark.parametrize("fault", ["before_the_phone", "answer_lost"])

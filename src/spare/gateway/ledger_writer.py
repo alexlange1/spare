@@ -55,6 +55,7 @@ MAX_TICKS_CREDITED = 2  # one tick credits at most two tick intervals of time
 COMMIT_RETRY_MS = 5_000  # doubles with each refused commitment
 COMMIT_RETRY_MAX_MS = 60_000
 SPACE_LIMIT_EXCEEDED = "SpaceLimitExceeded"
+MAX_DEMAND_CLASSES = 256  # demand classes in a header's demand and demand_window each
 COMMITTED = "committed"
 COVERED = "covered"  # settled by a later period's commitment through the prev chain
 RETRACTED = "retracted"  # included, then dropped by a reorg before it was final: committed again
@@ -385,7 +386,9 @@ def _spans(start_ms: int, end_ms: int, period_ms: int) -> list[tuple[int, int]]:
 
 
 def _demand(rows: list, period: int) -> tuple[dict[str, DemandStat], dict[str, DemandStat]]:
-    """This period's and the window's distinct renters per class; a served renter never also counts as unmet."""
+    """This period's and the window's distinct renters per class; a served renter never also counts as unmet. Each
+    keeps the :data:`MAX_DEMAND_CLASSES` classes with the most distinct renters (ties by class name), so a header
+    stays small whatever the demand table holds."""
     served_p: dict[str, set[str]] = defaultdict(set)
     unmet_p: dict[str, set[str]] = defaultdict(set)
     served_w: dict[str, set[str]] = defaultdict(set)
@@ -397,7 +400,9 @@ def _demand(rows: list, period: int) -> tuple[dict[str, DemandStat], dict[str, D
             (served_p if kind == "served" else unmet_p)[cls].add(renter)
 
     def stats(served: dict[str, set[str]], unmet: dict[str, set[str]]) -> dict[str, DemandStat]:
-        return {cls: DemandStat(served_renters=len(served[cls]), unmet_renters=len(unmet[cls] - served[cls]))
-                for cls in sorted(set(served) | set(unmet))}
+        counted = {cls: DemandStat(served_renters=len(served[cls]), unmet_renters=len(unmet[cls] - served[cls]))
+                   for cls in set(served) | set(unmet)}
+        kept = sorted(counted, key=lambda c: (-counted[c].served_renters - counted[c].unmet_renters, c))
+        return {cls: counted[cls] for cls in sorted(kept[:MAX_DEMAND_CLASSES])}
 
     return stats(served_p, unmet_p), stats(served_w, unmet_w)

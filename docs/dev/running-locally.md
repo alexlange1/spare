@@ -267,12 +267,24 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
 * Availability is measured in time. Each period header carries `up_ms` (how long the gateway's ledger ticker ran;
   a tick credits at most two tick intervals, so downtime is never credited) and `GET /v1/ledger/periods/<p>/available`
   serves one entry per phone, `device_pub|admitted_ms|leases|failures`: the time the phone was admitted (verified,
-  connected and recently proven alive, idle or leased), the leases that ended on it in the period and those that ended `provisioning_failed`
-  or `host_error`. Validators score a phone's admitted share of the up time of the window's GOOD periods, times
-  its probe success while admitted; a gateway outage shrinks both alike and costs miners nothing. Real lease failures
-  lower a phone's reliability next to the hidden jobs.
+  connected and recently proven alive, idle or leased), the leases that ended on it in the period (every failure, and
+  every other lease that billed at least one receipt interval: a free lease released at once counts nowhere) and the
+  failures among them (`provisioning_failed`, `host_error`, `device_lost`). Validators score a phone's admitted share
+  of the up time of the window's GOOD periods, times its probe success while admitted; a gateway outage shrinks both
+  alike and costs miners nothing. Real lease failures lower a phone's reliability next to the hidden jobs.
+* A host that ends an active lease on its own may report only `expired` (at the lease's expiry), `device_lost` or
+  `host_error`; any other reason (`released`, `gateway_shutdown`, `insufficient_funds`, ...) or an early expiry ends
+  the lease `host_error` and counts as a host fault (`spare_gateway_host_faults_total{reason="bad_end_reason"}` or
+  `"early_expiry"`). Endings the gateway starts keep the gateway's reason.
+* A gateway stop (Ctrl-C, SIGTERM, a deploy) never costs a miner: the gateway knows it is stopping before uvicorn
+  closes the hub sockets, so a lease still provisioning ends `gateway_shutdown`, and a lease whose host does not come
+  back after a restart ends `gateway_shutdown` too, never `device_lost`. A host that closes its own socket fails its
+  provisioning leases (`provisioning_failed`), whatever close code it sends.
 * Demand counts requests by filter only: a renter is served once its lease is active, and unmet only when it asked
-  for a model, could pay the reservation and no phone of that model was free.
+  for a model that phones on the network attest, none of which has been free for 30 s, could pay the reservation and
+  has paid before (a charged lease, or a top-up older than a day); a renter counts unmet for at most four models per
+  period, and a header carries at most 256 demand classes (the most requested). A demo renter that tops up and asks
+  for a sold-out model at once therefore adds no unmet demand.
 * A phone is never rented while a lease on it is unfinished, also right after a gateway restart. A host that
   reconnects gets `LeaseStop` again for a lease that is being ended and `LeaseExpiry` again for the leases it keeps.
   A lease ending that fails (a database error) is retried within seconds, and one cut short by a restart is finished
@@ -342,21 +354,26 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   0.002 TAO minimum waits for the next run. On the demo network the burns therefore name the miners' hotkeys, not the
   owner's, and each validator's `GET /v1/status` shows per miner `burn_scales` (the share of its revenue burned for
   it) and `usage_debt_uusd`. A refund never lowers a burn.
-* Burns are sent by their own loop. If the answer to a burn is lost, the burn is found on chain a few blocks later and
-  never sent twice; it is sent again only once its 128-block era is finalized without it. On a node that pruned those
-  blocks the buyback coldkey's nonce decides (an `error` log line `buyback_unlocated` and the metric
-  `spare_gateway_buybacks_total{outcome="unlocated"}` mean it was included but could not be located). A burn recorded
-  at inclusion is checked again once its block is final: if a reorg dropped or moved it (`buyback_retracted`,
-  `outcome="retracted"`), it is pending again, found where it landed or sent again after its era.
+* Burns are sent by their own loop. If the answer to a burn is lost, or the submission failed in a way that does not
+  prove the burn never landed (only a failure in a block, `ShieldInnerExpired` and the pool's `AncientBirthBlock`,
+  `BadProof` and `Payment` refusals owe the amount again), the burn is found on chain a few blocks later and never
+  sent twice; it is sent again only once its 128-block era is finalized without it. On a node that pruned those
+  blocks the buyback coldkey's nonce decides: a burn uses two nonces when MEV-shielded (test and finney: the shield's
+  carrier and the burn), so only a nonce advanced by both proves it (an `error` log line `buyback_unlocated` and the
+  metric `spare_gateway_buybacks_total{outcome="unlocated"}` mean it was included but could not be located), and a
+  carrier alone is sent again after the era. A burn recorded at inclusion is checked again once its block is final:
+  if a reorg dropped or moved it (`buyback_retracted`, `outcome="retracted"`), it is pending again, found where it
+  landed or sent again after its era.
 * Card refunds and disputes (the Stripe webhooks `charge.refunded` and `charge.dispute.created` on
-  `POST /v1/stripe/webhook`) take the money back from the renter's unspent card balance first and then from its card
-  leases, newest first, as adjustment leaves in the open period; validators charge those to the miners as a debt on
-  their weight. A dispute freezes the account. The balance it takes back includes money that open leases hold in
-  their reservations, so when such a lease of the frozen account ends, the part of its charge that the card balance
-  no longer covers is taken back from that lease as an adjustment leaf (`card_clawback`). A renter's first card top-up
-  asks for 3-D Secure.
-* The gamma poller reads every spend at the service hotkey with one chain read per poll; an account may hold five
-  open link challenges and link five hotkeys. Headers carry `gamma_spent_cum_uusd` (what the linked hotkeys spent)
+  `POST /v1/stripe/webhook`) follow the money: lease charges are paid from the oldest card payments first, and a
+  refunded or disputed payment is taken back from its own unspent money first and then from the card leases it paid
+  for, newest first, as adjustment leaves in the open period; validators charge those to the miners as a debt on
+  their weight. A dispute freezes the account. The money it takes back includes what open leases hold in their
+  reservations, so when such a lease of the frozen account ends, the part of its charge that the card balance no
+  longer covers is taken back from that lease as an adjustment leaf (`card_clawback`). Every card top-up asks for
+  3-D Secure.
+* The gamma poller reads every spend at the service hotkey with one chain read per poll, and the link rows of the
+  hotkeys that spent only; an account may hold five open link challenges and link five hotkeys. Headers carry `gamma_spent_cum_uusd` (what the linked hotkeys spent)
   and `gamma_revenue_cum_uusd` (all gamma revenue so far); validators check that they chain, that revenue never
   exceeds the spend and the spend never exceeds the chain's, and count the window's gamma revenue as burned only
   then (a broken claim zeroes the window's usage as gateway fraud).
@@ -446,8 +463,9 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   `Hello` is checked against 4 MiB before it is parsed, and the anonymous live-stream socket closes with 1009 a first
   message that is not text of at most 256 bytes, unparsed.
 * Rate limits answer `rate_limited` (429): sign-ups per client address (an IPv6 client by its /64: 20 at once, then one
-  per 2 s) and 100 at once in total (then 5 per second); per account top-ups (5 at once, then one per 10 s: a card
-  top-up opens a Stripe Checkout session), view tickets (10, then one per second) and gamma link requests. A lease has
+  per 2 s) and 100 at once in total (then 5 per second); per account lease requests (10 at once, then one per second,
+  REST and MCP alike), top-ups (5 at once, then one per 10 s: a card top-up opens a Stripe Checkout session), view
+  tickets (10, then one per second) and gamma link requests. A lease has
   at most 4 live view tickets (a new one replaces the oldest). The rate-limit tables forget a key once its bucket is
   full again and keep at most 100 000 keys.
 * `GET /v1/network/stats` is computed at most every 5 s, from two lease indexes, so polling it cannot hold up leases,

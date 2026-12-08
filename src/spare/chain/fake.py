@@ -367,6 +367,7 @@ class FakeChain:
     """In-memory chain. See the module docstring for the semantics it mirrors."""
 
     network: str = FAKE_NETWORK
+    stake_burn_nonces: int = 1  # the fake never MEV-shields
 
     def __init__(
         self,

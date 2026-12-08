@@ -15,7 +15,7 @@ from spare.chain.fake import FakeChain
 from spare.chain.keys import KeyBundle, dev_bundle
 from spare.gateway.db import Database
 from spare.gateway.keys import load_keys
-from spare.gateway.ledger_writer import BUILD_FAILURES, LedgerWriter
+from spare.gateway.ledger_writer import BUILD_FAILURES, MAX_DEMAND_CLASSES, LedgerWriter
 from spare.gateway.rails.gamma import META_SPENT_CUM, UNITS_PER_UUSD
 from spare.ledger.errors import PeriodBuildError
 from spare.protocol.common import RAO_PER_TAO
@@ -238,6 +238,28 @@ async def test_a_commitment_a_reorg_dropped_is_committed_again(harness: HarnessF
     owner = h.writer._keys.owner.hotkey_ss58  # noqa: SLF001
     (only,) = await h.chain.commitment_history(h.netuid, owner, 0, await h.chain.current_block())
     assert parse_commitment_payload(only.data) == (P + 1, (await h.writer.head()).header_hash)  # type: ignore[union-attr]
+
+
+async def test_a_header_carries_at_most_max_demand_classes(harness: HarnessFactory) -> None:
+    """INC-PB-7: whatever the demand table holds, a header's demand and its demand_window carry at most
+    MAX_DEMAND_CLASSES classes each, chosen deterministically: the most distinct renters first, then by name."""
+    h = await harness(P * PERIOD_MS)
+    async with h.db.transaction() as tx:
+        for i in range(1_000):
+            await tx.add_demand(P, f"class-{i:04d}", f"renter-{i}", "unmet")
+        for n in range(3):  # three renters: kept although its name sorts last
+            await tx.add_demand(P, "zz-popular", f"renter-{n}", "served")
+        for n in range(5):  # an earlier period of the window: in demand_window only
+            await tx.add_demand(P - 1, "yy-earlier", f"renter-{n}", "unmet")
+    h.clock.now = (P + 1) * PERIOD_MS + GRACE_MS
+    assert await h.writer.close_due() == [P]
+    pf = await h.writer.period_file(P)
+    assert pf is not None
+    names = [f"class-{i:04d}" for i in range(MAX_DEMAND_CLASSES)]
+    assert list(pf.header.demand) == sorted([*names[:MAX_DEMAND_CLASSES - 1], "zz-popular"])
+    assert list(pf.header.demand_window) == sorted([*names[:MAX_DEMAND_CLASSES - 2], "yy-earlier", "zz-popular"])
+    assert pf.header.demand_window["yy-earlier"].unmet_renters == 5
+    assert pf.header.demand["zz-popular"].served_renters == 3
 
 
 async def test_a_period_that_cannot_be_built_raises_an_alert(harness: HarnessFactory) -> None:

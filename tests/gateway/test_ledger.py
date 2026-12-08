@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+
+import httpx
+import pytest
 
 from spare.crypto.merkle import sorted_ascii_root
+from spare.gateway import leases as lease_module
+from spare.gateway.util import DAY_MS
 from spare.ledger.leaves import available_root
 from spare.ledger.period import verify_period_file
 from spare.ledger.receipts import verify_receipts
@@ -33,7 +37,7 @@ async def test_period_files_commitments_and_reads(env: Env) -> None:
     assert closed.leaf is not None
     period = closed.leaf.period
     assert period == closed.lease.ended_ms // period_ms
-    # The second renter wants a model nobody offers: unmet demand in some period.
+    # The second renter wants a model no phone on the network attests: no demand class at all.
     assert (await other.post("/v1/leases", json={"model": "pixel-10"})).status_code == 409
     unmet_period = gw.clock() // period_ms
 
@@ -91,15 +95,11 @@ async def test_period_files_commitments_and_reads(env: Env) -> None:
     block_ts = await env.chain.block_timestamp_ms(committed[period][0])
     assert block_ts <= (period + 1) * period_ms + gw.settings.timing.ledger_grace_s * 1000 + 3_000
 
-    # Unmet demand counts in the period of the request; the window sums distinct renters.
-    window = {}
+    # Demand classes are attested models only; the window sums distinct renters.
     for p in range(gw.ledger.first_period, head.period + 1):
         file = PeriodFile.model_validate((await client.get(f"/v1/ledger/periods/{p}")).json())
-        for cls, stat in file.header.demand.items():
-            window[cls] = window.get(cls, 0) + stat.unmet_renters
-    assert window.get("pixel-10") == 1
+        assert "pixel-10" not in file.header.demand and "pixel-10" not in file.header.demand_window
     last = PeriodFile.model_validate((await client.get(f"/v1/ledger/periods/{head.period}")).json())
-    assert last.header.demand_window["pixel-10"].unmet_renters == 1
     assert last.header.demand_window["pixel-8a"].served_renters == 1
     assert host.sessions == {}
 
@@ -113,38 +113,56 @@ async def _committed(gw: object, period: int) -> bool:
     return row is not None and row["status"] == "committed"
 
 
-async def test_demand_counts_filter_requests_and_real_shortages_only(env: Env) -> None:
-    """ECO-12, PB-7: a renter is served once a lease it asked for by filter is active (not at allocation, and never
-    for a named device_pub, which is what hidden jobs use). Unmet demand needs a model, the full reservation and no
-    free phone of that model: a country or Android filter, or one busy named phone, is not a shortage. Every lease
-    end counts on its phone, and a refused session also as a failure."""
+async def renter(env: Env, *, funded: bool = True, paid: bool = False) -> httpx.AsyncClient:
+    """A new renter, with a fake top-up when ``funded``; ``paid``: that top-up was credited two days ago (it has paid
+    before)."""
+    created = (await env.client().post("/v1/accounts")).json()
+    client = env.client(created["api_key"])
+    if funded:
+        assert (await client.post("/v1/topups", json={"rail": "fake", "amount_uusd": 10_000_000})).status_code == 200
+    if paid:
+        async with env.gw.db.transaction() as tx:
+            await tx.execute("UPDATE balance_entries SET created_ms = created_ms - ? WHERE account_id=?",
+                             (2 * DAY_MS, created["account_id"]))
+    return client
+
+
+async def test_demand_counts_filter_requests_and_real_shortages_only(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ECO-12, PB-7, ECO2-4: a renter is served once a lease it asked for by filter is active (not at allocation, and
+    never for a named device_pub, which is what hidden jobs use). Unmet demand needs a model that phones attest
+    without a free phone for SOLD_OUT_MIN_MS, the full reservation and a renter who paid before: a country or Android
+    filter, or one busy named phone, is not a shortage. A lease end counts on its phone, a refused session as a
+    failure."""
+    monkeypatch.setattr(lease_module, "SOLD_OUT_MIN_MS", 500)
     host = await env.add_host(0, [phone(0), phone(1), phone(2, "Pixel 9")])
     await env.admitted(3)
     pixel_9 = host.device_pubs[2]
     gw = env.gw
     first_period = gw.clock() // gw.ledger.period_ms
 
-    async def renter(funded: bool = True) -> Any:
-        return (await env.renter(topup_uusd=10_000_000 if funded else 0))[1]
-
-    refused = await renter()
+    refused = await renter(env)
     host.faults.refuse_sessions = True
     failed = (await refused.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).json()
     assert failed["status"] == "failed"  # allocated, never active: not served
     host.faults.refuse_sessions = False
-    served = await renter()
+    served = await renter(env)
     leased = (await served.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).json()
     assert leased["status"] == "active"
-    by_pub = await (await renter()).post("/v1/leases", json={"device_pub": pixel_9, "max_minutes": 1})
+    by_pub = await (await renter(env)).post("/v1/leases", json={"device_pub": pixel_9, "max_minutes": 1})
     assert by_pub.json()["status"] == "active"
     for request in ({"model": "pixel-8a", "country": "ZZ"}, {"model": "pixel-8a", "android_min": 100},
                     {"device_pub": leased["device_pub"]}):  # one pixel-8a is still free
-        assert (await (await renter()).post("/v1/leases", json={"max_minutes": 1, **request})).status_code == 409
-    second = await renter()
+        client = await renter(env, paid=True)
+        assert (await client.post("/v1/leases", json={"max_minutes": 1, **request})).status_code == 409
+    asking = [await renter(env, funded=funded, paid=paid) for funded, paid in ((True, True), (False, True),
+                                                                                (True, False), (True, True))]
+    second = await renter(env)
     assert (await second.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).json()["status"] == "active"
-    for funded in (True, False):  # every pixel-8a is leased now; only a renter who could pay is unmet
-        sold_out = await (await renter(funded)).post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})
-        assert sold_out.status_code == 409
+    sold_out = await asking[0].post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})
+    assert sold_out.status_code == 409  # sold out only just now: not a shortage yet
+    await asyncio.sleep(0.6)  # every pixel-8a has been leased for longer than SOLD_OUT_MIN_MS
+    for client in asking[1:]:  # only the renter who could pay and has paid before is unmet
+        assert (await client.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).status_code == 409
 
     async with gw.db.read() as tx:
         rows = await tx.demand_rows(first_period, gw.clock() // gw.ledger.period_ms)
@@ -160,3 +178,22 @@ async def test_demand_counts_filter_requests_and_real_shortages_only(env: Env) -
     entries = {e.device_pub: e for e in map(AvailableEntry.parse,
                                             (await served.get(f"/v1/ledger/periods/{failed_period}/available")).json())}
     assert entries[failed_on].leases >= 1 and entries[failed_on].failures == 1
+
+
+async def test_made_up_models_are_rate_limited_and_never_reach_the_headers(env: Env) -> None:
+    """INC-PB-7: lease requests of one account are rate-limited (RATE_LIMITED past the burst), and a model no phone on
+    the network attests never becomes a demand class, so one funded account cannot grow every header of the demand
+    window with made-up models."""
+    await env.add_host(0, [phone(0)])
+    await env.admitted(1)
+    gw = env.gw
+    client = await renter(env, paid=True)
+    period = gw.clock() // gw.ledger.period_ms
+    answers = [(await client.post("/v1/leases", json={"model": f"made-up-{i}", "max_minutes": 1})).status_code
+               for i in range(40)]
+    assert answers[:lease_module.CREATE_BURST] == [409] * lease_module.CREATE_BURST and set(answers) == {409, 429}
+    async with gw.db.read() as tx:
+        assert await tx.demand_rows(period, gw.clock() // gw.ledger.period_ms) == []
+    await until(lambda: _committed(gw, period), within=8)
+    pf = PeriodFile.model_validate((await client.get(f"/v1/ledger/periods/{period}")).json())
+    assert not [cls for cls in [*pf.header.demand, *pf.header.demand_window] if cls.startswith("made-up")]
