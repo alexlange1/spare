@@ -1,4 +1,4 @@
-# Spare architecture (v1.2)
+# Spare architecture (v1.3)
 
 Spare is a Bittensor subnet. Miners host racks of real Android phones. Renters (AI agents, AI labs, app
 testers) rent a phone by the minute through an owner-run gateway (REST + MCP). Validators prove every
@@ -8,7 +8,9 @@ commitments and buybacks, and set weights.
 This document is the contract every module is built against. The research behind it is in `research/`
 (briefs 01-06 and the critique `00-critique.md`); v1.1 folds in a three-lens contract review, v1.2 the fixes
 of the 8 Dec 2026 review (device ownership by proof, availability measured in time, card burns per miner,
-refund debts, application acks, safety rails).
+refund debts, application acks, safety rails), v1.3 its second round (hidden jobs against a validator-served
+check page with failures only the miner's, chain gaps and archive reads, keyed audits, checked refunds,
+retention, metrics access, rate limits, burns re-checked at finality).
 The code contracts live in `src/spare/protocol/`, `src/spare/config.py`, `src/spare/chain/adapter.py`,
 `src/spare/chain/admin.py`, `src/spare/chain/keys.py` and `src/spare/phones/transport.py`.
 
@@ -16,7 +18,8 @@ The code contracts live in `src/spare/protocol/`, `src/spare/config.py`, `src/sp
 
 1. **Real or simulated, same code path.** Every external boundary is an interface with a real and a
    simulated implementation. A simulated phone differs from a real one only in its trust anchor and speaks
-   the same agent protocol.
+   the same agent protocol. Its browser fetches validators' check pages (`/c/<token>`) over HTTP with a short
+   timeout and shows a load error when that fails; every other URL renders offline.
 2. **The phone builds what it signs.** Bundles, nonce answers and receipts are built by the phone (agent
    app) from typed arguments. There is no "sign these bytes" operation, so a miner cannot make its phones
    vouch for invented facts.
@@ -41,7 +44,7 @@ The code contracts live in `src/spare/protocol/`, `src/spare/config.py`, `src/sp
 |---|---|---|
 | Gateway | `spare-gateway` (FastAPI) | Renter REST API and MCP server, lease broker, billing, payment rails and refunds, miner hub (miners dial in), relay fallback for validators, ledger writer, on-chain commitments, buybacks, public stats |
 | Miner host | `spare-miner` | Runs next to the phones. Drives phones through `PhoneTransport` (adb + agent app, or simulated). Dials out to the gateway hub and to every validator's probe link. Writes its device-set commitment each attestation period |
-| Validator | `spare-validator` | Serves the probe link, verifies bundles, dedupes devices, probes liveness, runs hidden test jobs as an ordinary renter, verifies the ledger chain against commitments, reads buybacks and gamma spends, scores, sets weights. Read-only status API |
+| Validator | `spare-validator` | Serves the probe link and the hidden-job check page (`GET /c/{token}`), verifies bundles, dedupes devices, probes liveness, runs hidden test jobs as an ordinary renter, verifies the ledger chain against commitments, reads buybacks and gamma spends, scores, sets weights. Read-only status API |
 | Fake chain | `spare-fakechain` | Dev only: one in-memory fake chain served over HTTP so a multi-process demo shares it |
 | Agent app | Android APK `network.spare.agent` | Device owner on the phone. Holds the hardware keys, builds every signed preimage, creates a throwaway user per lease, applies restrictions and the network filter |
 | Website | `web/` (Next.js 16) | Landing page, live network dashboard, docs, renter console |
@@ -71,7 +74,7 @@ The code contracts live in `src/spare/protocol/`, `src/spare/config.py`, `src/sp
 | D4 | **Ledger.** A dedicated gateway signing key (sr25519) signs `b"spare/header/v1" + header_hash`. Every period has a header (also when empty), headers chain by `prev`. The owner hotkey commits `sp1|<period>|<header_hash>` for the latest closed period. A period is GOOD if a commitment covering it (directly or through a later header's `prev` chain) is in a block whose timestamp is ≤ `period_end + commit_deadline`. Two hashes for one period = fork = gateway fraud. |
 | D5 | **Two hardware keys per phone.** `K_id`: persistent AndroidKeyStore EC P-256, device-properties attestation, app id = Spare agent. `K_ser`: fresh each attestation period via `DevicePolicyManager.generateKeyPair` with `ID_TYPE_BASE_INFO|ID_TYPE_SERIAL`; challenge = `serial_challenge(anchor_hash, miner_hotkey, SPKI(K_id), flags)`; deleted after use. `device_id` (private) and `device_pub` (public) as in `protocol/attest.py`. One `K_id` may never map to two `device_id`s (both rejected). |
 | D6 | **Attestation freshness.** Anchor block of attestation period p = `max(1, p × attest_period_blocks)` (the genesis block has no timestamp); bundle valid for the current and previous period. `K_ser` expiry checked as of the anchor block timestamp (§6 rule 2); `K_id` verified ignoring expiry (identical verdict on every validator). Between bundles validators send nonces that `K_id` signs. |
-| D7 | **Usage verification.** The phone creates START, TICK (every `receipt_interval`) and END receipts itself, with `served_ms` from its monotonic clock, and refuses a second open session. The host asks for each TICK by its `seq`: the phone issues it if it is the next one and resends the last one if its answer was lost, so a retry never leaves a gap. Leaves carry `receipts_root`. Billable time = min(gateway-metered, highest valid receipt's `served_ms`). Validators verify receipts on sampled leaves (all in dev), their own hidden-job leases field by field (`LeaseClosed`), and recompute allocation on samples. Mismatch = gateway fraud (usage zero for the window). |
+| D7 | **Usage verification.** The phone creates START, TICK (every `receipt_interval`) and END receipts itself, with `served_ms` from its monotonic clock, and refuses a second open session. The host asks for each TICK by its `seq`: the phone issues it if it is the next one and resends the last one if its answer was lost, so a retry never leaves a gap. Leaves carry `receipts_root`. Billable time = min(gateway-metered, highest valid receipt's `served_ms`). Validators verify receipts on sampled leaves (all in dev), their own hidden-job leases field by field (`LeaseClosed`), and recompute allocation on samples. The sample is ranked by HMAC-SHA256 under a random key only the validator holds, so the gateway cannot predict it when it commits the period. Mismatch = gateway fraud (usage zero for the window). An audit the gateway does not answer while it serves its ledger head is withheld: its period is `file_unavailable` once settled, until answered, and gateway-fraud evidence (`withheld`) once it stays withheld for a whole window. |
 | D8 | **Topology.** Miner hosts dial out: to the gateway hub (leases, actions, frames) and to each validator's probe link `WS /v1/probe` (bundles, nonces), where the validator speaks first with a signed `ProbeWelcome` and the host sends `Hello` and bundles only after it verified. Hub messages that change a lease (`LeaseReady`, `ReceiptPush`, `LeaseEnded`) carry an `outbox_id` and are answered with `Ack` after the gateway's database commit; WebSocket pings are liveness only. The gateway relays renter traffic and never decodes video. The gateway relay for bundles and nonces, then the host's optional public endpoint, are fallbacks. If no path reaches the host, a probe is UNKNOWN (excluded). A gateway outage costs miners nothing on availability: it adds neither up time nor admitted time (§10.7); only the hosts' reconnection after it counts. |
 | D9 | **Renter surface.** Lease handles on every device tool, mobile-mcp style tool names, JPEG ≤ 1024 px with a coordinate note, money as integer micro-USD, reservations, lease extension. MCP (`mcp>=2.3,<3`, `MCPServer`, stateless streamable HTTP at `/mcp`) and REST are thin wrappers over one `LeaseService`. |
 | D10 | **One Python package** `src/spare` with subpackages. `android/` is a Gradle project. `web/` is Next 16. Interfaces with real and fake implementations: `ChainAdapter`/`ChainAdmin` (including `gamma_spends` and `account_nonce`), `PhoneTransport`, `PaymentRail`, trust anchors. |
@@ -207,7 +210,13 @@ REST (`Authorization: Bearer spk_…`; errors are `ErrorBody` with `ERROR_STATUS
 | `WS /v1/hub` | miner hosts (btauth on the upgrade) |
 | `GET /v1/relay/bundles`, `POST /v1/relay/nonce` | fallback for validators (btauth, permit) |
 | `/mcp` | MCP server, same bearer key |
-| `GET /healthz`, `/readyz`, `/metrics` | ops |
+| `GET /healthz`, `/readyz`, `/metrics` | ops (`/metrics`: §15 access rule) |
+
+Limits (`RATE_LIMITED`, 429): sign-ups per client address (an IPv6 address by its /64; 0.5/s, burst 20) and in
+total (5/s, burst 100); per account top-ups (0.1/s, burst 5, checked before a Stripe Checkout session opens),
+view tickets (1/s, burst 10) and gamma link requests (0.2/s, burst 10). The limiter tables forget a key once its bucket is full
+again and keep at most 100 000 keys. A lease has at most 4 live view tickets (a new one replaces the oldest).
+`GET /v1/network/stats` is served from a cache at most 5 s old (`generated_ms`).
 
 Admission: a phone is rentable while it is owned (§6 Ownership), a bundle for the current or previous
 attestation period verifies (anchor read from the chain by the gateway), its announced spec names the attested
@@ -232,9 +241,18 @@ failed ending is retried with backoff (1 s doubling to 60 s), keeping its first 
 cut short by a restart is finished after it. A renter's first card top-up requests 3-D Secure.
 
 Refunds: `charge.refunded` and `charge.dispute.created` take the money back once per payment intent, never more
-than it credited: from the renter's card balance first, then as negative adjustment leaves on its card lease
-leaves, newest first, in the open period. A dispute freezes the account. Money still reserved by an open lease
-is not taken back (logged).
+than it credited: from the renter's card balance first (which includes the money open leases hold in
+reservations), then as negative adjustment leaves on its card lease leaves, newest first, in the open period. A
+dispute freezes the account. When a card lease of a frozen account ends, the part of its charge that the card
+balance no longer covers is taken back as an adjustment leaf on that lease in the lease leaf's own period
+(`ref_period` = `period`), never more than its amount.
+
+Refund checks (validators): an adjustment leaf counts only against a card lease leaf of a GOOD period at its
+`ref_period` with the same `miner_hotkey` and `device_pub`, and only while that lease's adjustments, in
+(`period`, `adj_seq`) order, stay within its amount. Validators index the card lease leaves and card adjustments
+of GOOD periods for 180 days; a lease older than the validator's first verified period, or older than 180 days,
+counts as published. Ignored adjustments are counted per reason in `ValidatorStatus.ignored_adjustments`
+(`not_card`, `no_lease`, `lease_mismatch`, `exceeds_lease`).
 
 Gamma: an account has at most 5 open link challenges and 5 linked hotkeys
 (`GatewayConfig.gamma_max_links_per_account`), and link requests are rate-limited per account.
@@ -257,7 +275,9 @@ no accepted receipt for 2 receipt intervals plus clock tolerance is warned about
 
 Relay: each validator gets one nonce in flight and 4 per probe interval per phone, else `RATE_LIMITED`.
 `POST /v1/relay/nonce` answers `DEVICE_LOST` (410) only when the host is not connected, `DEVICE_REFUSED` (502)
-when the phone did not sign and `ACTION_TIMEOUT` (504) without an answer.
+when the phone did not sign and `ACTION_TIMEOUT` (504) without an answer. The relay waits max(1 s, 2 × probe
+timeout) for the phone; validators wait 2 s longer, so a connected host that stays silent is a TIMEOUT probe and
+only a relay that gives no answer at all is UNKNOWN.
 
 Periods: period P closes at `(P+1)·period + grace`. Every period gets a header. The newest closed period is
 committed; its `prev` chain covers the older uncommitted periods, which are not committed separately (status
@@ -269,14 +289,19 @@ Buybacks: every `buyback_interval_periods` closed periods, burns are planned (on
 least the chain minimum at the run's TAO/USD; the rest carries over) and sent by their own loop, each persisted
 as pending with the head block and the buyback coldkey's nonce before it is submitted. An unknown outcome is
 searched in the finalized blocks of its 128-block era and resubmitted only after that era passes without it.
-On pruned blocks the nonce decides: advanced means included, never resent, alerted as `unlocated`.
+On pruned blocks the nonce decides: advanced means included, never resent, alerted as `unlocated`. A burn
+recorded at inclusion is re-checked once its block is final; one that a reorg dropped or moved goes back to
+pending (found where it landed, or resent after its era; `retracted`).
 
 ## 8. Miner host
 
 - Loads phones (`adb:<serial>`, or `SimPhoneSpec`s on dev networks), enrolls each (`K_id` persists in the
   phone; the SimAgent persists its key under the host's state dir), announces them, and re-reads a phone's spec
   after a reboot (OTA updates). An adb phone's agent must prove `K_id` (a fresh nonce signature) after every
-  connect.
+  connect. The agent never gives its socket name up for good: `@spare-agent` is in the abstract namespace that
+  every app shares, so after a (re)start the agent first removes leftover users, which stops their apps, then
+  retries the bind (0.5 s doubling to 30 s) for as long as its service runs, and re-applies the device-owner
+  policy without waiting for the bind.
 - Dials the gateway hub and every validator probe link (from the metagraph's axons and
   `MinerConfig.validators`) with btauth; reconnects with backoff. On a probe link it verifies the validator's
   `ProbeWelcome` signature before sending `Hello` or bundles.
@@ -310,16 +335,30 @@ Window: the last `window_periods` settled periods. All chain reads are pinned to
 (the last block whose timestamp ≤ end of the window's last period + settlement). Prices are integers;
 allocation uses `fractions.Fraction`; floats only for the final weights and display.
 
+Chain reading: reads of state a node discarded go to `Settings.chain_archive_endpoints`, else the SDK's archive
+pool for the network (Finney's public archives; none for test and local), in every component. The validator's
+chain scan reads the owner's commitment every step and every hotkey's once every
+min(32, `attest_period_blocks` / 8) blocks, walking back through the records written in between. A block range it
+cannot read is a recorded gap (`/readyz` `chain_history` false, `spare_validator_scan_gaps_total`); every
+hotkey's newest commitment is still read, and the gap is read again once an archive serves it, or dropped once
+it is older than the scoring window. A probe-link hotkey missing from the validator's metagraph copy refreshes
+it at most once per max(2 s, block time).
+
+Period verdicts (`PeriodVerdict`, D4): a period whose commit window [(P+1)·period, (P+1)·period +
+commit_deadline] overlaps a gap is `unknown` instead of `missing_commit`, `late_commit` or `unchained`:
+excluded like them, and nobody is blamed. It is judged again once the range is read.
+
 1. **Device eligibility:** verified bundle for the current or previous attestation period, not a
    duplicate, not `KID_CONFLICT`.
 2. **Reliability per device** (keyed by `device_id`, so it follows the phone across hotkeys):
-   `r = (hidden_passed + real_ok + a) / (hidden_total + real_total + a + b)`, `a=9, b=1`. Hidden-job failures
-   include `LeaseFailed`, `DEVICE_LOST` and `HOST_ERROR` on a hidden-job lease. `real_total` and `real_ok`
-   (= leases − failures) come from the available entries of the window's GOOD periods; failures are the ends
-   with `provisioning_failed` or `host_error`.
+   `r = (hidden_passed + real_ok + a) / (hidden_total + real_total + a + b)`, `a=9, b=1`. Hidden jobs are the
+   validator's own, and only those that passed or failed count (aborted ones never do; "Hidden jobs" below).
+   `real_total` and `real_ok` (= leases − failures) come from the available entries of the window's GOOD
+   periods; failures are the ends with `provisioning_failed` or `host_error`.
 3. **Usage score:** leaves from GOOD periods only, for eligible devices with `r ≥ gate (0.9)` and at least
    `min_passes_for_usage` (1) passed hidden job: `S_m = Σ amount × dw(class)`. Adjustment (refund) leaves count
-   against their miner hotkey whatever the device's eligibility or gate.
+   against their miner hotkey whatever the device's eligibility or gate, if they check out against the card
+   lease index (§7 Refund checks).
 4. **Caps:** `C_m = Σ_rail κ_rail × β_rail × s × amount_m,rail`. Card is scaled per miner:
    `s_card,m = min(1, burn_card,m / (β × claimed_card,m))`, where `burn_card,m` = Σ `AddStakeBurn` by the
    buyback coldkey naming m × TAO/USD and `claimed_card,m` = the net of all of m's card leaves in GOOD periods,
@@ -331,7 +370,9 @@ allocation uses `fractions.Fraction`; floats only for the final weights and disp
    no gamma burn; `GammaMinted` does not count. Fake counts only on dev networks. Defaults: card β 0.8 κ 0.95,
    gamma β 1.0 κ 0.95.
 5. **Usage pool:** `U = min(Σ verified burn in TAO, u_max × E)`, `u_max = 0.9`, where `E` is the realized
-   miner emission over the window from `EmissionSnapshot`s.
+   miner emission over the window from the `EmissionSnapshot`s at the window's start and end blocks and at the
+   emission stride blocks (`attest_period_blocks` / 10) between them, and no others, so `E` depends only on
+   finalized chain state.
 6. **Water-fill** `U` by `S` under caps → `A_m`; `u_eff = ΣA / E`.
 7. **Availability:** `V_m = Σ_devices time × q × min(dw, class_weight_max=1.0) × r × f`.
    `time` = Σ `admitted_ms` / Σ `up_ms` over the window's GOOD periods (periods with `up_ms` 0 add nothing, and a
@@ -355,6 +396,46 @@ any coalition's usage reward ≤ κ × its verified burn < its burn (on card the
 coalition without its own burn gets nothing on card; on pooled rails the pooled burn); dedupe deterministic
 under permutation; bad periods zero only themselves; same inputs → identical weights.
 
+### Hidden jobs
+
+Each validator rents phones as an ordinary renter: one job per device per `hidden_job_interval`, up to 8 at
+once and never two on one phone (with nothing to test it looks again within 60 s). It also tests phones it
+reaches only through the gateway relay, with the screen of the gateway's offer. Each job is drawn from its seed:
+`max_minutes` from {5, 10, 10, 15, 30}, a hold of 1 to 4 receipt intervals (at most half the lease) spread over
+pauses, and a screenshot (JPEG at the screen's aspect), the check page and 1 to 3 taps or swipes in random order.
+
+The check page is served by the validator at `<effective_challenge_base_url>/<token>` (`GET /c/{token}`,
+`no-store`) while the job runs, 404 otherwise. It shows `Spare check <token>`, `Model: <attested model>`,
+`Android: <attested release>`, `Screen: <w>x<h>` and `Code: <first 8 hex of HMAC-SHA256(secret, token)>`, with a
+secret that never leaves the validator process. The job passes only if all five show within 4 action timeouts
+plus the reconnect grace. The URL must reach the validator from the phones; for real phones it must be a public,
+publicly resolvable address (the renter-user VPN drops private, link-local and CGNAT ranges, and private DNS is
+strict). A job whose page was never loaded says so in its reason.
+
+A job fails only when the miner is at fault: a lease that fails to start or ends `DEVICE_LOST`, `HOST_ERROR` or
+`PROVISIONING_FAILED`; an action the phone failed or answered too late (the gateway's `ACTION_TIMEOUT`); a wrong
+screenshot; or a check page that does not show. Any other gateway answer, a 5xx, or an unreachable or restarting
+gateway aborts the job, which never counts, also when its lease ends `DEVICE_LOST` afterwards. `LEASE_NOT_ACTIVE`
+while the lease is still open (host reconnecting) is retried for up to grace + end-receipt timeout + one action
+timeout; the lease is polled every quarter grace during pauses. Validators wait longer than the gateway (§11), so
+the gateway's answer for a silent phone always arrives first.
+
+**Limitation (open, lead decision E.4).** A passed job proves that the attested phone's `K_id` signed the
+lease's START, TICK and END receipts and that the miner's host answered every action in time, including a page
+it had to fetch from the validator. It does not prove that the attested phone rendered the page or the
+screenshot: the host runs the actions, so a modified host can fetch the page itself and answer from another
+device or an emulator. Screenshot aspect and element texts are no evidence against a modified host.
+
+**Planned defence (deferred until after the hackathon): `K_id`-signed screen evidence.**
+
+| Step | Design |
+|---|---|
+| Agent | New op `screen_proof(lease_id, nonce)` on the exclusive lane. An AccessibilityService in the session user, enabled by the profile owner, captures the frame (`takeScreenshot`, API 30+); user 0 signs with `K_id` the typed preimage `"spare/screen/v1" ‖ lease_id ‖ validator_hotkey ‖ nonce ‖ SHA256(jpeg) ‖ foreground_package ‖ width ‖ height` (golden vector, Kotlin `Preimages` twin) |
+| Renter action | `screenshot_proof{nonce}` returns the JPEG and the signature unchanged through host and gateway |
+| Validator | The check page also shows the per-job code as large text or a QR code. The job asks for a proof with a fresh nonce and checks the signature against the verdict's identity SPKI, the `lease_id` and nonce, the browser package (system signing digest), width and height equal to the announced screen, and the code decoded from the image |
+| Gateway (optional) | Samples proofs on ordinary leases |
+| Limits | `FLAG_SECURE` windows render black; an always-on accessibility service is detectable by some apps; each TEE signature costs 20-60 ms; a leaked factory keybox (DT-6) still defeats it. Capture from a secondary user is to be verified on hardware first |
+
 ## 11. Timing profiles
 
 | Setting | prod | testnet | demo (localnet, 0.25 s blocks) | test (fake chain) |
@@ -377,6 +458,9 @@ Profiles per network: `mock` and `local` run any profile (default demo), `test` 
 prod, `finney` only prod; `Settings` refuses other combinations. Testnet allows 3100 bytes of commitments per
 hotkey per tempo, which a commitment every 60 s would overflow. Provisioning timeout =
 `max(2 × action timeout, 10 s)` (`Timing.provision_timeout_s`); hosts give a session start 2 s less.
+Validators wait 5 s past each of the gateway's waits (the provisioning timeout; an action's deadline plus 2 s; the
+end-receipt timeout) and 2 s past the relay's, so the gateway's answer for a silent phone always arrives first. A
+hidden job holds the phone 1 to 4 receipt intervals.
 `Timing` validates itself (probe timeout ≤ interval, grace ≥ end-receipt timeout, commit deadline > grace,
 settlement outlasts grace + deadline, hidden-job interval ≥ 4 × action timeout). Localnet bootstrap sets
 `weights_set_rate_limit=0`, raises the commitment space and turns commit-reveal off except in one test.
@@ -402,6 +486,7 @@ src/spare/
   config.py            settings, profiles, component configs, guards
   obs.py               JSON logs, bounded Prometheus metrics
   protocol/            wire models (devices, attest, leases, receipts, ledger, hub, agent, renter, trust, status)
+                       and the hidden-job check page texts (jobs)
   crypto/              canonical JSON, Merkle (RFC 6962), sr25519 and P-256 helpers
   attestation/         tolerant DER reader, chain + policy verifier, roots, status list, caches, sim CA + chains
   ledger/              leaf building, period files, receipt verification, commitment tracking, pseudonyms
@@ -411,7 +496,8 @@ src/spare/
   phones/              transport, agent client, sim agent + sim screen + SimPhone, adb phone
   gateway/             FastAPI app, lease service, billing + rails, refunds, hub, relay, ledger writer, buybacks, MCP
   miner/               host fleet, hub + probe links, device-set commitments, status endpoint
-  validator/           probe server, bundle checks, probes, hidden jobs, ledger checks, weights, status, loops
+  validator/           probe server, bundle checks, probes, hidden jobs and their check page, ledger checks,
+                       refund checks, weights, retention, status, loops
 tests/                 unit, property, integration, localnet
 android/               device-owner agent app (Kotlin, Gradle)
 web/                   website (Next.js)
@@ -423,41 +509,62 @@ scripts/               bootstrap, local stack, demo renter
 Idempotent upserts on natural keys; scores are recomputed from tables, never accumulated in counters.
 
 - **Gateway (schema 3):** accounts, api_keys (hash), balance_entries (append-only: credit, charge, refund),
-  topups, reservations, leases (stop time and `stop_reason` persisted when the ending starts), receipts
+  topups, reservations, leases (stop time and `stop_reason` persisted when the ending starts; indexes on
+  `started_ms` and on `(ended_ms, billed_ms)` for the public stats, created on every open), receipts
   `(lease_id, seq)`, leaves, period_uptime and device_periods (the open periods' running up time and per-phone
   counts), available_sets (a closed period's rooted entries), period_headers `(period)`, commitments
   `(period → hash, block, status pending|committed|covered|retracted|failed)`, buyback_runs, buyback_burns
-  `((run, hotkey) → amounts, status queued|pending|done|failed, submit_block, nonce, block, index)`,
-  buyback_owed, card_refunds, card_disputes, demand_events, gamma_links, stripe_events, device_keepers.
+  `((run, hotkey) → amounts, status queued|pending|done|failed, submit_block, nonce, block, index)` (a done burn
+  returns to pending when its finalized block does not hold it; meta `buyback_final_block` is the last block
+  re-checked), buyback_owed, card_refunds, card_disputes, demand_events, gamma_links, stripe_events,
+  device_keepers.
   Startup: end leases past the reconnect grace, finish endings with a persisted stop reason, end provisioning
   leases `GATEWAY_SHUTDOWN`, close every ended period in order and commit the newest; the buyback loop
   reconciles pending burns. Schemas 1 and 2 are migrated only without a closed period.
-- **Validator (schema 4):** chain cursor, commitments `(period → hash, block, ts)`, device_set_commitments,
+- **Validator (schema 5):** chain cursor, commitments `(period → hash, block, ts)`, device_set_commitments,
   buyback events `(block, idx)`, devices `(device_pub, miner_hotkey)` from proven announcements only (pruned
   after 3 attestation periods without a refresh), bundles (the work queue, pruned after 4 attestation periods),
   bundle verdicts `(device_pub, attest_period)` with their factory batch keys, kid_bindings, probes `(nonce)`,
   hidden-job leases `(lease_id → LeaseClosed JSON, seed, outcome)`, period files and verdicts, period_available
-  `(period, device_pub, admitted_ms, leases, failures)`, leaf audits, fraud evidence, weight sets. Older stores
-  are migrated on open; migrating from below schema 4 drops the stored period files and what was derived from
-  them, so the ledger checks start over from the gateway's head.
+  `(period, device_pub, admitted_ms, leases, failures)`, leaf audits, withheld_audits, fraud evidence, scan_gaps,
+  card_leases, card_adjustments and card_indexed (the refund index, §7), weight sets, and secrets in meta (the
+  audit sample key). Schema 4 is migrated on open with nothing dropped; migrating from below schema 4 drops the
+  stored period files and what was derived from them, so the ledger checks start over from the gateway's head.
+  Retention, by age every ledger period (at most once a minute), counted back from the scoring window:
+
+  | Data | Kept |
+  |---|---|
+  | snapshots, block timestamps, buyback events, gaps, commitment watch rows, weight sets | from one emission stride before the window's start block (the newest successful weight set always) |
+  | period files, verdicts, available sets, audits, withheld audits, fraud evidence, `sp1` commitments | 2 × (window + settlement + 2) periods |
+  | probes | the window (from the period before it) |
+  | hidden jobs | 7 windows |
+  | bundle verdicts, `sd1` commitments, `K_id` bindings | 64 attestation periods |
+  | card lease index | 180 days |
+  | stored bundles / announcements | 4 / 3 attestation periods (bundle service) |
 - **Miner:** per phone the SimAgent key material (sim only), open leases with last receipt, outbox of
   `LeaseReady`, `ReceiptPush` and `LeaseEnded` until the gateway's `Ack`, device-set commitments.
 
 ## 15. Observability
 
 `GET /healthz` (alive) and `GET /readyz` on the gateway (chain, ledger caught up, hub connected, `status_list`),
-validators (chain caught up, gateway reachable, `loops`: no loop waiting for a restart) and the miner status
-port (chain, hub, phones, `attest`: the current or previous attestation period done). `GET /metrics` in
-Prometheus text; every metric keeps at most 1000 label combinations (the rest go to one `_overflow` series), and
-host fault reasons are fixed codes (`unproven_announcement`, `early_expiry`, …). Logs are JSON lines with
-`component, instance, event` and optional `lease_id, period, device_pub, miner_hotkey, reason`. Verdicts use
-the shared enums `RejectReason` (including `rkp_required` and `factory_fanout`), `PeriodVerdict`,
-`ProbeOutcome`.
+validators (chain caught up, gateway reachable, `loops`: no loop waiting for a restart, `chain_history`: no
+unread block range) and the miner status port (chain, hub, phones, `attest`: the current or previous attestation
+period done). `GET /metrics` in Prometheus text answers loopback clients only (403 otherwise) unless the
+component's metrics token is set (`SPARE_GATEWAY__METRICS_TOKEN`, `SPARE_MINER__METRICS_TOKEN`,
+`SPARE_VALIDATOR__METRICS_TOKEN`); then every client must send `Authorization: Bearer <token>` (constant-time
+compare, 401 otherwise). Every metric keeps at most 1000 label combinations (the rest go to one `_overflow`
+series), and host fault reasons are fixed codes (`unproven_announcement`, `early_expiry`, …). Logs are JSON lines
+with `component, instance, event` and optional `lease_id, period, device_pub, miner_hotkey, reason`. Verdicts use
+the shared enums `RejectReason` (including `rkp_required` and `factory_fanout`), `PeriodVerdict` (including
+`unknown`), `ProbeOutcome`. The validator's surface also serves `GET /c/{token}` (§10 Hidden jobs).
 
 Counters added in v1.2: `spare_gateway_lease_close_failures_total`, `spare_gateway_leaf_failures_total`,
 `spare_gateway_period_build_failures_total`, `spare_gateway_receipts_stalled_total{action=warned|ended}`,
-`spare_gateway_buybacks_total{outcome=done|unknown|unlocated|failed|no_price}`, commitment outcomes `covered` and
-`retracted`, `spare_validator_bundles_refused_total`, `spare_validator_unproven_announcements_total` and
-`spare_validator_gamma_claims_total{result=ok|unchecked|fraud}`. The validator status shows per miner `uptime`
-(the admitted share of the gateway's up time, averaged over its eligible devices), `burn_scales` and
-`usage_debt_uusd`, and the flagged `factory_batches`.
+`spare_gateway_buybacks_total{outcome=done|unknown|unlocated|retracted|failed|no_price}` (`retracted` since
+v1.3), commitment outcomes `covered` and `retracted`, `spare_validator_bundles_refused_total`,
+`spare_validator_unproven_announcements_total` and `spare_validator_gamma_claims_total{result=ok|unchecked|fraud}`;
+in v1.3: `spare_validator_scan_gaps_total` and `spare_validator_withheld_audits_total{kind=receipts|alloc}`. The
+validator status shows per miner `uptime` (the admitted share of the gateway's up time, averaged over its
+eligible devices), `burn_scales` and `usage_debt_uusd`, the flagged `factory_batches` and `ignored_adjustments`
+(per reason); its `block` is the last block the chain scan saw (no chain read per request), and the document is
+cached for 2 s. A hidden job's reason says when its check page was never loaded.
