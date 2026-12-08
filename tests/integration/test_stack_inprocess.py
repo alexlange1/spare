@@ -11,7 +11,8 @@ One scenario walks the whole system (it shares state on purpose, building up a r
 6. scoring: both validators compute the same weights; honest miners earn usage and availability; the clone is
    DUPLICATE, the untrusted phone UNTRUSTED_ROOT, the unreliable miner gated; weights land on chain;
 7. a gateway outage across two commit deadlines: exactly those two periods are LATE_COMMIT/MISSING_COMMIT, the
-   others stay GOOD and availability holds within 5 %;
+   others stay GOOD, and the outage costs no availability (the time the gateway was down adds no up time, so every
+   miner keeps nearly its whole admitted share of a window that covers the outage);
 8. a restarted miner keeps its device_pubs and is admitted again.
 """
 
@@ -349,11 +350,18 @@ async def commit_lateness_ms(stack: Stack, periods: range) -> dict[int, int | No
     return out
 
 
-async def availability_of(stack: Stack, validator: RunningValidator) -> dict[str, float]:
-    result_round = await validator.service.runner.score_round()
-    assert result_round is not None
-    miners = by_hotkey(result_round)
-    return {name: float(miners[stack.ids.miners[name]].availability_frac) for name in MINER_NAMES}
+async def uptime_over(stack: Stack, validator: RunningValidator, periods: range) -> dict[str, float]:
+    """Each miner's admitted share of the gateway's up time, from a scoring round whose window covers ``periods``."""
+
+    async def attempt() -> Round | None:
+        result_round = await validator.service.runner.score_round()
+        if result_round is None or result_round.window.last_period < periods[-1]:
+            return None
+        assert result_round.window.first_period <= periods[0], "the window passed the outage"
+        return result_round
+
+    miners = by_hotkey(await until(attempt, within=15, interval=0.2, what="a window covering the outage"))
+    return {name: float(miners[stack.ids.miners[name]].uptime) for name in MINER_NAMES}
 
 
 # ---------------------------------------------------------------------------------------------- the test
@@ -384,7 +392,6 @@ async def test_whole_system_end_to_end(stack: Stack, tmp_path: Path) -> None:
     a, b = await comparable_rounds(stack, after_ms=activity_end_ms, periods=rental_periods, full_from=full_from)
     check_scores(stack, a, b, devices)
     await check_weights_on_chain(stack)
-    before = await availability_of(stack, stack.validators[0])
 
     # Outage: exactly the two periods the gateway missed are late (or missing); the rest stays GOOD.
     p = await gateway_outage(stack)
@@ -406,9 +413,10 @@ async def test_whole_system_end_to_end(stack: Stack, tmp_path: Path) -> None:
     except AssertionError:
         details = [await period_verdicts(v, p - 1, p + 3) for v in stack.validators]
         raise AssertionError((p, details, await commit_lateness_ms(stack, range(p - 1, p + 4)))) from None
-    after = await availability_of(stack, stack.validators[0])
-    for name in MINER_NAMES:
-        assert abs(after[name] - before[name]) <= 0.05 * max(before[name], 1e-9), (name, before, after)
+    # The outage costs no availability: the periods it covers add no up time (late ones count not at all), and only
+    # the hosts' reconnection after the restart (backoff of at most 0.5 s) is time the phones were not admitted.
+    uptime = await uptime_over(stack, stack.validators[0], range(p, p + 3))
+    assert all(share >= 0.8 for share in uptime.values()), (p, uptime)
 
     # A restarted miner keeps its device_pubs and is admitted again.
     old = devices["miner-1"]

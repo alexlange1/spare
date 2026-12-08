@@ -60,22 +60,28 @@ async def test_long_outage_ends_leases_and_closes_missed_periods_in_order(make_e
     closed: LeaseClosed = await until(lambda: _closed(same_key, lid), within=5)
     assert closed.lease.end_reason.value == "device_lost"
     assert closed.leaf is not None and closed.leaf.billed_ms <= closed.receipts[-1].body.served_ms
-    # Every period missed during the outage gets a header, chained oldest first, then one commitment per block.
+    # Every period missed during the outage gets a header, chained oldest first. The newest closed period is
+    # committed and its prev chain covers the missed ones, which are not committed one by one.
     last_missed = gw.clock() // period_ms - 1
     await until(lambda: _committed_through(gw, last_missed), within=10)
     history = await env.chain.commitment_history(env.netuid, gw.keys.owner_hotkey, 0, await env.chain.current_block())
     committed = sorted((parse_commitment_payload(c.data)[0], c.block) for c in history)
-    periods = [p for p, _ in committed]
-    assert periods == list(range(gw.ledger.first_period, periods[-1] + 1))
     blocks = [b for _, b in committed]
     assert blocks == sorted(blocks) and len(set(blocks)) == len(blocks)
-    prev = ZERO_HASH
-    for period in periods:
+    block_of = dict(committed)
+    prev, covered = ZERO_HASH, []
+    for period in range(gw.ledger.first_period, last_missed + 1):
         pf = PeriodFile.model_validate((await client.get(f"/v1/ledger/periods/{period}")).json())
         verdict, _check = verify_period_file(pf, gw.keys.gateway_key, prev)
         assert verdict is PeriodVerdict.GOOD
         prev = pf.header_hash
-    assert any(p * period_ms > down_at for p in periods)  # periods that started while the gateway was down
+        if period in block_of:
+            assert pf.commit_block == block_of[period]
+        else:  # covered by the next commitment's prev chain
+            assert pf.commit_block == block_of[min(p for p in block_of if p > period)]
+            covered.append(period)
+    assert covered
+    assert any(p * period_ms > down_at for p in range(gw.ledger.first_period, last_missed + 1))  # started while down
     await host.drop()
 
 

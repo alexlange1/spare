@@ -35,7 +35,7 @@ from spare.protocol.leases import (
     LeaseStatus,
     ScreenshotAction,
 )
-from spare.protocol.ledger import AllocMode, LedgerLeaf, PeriodFile, Rail, commitment_payload
+from spare.protocol.ledger import AllocMode, AvailableEntry, LedgerLeaf, PeriodFile, Rail, commitment_payload
 from spare.protocol.receipts import Receipt
 from spare.protocol.renter import (
     ERROR_STATUS,
@@ -135,9 +135,10 @@ class StubGateway:
         while (self.next_period + 1) * self.period_ms + self.grace_ms <= now:
             period = self.next_period
             leaves = self.pending_leaves.pop(period, []) + self.extra_leaves.pop(period, [])
-            pf = self.builder.build(period, leaves, self.prev_hash, available=sorted(self.phones))
+            entries = [AvailableEntry(pub, self.period_ms) for pub in sorted(self.phones)]  # every phone all along
+            pf = self.builder.build(period, leaves, self.prev_hash, available=entries, up_ms=self.period_ms)
             self.files[period] = pf
-            self.available[period] = sorted(self.phones)
+            self.available[period] = [e.entry for e in entries]
             self.prev_hash = pf.header_hash
             self.next_period += 1
             if period not in self.skip_commit:

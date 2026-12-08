@@ -5,16 +5,19 @@ from __future__ import annotations
 import pytest
 
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
+from spare.config import SimPhoneSpec
 from spare.crypto import p256, sr25519
+from spare.crypto.merkle import sorted_ascii_root
 from spare.ledger.leaves import Candidate, LeaseFacts, build_lease_leaf
 from spare.ledger.period import PeriodBuilder
 from spare.protocol.attest import device_pub_from_spki
 from spare.protocol.common import new_lease_id, new_nonce_hex
-from spare.protocol.ledger import AllocMode, Rail
+from spare.protocol.ledger import AllocMode, AvailableEntry, Rail
 from spare.protocol.status import PeriodVerdict
 from spare.protocol.trust import TrustInfo, trust_message
 from spare.validator.gateway_client import GatewayProtocolError, TrustDocument
-from spare.validator.ledger_check import allocation_choice
+from spare.validator.ledger_check import allocation_choice, verified_available
+from spare.validator.runner import ScoringWindow
 from spare.validator.service import ValidatorService
 
 from .helpers import MOCK, World
@@ -79,7 +82,8 @@ async def test_second_signed_header_is_fork_evidence(world: World, service: Vali
     await _check(world, service)
     gw = world.gateway
     head = max(gw.files)
-    alternative = gw.builder.build(head, [], gw.files[head].header.prev, available=["cd" * 32])
+    alternative = gw.builder.build(head, [], gw.files[head].header.prev, available=[AvailableEntry("cd" * 32, 1)],
+                                   up_ms=gw.period_ms)
     gw.files[head] = alternative
     verdicts = await _check(world, service)
     assert verdicts[head] is V.FORKED
@@ -175,3 +179,42 @@ def test_trust_document_reads_only_the_signed_message() -> None:
                 {"message": message + "0", "signature": "zz" * 64}, {"message": "spare-trust:x"}, ["not a dict"]):
         with pytest.raises(GatewayProtocolError):
             TrustDocument.parse(bad)
+
+
+def test_verified_available_checks_the_entries_against_the_header() -> None:
+    """The available set must be the rooted one and keep the set's rules: one well-formed entry per phone, admitted
+    no longer than the gateway ran (a header can sign a root over anything)."""
+    signer = keypair_from_dev_uri("//Spare/Gateway", MOCK)
+    entries = [AvailableEntry("aa" * 32, 1_500, leases=2, failures=1), AvailableEntry("bb" * 32, 2_000)]
+    header = PeriodBuilder(netuid=2, period_ms=2_000, signer=signer).build(
+        900, [], "00" * 32, available=entries, up_ms=2_000).header
+    served = [e.entry for e in entries]
+    assert verified_available(served, header) == tuple(entries)
+    assert verified_available(list(reversed(served)), header) == tuple(entries)
+    assert verified_available(served[:1], header) is None  # not the rooted set
+    assert verified_available([*served[:1], served[1].upper()], header) is None  # malformed
+    overlong = [AvailableEntry("aa" * 32, 2_001).entry]
+    forged = header.model_copy(update={"available_root": sorted_ascii_root(overlong), "available_count": 1})
+    assert verified_available(overlong, forged) is None
+    twice = [AvailableEntry("aa" * 32, 5).entry, AvailableEntry("aa" * 32, 6).entry]
+    forged = header.model_copy(update={"available_root": sorted_ascii_root(twice), "available_count": 2})
+    assert verified_available(twice, forged) is None
+
+
+async def test_scoring_periods_carry_up_time_only_with_a_verified_available_set(
+        world: World, service: ValidatorService) -> None:
+    await world.add_miner(1, [SimPhoneSpec(index=0, seed=11)])
+    (phone_pub,) = world.gateway.phones
+    await world.advance(7)
+    await _check(world, service)
+    first = world.gateway.first_period
+    window = ScoringWindow(first_period=first, last_period=first + 2, start_block=0, end_block=0, start_ms=0,
+                           end_ms=0, current_attest_period=0)
+    periods, _headers = await service.runner._periods(window)  # noqa: SLF001
+    assert all(p.verdict is V.GOOD and p.up_ms == world.period_ms for p in periods)
+    assert all(p.available == (AvailableEntry(phone_pub, world.period_ms),) for p in periods)
+    async with service.store._lock:  # noqa: SLF001 - as if the available set of the second period never arrived
+        await service.store._conn().execute("DELETE FROM period_available_checked WHERE period = ?", (first + 1,))
+        await service.store._conn().commit()
+    periods, _headers = await service.runner._periods(window)  # noqa: SLF001
+    assert [(p.up_ms, len(p.available)) for p in periods] == [(world.period_ms, 1), (0, 0), (world.period_ms, 1)]

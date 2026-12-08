@@ -19,7 +19,7 @@ from spare.scoring import (
     score,
 )
 
-from .builders import CUR, ECON, RAO, device_id, device_pub, hotkey, jobs, lease_leaf, probes, record
+from .builders import CUR, ECON, HOUR_MS, RAO, admitted, device_id, device_pub, hotkey, jobs, lease_leaf, probes, record
 
 OK, BAD, TIMEOUT, UNKNOWN = ProbeOutcome.OK, ProbeOutcome.BAD_SIG, ProbeOutcome.TIMEOUT, ProbeOutcome.UNKNOWN
 PRICE = 400_000_000  # $400 per TAO
@@ -29,10 +29,12 @@ WINDOW = frozenset({CUR - 2, CUR - 1, CUR})
 def worked_inputs() -> ScoringInputs:
     """Four miners and the owner.
 
-    uid 1: device 1 (pixel-8a), 1 passed job (r = 10/11), uptime 3/4, earned $10 by card in a GOOD period
+    Every phone is admitted for all of the GOOD period 100 (time 1); probes count only there.
+
+    uid 1: device 1 (pixel-8a), 1 passed job (r = 10/11), probes 3/4, earned $10 by card in a GOOD period
            and $50 in a LATE period.
-    uid 2: device 2 (pixel-9), 1 pass + 1 fail (r = 5/6 < 0.9: gated), uptime 2/2, earned $5.
-    uid 3: device 3 (pixel-9), no jobs (r = 9/10, new-device factor 1/2), uptime 1/2.
+    uid 2: device 2 (pixel-9), 1 pass + 1 fail (r = 5/6 < 0.9: gated), probes 2/2, earned $5.
+    uid 3: device 3 (pixel-9), no jobs (r = 9/10, new-device factor 1/2), probes 1/2.
     uid 4: device 4 is the same phone as device 1 with a shorter commitment run (duplicate) and device 5
            has a stale bundle.
     uid 0: the owner's own device, never scored (reported with OWNER_HOTKEY).
@@ -49,19 +51,19 @@ def worked_inputs() -> ScoringInputs:
         DeviceSetCommit(hotkey(4), p, p * 100 + 1, frozenset({device_pub(4)})) for p in (CUR - 1, CUR)
     )
     probe_list = (
-        probes(1, [OK, OK, OK, TIMEOUT, UNKNOWN, UNKNOWN])
-        + probes(1, [OK], available=False, start=50)
-        + probes(2, [OK, OK])
-        + probes(3, [OK, BAD])
-        + probes(4, [OK] * 5)
+        probes(1, [OK, OK, OK, TIMEOUT, UNKNOWN, UNKNOWN], period=100)
+        + probes(1, [TIMEOUT], period=101, start=50)  # a LATE period: not counted
+        + probes(2, [OK, OK], period=100)
+        + probes(3, [OK, BAD], period=100)
+        + probes(4, [OK] * 5, period=100)
     )
     periods = (
         PeriodLedger(100, PeriodVerdict.GOOD, (
             lease_leaf(1, period=100, uid=1, pub=1, amount=10_000_000),
             lease_leaf(2, period=100, uid=2, pub=2, amount=5_000_000, cls="pixel-9"),
-        ), {"card": 15_000_000}),
+        ), {"card": 15_000_000}, HOUR_MS, tuple(admitted(pub) for pub in (1, 2, 3, 4))),
         PeriodLedger(101, PeriodVerdict.LATE_COMMIT, (lease_leaf(3, period=101, uid=1, pub=1, amount=50_000_000),),
-                     {"card": 50_000_000}),
+                     {"card": 50_000_000}, HOUR_MS, (admitted(1),)),
     )
     return ScoringInputs(
         economics=ECON,
@@ -119,7 +121,7 @@ def test_worked_example_breakdown() -> None:
     one = rows[1]
     assert (one.verified_devices, one.duplicate_devices, one.rejected_devices) == (1, 0, 0)
     assert (one.reliability, one.tests_passed, one.tests_total) == (Fraction(10, 11), 1, 1)
-    assert (one.probes_ok, one.probes_total, one.uptime) == (3, 4, Fraction(3, 4))
+    assert (one.probes_ok, one.probes_total, one.uptime) == (3, 4, 1)
     assert not one.gated
     assert (one.usage_uusd, one.usage_score) == (10_000_000, 12_000_000)
     assert (one.usage_cap_rao, one.usage_alloc_rao) == (9_500_000, 9_500_000)
@@ -221,6 +223,10 @@ def test_bad_period_zeroes_only_itself() -> None:
         (lambda i: replace(i, periods=(*i.periods, i.periods[0])), "duplicate ledger period"),
         (lambda i: replace(i, periods=(replace(i.periods[0], period=7),)), "listed under 7"),
         (lambda i: replace(i, periods=(PeriodLedger(5, PeriodVerdict.GOOD, (), {"card": -1}),)), "negative claimed"),
+        (lambda i: replace(i, periods=(PeriodLedger(5, PeriodVerdict.GOOD, up_ms=10, available=(admitted(1, 11),)),)),
+         "admitted longer than the gateway ran"),
+        (lambda i: replace(i, periods=(PeriodLedger(5, PeriodVerdict.GOOD, up_ms=10,
+                                                    available=(admitted(1, 5), admitted(1, 6))),)), "two entries"),
     ],
 )
 def test_contradictory_inputs_raise(change, message: str) -> None:  # noqa: ANN001

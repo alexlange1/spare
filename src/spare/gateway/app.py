@@ -157,6 +157,7 @@ def _build(settings: Settings, chain: ChainAdapter, keys: GatewayKeys, clock: Cl
     hub.bind(leases, streams.publish)
     streams.bind(leases.stream_control, leases.is_active)
     ledger = LedgerWriter(settings, db, chain, keys, registry, clock, leases.ledger_lock)
+    leases.bind_ledger(ledger.min_open_ms)
     buyback = BuybackService(settings, db, chain, keys, clock, first_period=lambda: ledger.first_period)
     ledger.on_close(buyback.after_close)
     service = settings.effective_service_hotkey or keys.owner_hotkey

@@ -18,6 +18,7 @@ from ..crypto import sr25519
 from ..crypto.canonical import dumps, hash_canonical
 from ..crypto.merkle import MerkleError, merkle_root_hex
 from ..protocol.ledger import (
+    AvailableEntry,
     BuybackRef,
     DemandStat,
     LeafKind,
@@ -25,6 +26,7 @@ from ..protocol.ledger import (
     PeriodFile,
     PeriodHeader,
     Rail,
+    available_problems,
     header_sig_preimage,
     leaf_sort_key,
 )
@@ -108,7 +110,8 @@ class PeriodBuilder:
         revenue_uusd: Mapping[Rail, int] | None = None,
         demand: Mapping[str, DemandStat] | None = None,
         demand_window: Mapping[str, DemandStat] | None = None,
-        available: Iterable[str] = (),
+        available: Iterable[AvailableEntry] = (),
+        up_ms: int = 0,
         buybacks: Iterable[BuybackRef] = (),
         gamma_spent_cum: int = 0,
         gamma_block: int = 0,
@@ -120,7 +123,8 @@ class PeriodBuilder:
         defaults to :func:`revenue_by_rail` over ``leaves``; an explicit value must equal it (a missing rail
         counts as 0), since validators reject any other header as ``BAD_HEADER``. ``demand`` holds this
         period's distinct renters per demand class, ``demand_window`` the distinct renters over the demand
-        window ending with this period (``Timing.demand_window_periods``).
+        window ending with this period (``Timing.demand_window_periods``). ``up_ms`` is how long the gateway's
+        ledger ticker ran in the period and ``available`` the phones' entries (rooted in ``available_root``).
 
         Raises:
             PeriodBuildError: the leaves or the header fields cannot form a valid period file.
@@ -136,7 +140,12 @@ class PeriodBuilder:
         )
         if not revenue_matches(revenue, ordered):
             raise PeriodBuildError(f"period {period}: revenue_uusd differs from the net leaf amounts per rail")
-        available_set = list(available)
+        entries = list(available)
+        problems = available_problems(entries, up_ms)
+        if up_ms > self._period_ms:
+            problems.append("up_ms exceeds period_ms")
+        if problems:
+            raise PeriodBuildError(f"period {period}: " + "; ".join(problems))
         start_ms, end_ms = period_bounds(period, self._period_ms)
         try:
             header = PeriodHeader(
@@ -151,8 +160,9 @@ class PeriodBuilder:
                 revenue_uusd=revenue,
                 demand=dict(demand or {}),
                 demand_window=dict(demand_window or {}),
-                available_root=available_root(available_set),
-                available_count=len(available_set),
+                up_ms=up_ms,
+                available_root=available_root(entries),
+                available_count=len(entries),
                 buybacks=sorted(buybacks, key=lambda b: (b.block, b.extrinsic_index)),
                 gamma_spent_cum=gamma_spent_cum,
                 gamma_block=gamma_block,
@@ -203,6 +213,8 @@ def _header_problems(header: PeriodHeader, expected_period: int | None, expected
         problems.append(f"netuid {header.netuid} differs from {expected_netuid}")
     if (header.start_ms, header.end_ms) != period_bounds(header.period, header.period_ms):
         problems.append("start_ms/end_ms do not match period * period_ms")
+    if header.up_ms > header.period_ms:
+        problems.append("up_ms exceeds period_ms")
     return problems
 
 
@@ -233,7 +245,7 @@ def verify_period_file(
     2. ``HASH_MISMATCH``: ``header_hash`` is not the hash of the header;
     3. ``UNCHAINED``: ``prev`` differs from ``expected_prev``;
     4. ``BAD_HEADER``: a field of the header is wrong on its own (period, ``period_ms`` or netuid other than
-       expected, start/end not the period's bounds);
+       expected, start/end not the period's bounds, ``up_ms`` longer than the period);
     5. ``BAD_LEAF``: the served leaves are not the signed ones (order, leaf validity, root);
     6. ``BAD_HEADER``: the served leaves are the signed ones, but the header summarises them wrongly
        (``leaf_count``, or ``revenue_uusd`` not the net leaf amounts per rail, a missing rail counting as 0);

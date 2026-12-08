@@ -14,7 +14,7 @@ from fractions import Fraction
 from hypothesis import strategies as st
 
 from spare.config import Economics
-from spare.protocol.ledger import AllocMode, DemandStat, LeafKind, LedgerLeaf, Rail
+from spare.protocol.ledger import AllocMode, AvailableEntry, DemandStat, LeafKind, LedgerLeaf, Rail
 from spare.protocol.status import PeriodVerdict, ProbeOutcome, RejectReason
 from spare.scoring import (
     DeviceRecord,
@@ -33,6 +33,7 @@ CUR = 10  # current attestation period used throughout
 RAO = 1_000_000_000
 PRICE_PER_MIN = 60_000  # with this price, a leaf's amount in uusd equals its billed milliseconds
 CLASSES = ("pixel-8a", "pixel-9")
+HOUR_MS = 3_600_000
 
 
 def _hex(tag: str, i: int) -> str:
@@ -101,12 +102,17 @@ def jobs(dev_id: int, outcomes: list[bool], start: int = 0) -> list[HiddenJobRes
     ]
 
 
-def probes(pub: int, outcomes: list[ProbeOutcome], *, available: bool = True, start: int = 0) -> list[ProbeResult]:
+def probes(pub: int, outcomes: list[ProbeOutcome], *, period: int = 0, start: int = 0) -> list[ProbeResult]:
+    """Probes of ``device_pub(pub)`` sent in ledger period ``period``."""
     return [
-        ProbeResult(nonce=_hex(f"probe{pub}", start + k), device_pub=device_pub(pub), outcome=o,
-                    in_available_set=available)
+        ProbeResult(nonce=_hex(f"probe{pub}", start + k), device_pub=device_pub(pub), outcome=o, period=period)
         for k, o in enumerate(outcomes)
     ]
+
+
+def admitted(pub: int, ms: int = HOUR_MS, *, leases: int = 0, failures: int = 0) -> AvailableEntry:
+    """``device_pub(pub)``'s entry in a period's available set."""
+    return AvailableEntry(device_pub(pub), ms, leases, failures)
 
 
 def burn_at(rail: Rail, uusd: int, tao_usd_uusd: int) -> RailBurn:
@@ -181,7 +187,14 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
                 leaves.append(adjustment_leaf(n, period=period, uid=d.uid, pub=d_index,
                                               amount=-draw(st.integers(0, 60_000_000)), rail=rail))
         claims = {r.value: draw(st.integers(0, 100_000_000)) for r in Rail if draw(st.booleans())}
-        periods.append(PeriodLedger(period, draw(VERDICTS), tuple(leaves), claims))
+        up_ms = draw(st.integers(0, 10_000))
+        entries = []
+        for i in pubs:
+            leases = draw(st.integers(0, 3))
+            entry = admitted(i, draw(st.integers(0, up_ms)), leases=leases, failures=draw(st.integers(0, leases)))
+            if draw(st.booleans()) and (entry.admitted_ms or entry.leases):
+                entries.append(entry)
+        periods.append(PeriodLedger(period, draw(VERDICTS), tuple(leaves), claims, up_ms, tuple(entries)))
 
     dev_ids = sorted({d.device_id for d in devices})
     hidden = []
@@ -190,8 +203,8 @@ def scoring_inputs(draw: st.DrawFn, *, dev_network: bool | None = None) -> Scori
             hidden.append(HiddenJobResult(lease_id(900_000 + k * 10 + j), did, ok))
     probe_list = []
     for i in pubs:
-        for k, (outcome, avail) in enumerate(draw(st.lists(st.tuples(OUTCOMES, st.booleans()), max_size=6))):
-            probe_list.extend(probes(i, [outcome], available=avail, start=k))
+        for k, (outcome, period) in enumerate(draw(st.lists(st.tuples(OUTCOMES, st.integers(0, 3)), max_size=6))):
+            probe_list.extend(probes(i, [outcome], period=period, start=k))
     price = draw(st.sampled_from([None, 1_000_000, 400_000_000]) | st.integers(1_000_000, 1_000_000_000))
     burns = tuple(
         RailBurn(r, draw(st.integers(0, 10**10)), draw(st.integers(0, 200_000_000)))
@@ -233,7 +246,7 @@ def shuffled(inputs: ScoringInputs, draw: st.DrawFn) -> ScoringInputs:
         kid_bindings=perm(inputs.kid_bindings),
         hidden_jobs=perm(inputs.hidden_jobs),
         probes=perm(inputs.probes),
-        periods=tuple(replace(p, leaves=perm(p.leaves)) for p in perm(inputs.periods)),
+        periods=tuple(replace(p, leaves=perm(p.leaves), available=perm(p.available)) for p in perm(inputs.periods)),
         burns=perm(inputs.burns),
         demand={cls: perm(inputs.demand[cls]) for cls in reversed(sorted(inputs.demand))},
     )

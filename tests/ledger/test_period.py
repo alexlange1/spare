@@ -22,7 +22,15 @@ from spare.ledger.period import (
     verify_period_file,
 )
 from spare.protocol.common import ZERO_HASH
-from spare.protocol.ledger import BuybackRef, DemandStat, PeriodFile, Rail, header_sig_preimage, leaf_sort_key
+from spare.protocol.ledger import (
+    AvailableEntry,
+    BuybackRef,
+    DemandStat,
+    PeriodFile,
+    Rail,
+    header_sig_preimage,
+    leaf_sort_key,
+)
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.status import PeriodVerdict
 
@@ -60,7 +68,7 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
         P, leaves, ZERO_HASH,
         demand={"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)},
         demand_window={"pixel-8a": DemandStat(served_renters=4, unmet_renters=2)},
-        available=[lf.device_pub for lf in leaves],
+        available=[AvailableEntry(lf.device_pub, PERIOD_MS - 7, leases=1) for lf in leaves], up_ms=PERIOD_MS - 7,
         buybacks=[BuybackRef(block=9, extrinsic_index=1, amount_rao=5), BuybackRef(block=3, extrinsic_index=0,
                                                                                  amount_rao=7)],
         gamma_spent_cum=12, gamma_block=40,
@@ -71,7 +79,8 @@ def test_build_and_verify(builder: PeriodBuilder) -> None:
     assert h.leaf_count == 3 and h.prev == ZERO_HASH
     assert [leaf_sort_key(lf) for lf in pf.leaves] == sorted(leaf_sort_key(lf) for lf in leaves)
     assert h.root == merkle_root_hex([dumps(lf) for lf in order_leaves(leaves)])
-    assert h.available_root == available_root(lf.device_pub for lf in leaves) and h.available_count == 3
+    assert h.available_root == available_root(AvailableEntry(lf.device_pub, PERIOD_MS - 7, 1) for lf in leaves)
+    assert h.available_count == 3 and h.up_ms == PERIOD_MS - 7
     assert [b.block for b in h.buybacks] == [3, 9]
     assert h.revenue_uusd == revenue_by_rail(leaves)
     assert h.demand == {"pixel-8a": DemandStat(served_renters=1, unmet_renters=0)}
@@ -260,11 +269,35 @@ def test_expected_header_fields(good: PeriodFile) -> None:
     assert verify_period_file(tampered, key, expected_netuid=NETUID + 1)[0] is PeriodVerdict.BAD_HEADER
 
 
-def test_header_bounds_must_match_period(builder: PeriodBuilder) -> None:
+@pytest.mark.parametrize("change", [{"start_ms": P * PERIOD_MS + 1}, {"up_ms": PERIOD_MS + 1}])
+def test_header_bounds_must_match_period(builder: PeriodBuilder, change: dict[str, int]) -> None:
     pf = builder.build(P, [], ZERO_HASH)
-    header = pf.header.model_copy(update={"start_ms": pf.header.start_ms + 1})
+    header = pf.header.model_copy(update=change)
     header_hash = hash_canonical(header)
     forged = PeriodFile(header=header, header_hash=header_hash, leaves=[],
                         sig=sr25519.sign(GATEWAY, header_sig_preimage(header_hash)))
     verdict, check = verify_period_file(forged, GATEWAY.ss58_address)
     assert verdict is PeriodVerdict.BAD_HEADER and not check.header_ok
+
+
+@pytest.mark.parametrize(("entries", "up_ms", "problem"), [
+    ([AvailableEntry("ab" * 32, 11)], 10, "admitted longer than the gateway ran"),
+    ([AvailableEntry("ab" * 32, 5), AvailableEntry("ab" * 32, 6)], 10, "two entries"),
+    ([AvailableEntry("ab" * 32, 5, leases=1, failures=2)], 10, "more failures than leases"),
+    ([AvailableEntry("ab" * 32, 0)], 10, "empty entry"),
+    ([AvailableEntry("AB" * 32, 5)], 10, "malformed entry"),
+    ([], PERIOD_MS + 1, "up_ms exceeds period_ms"),
+])
+def test_builder_refuses_a_bad_available_set(builder: PeriodBuilder, entries: list[AvailableEntry], up_ms: int,
+                                             problem: str) -> None:
+    with pytest.raises(PeriodBuildError, match=problem):
+        builder.build(P, [], ZERO_HASH, available=entries, up_ms=up_ms)
+
+
+def test_available_entries_parse_strictly() -> None:
+    entry = AvailableEntry("ab" * 32, 3_600_000, 4, 1)
+    assert entry.entry == "ab" * 32 + "|3600000|4|1" and AvailableEntry.parse(entry.entry) == entry
+    for bad in ("ab" * 32 + "|01|0|0", "ab" * 32 + "|1|0|0\n", "AB" * 32 + "|1|0|0", "ab" * 32 + "|-1|0|0",
+                "ab" * 32 + "|1|0", "ab" * 31 + "|1|0|0", "ab" * 32 + "|1|0|0|0"):
+        with pytest.raises(ValueError):
+            AvailableEntry.parse(bad)

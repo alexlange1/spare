@@ -5,8 +5,9 @@ Each round of :meth:`LedgerChecker.check_once`:
 1. reads ``GET /v1/trust`` and accepts its gateway key only if the subnet owner coldkey (from the metagraph)
    signed the trust message (and, when configured, it names ``Settings.gateway_key``);
 2. polls ``GET /v1/ledger/head`` and fetches every period file not seen yet; each is checked with
-   :func:`spare.ledger.period.verify_period_file`, stored, and its available set is fetched and checked against
-   the header's ``available_root``; a second, differently signed file for a period is fork evidence;
+   :func:`spare.ledger.period.verify_period_file`, stored, and its available set (each phone's admitted time and
+   lease ends) is fetched and checked against the header's ``available_root``, ``available_count`` and ``up_ms``;
+   a second, differently signed file for a period is fork evidence;
 3. rebuilds a :class:`~spare.ledger.commitments.CommitmentTracker` from the stored owner commitments (with
    their block timestamps) and the stored verified headers, and persists every period's verdict;
 4. audits sampled leaves (all of them on dev networks): phone receipts with
@@ -37,7 +38,16 @@ from ..ledger.period import verify_period_file
 from ..ledger.receipts import find_overlaps, verify_receipts
 from ..obs import METRICS
 from ..protocol.common import ZERO_HASH
-from ..protocol.ledger import AllocMode, LeafKind, LedgerLeaf, PeriodFile, commitment_payload
+from ..protocol.ledger import (
+    AllocMode,
+    AvailableEntry,
+    LeafKind,
+    LedgerLeaf,
+    PeriodFile,
+    PeriodHeader,
+    available_problems,
+    commitment_payload,
+)
 from ..protocol.renter import LeaseClosed
 from ..protocol.status import PeriodVerdict
 from .chainwatch import MetagraphCache
@@ -216,18 +226,14 @@ class LedgerChecker:
         if await self._store.available_checked(period) is not None:
             return
         try:
-            device_pubs = await self._gateway.available(period)
+            served = await self._gateway.available(period)
         except GatewayError as exc:
             logger.info("available set of period %d not fetched: %s", period, exc, extra={"period": period})
             return
-        try:
-            ok = len(device_pubs) == pf.header.available_count and sorted_ascii_root(device_pubs) == \
-                pf.header.available_root
-        except MerkleError:
-            ok = False
-        await self._store.put_available(period, device_pubs, ok)
-        if not ok:
-            logger.warning("available set does not match available_root", extra={
+        entries = verified_available(served, pf.header)
+        await self._store.put_available(period, entries or (), entries is not None)
+        if entries is None:
+            logger.warning("available set does not match the header", extra={
                 "event": "available_mismatch", "period": period})
 
     # ------------------------------------------------------------------ verdicts
@@ -401,6 +407,17 @@ class LedgerChecker:
             FRAUD.inc(kind=kind)
             logger.error("gateway fraud evidence: %s", detail, extra={"event": "gateway_fraud", "reason": kind,
                                                                       "period": period})
+
+
+def verified_available(served: list[str], header: PeriodHeader) -> tuple[AvailableEntry, ...] | None:
+    """The entries behind ``header.available_root`` (by ``device_pub``), or None when the served set is not the rooted
+    one or breaks a rule of the available set (one well-formed entry per phone, none admitted longer than ``up_ms``)."""
+    try:
+        entries = tuple(sorted((AvailableEntry.parse(text) for text in served), key=lambda e: e.device_pub))
+        rooted = len(served) == header.available_count and sorted_ascii_root(served) == header.available_root
+    except ValueError:  # a malformed entry, or a MerkleError (non-ASCII or repeated strings)
+        return None
+    return entries if rooted and not available_problems(entries, header.up_ms) else None
 
 
 def _allocation_problem(leaf: LedgerLeaf, entries: list[str] | None) -> str | None:

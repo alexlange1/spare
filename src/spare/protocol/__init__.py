@@ -51,6 +51,7 @@ from .leases import (
 )
 from .ledger import (
     AllocMode,
+    AvailableEntry,
     BuybackRef,
     DemandStat,
     LeafKind,
@@ -58,6 +59,7 @@ from .ledger import (
     PeriodFile,
     PeriodHeader,
     Rail,
+    available_problems,
     commitment_payload,
     header_sig_preimage,
     leaf_sort_key,
@@ -107,6 +109,7 @@ __all__ = [
     "AllocMode",
     "AppInfo",
     "AttestationBundle",
+    "AvailableEntry",
     "Balance",
     "Button",
     "BuybackRef",
@@ -168,6 +171,7 @@ __all__ = [
     "WireModel",
     "ZERO_HASH",
     "anchor_block",
+    "available_problems",
     "b64d",
     "b64e",
     "bundle_preimage",

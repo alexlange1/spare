@@ -199,7 +199,7 @@ class Registry:
         return [d for d in self._devices.values() if d.admitted]
 
     def available_set(self) -> list[str]:
-        """``device_pub`` s rentable or serving right now: the ledger's per-period available set."""
+        """``device_pub`` s admitted right now, idle or leased: each ledger tick credits them admitted time."""
         return sorted(d.device_pub for d in self.online())
 
     def android_release(self, device: Device) -> str:

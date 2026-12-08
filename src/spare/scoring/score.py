@@ -16,7 +16,15 @@ from fractions import Fraction
 
 from ..config import Economics
 from ..protocol.status import DeviceVerdict, RejectReason
-from .availability import NO_PROBES, AvailabilityDevice, Uptime, availability_scores, uptime_by_device
+from .availability import (
+    NO_PROBES,
+    AvailabilityDevice,
+    Probes,
+    WindowTime,
+    availability_scores,
+    probe_counts,
+    window_time,
+)
 from .dedupe import DedupeResult, dedupe
 from .demand import demand_weights, weight_of
 from .exact import ZERO, ratio
@@ -36,7 +44,8 @@ class _Window:
     verdicts: DedupeResult
     reasons: Mapping[str, tuple[RejectReason, ...]]  # device_pub -> reasons, owner devices included
     rel: Mapping[str, Reliability]
-    uptimes: Mapping[str, Uptime]
+    time: WindowTime
+    probes: Mapping[str, Probes]
     usage: UsageResult
     availability: Mapping[int, Fraction]
     combined: WeightResult
@@ -56,7 +65,8 @@ def score(inputs: ScoringInputs) -> ScoringResult:
     devices, owned = _split_owner_devices(inputs, notes)
     verdicts = dedupe(devices, inputs.device_set_commits, inputs.current_attest_period, inputs.kid_bindings)
     eligible = tuple(d for d in devices if d.device_pub in verdicts.eligible)
-    reliabilities = reliability_by_device_id(inputs.hidden_jobs, econ)
+    time = window_time(inputs.periods)
+    reliabilities = reliability_by_device_id(inputs.hidden_jobs, econ, _real_leases(devices, time))
     rel = {d.device_pub: reliability_for(d.device_id, reliabilities, econ) for d in devices}
     dw = demand_weights(inputs.demand, econ)
 
@@ -77,12 +87,13 @@ def score(inputs: ScoringInputs) -> ScoringResult:
     )
     notes.extend(usage.notes)
 
-    uptimes = uptime_by_device(inputs.probes)
+    probes = probe_counts(inputs.probes, time)
     availability = availability_scores(
         {
             d.device_pub: AvailabilityDevice(
                 uid=d.uid,
-                uptime=uptimes.get(d.device_pub, NO_PROBES),
+                time=time.time(d.device_pub),
+                probes=probes.get(d.device_pub, NO_PROBES),
                 demand_weight=weight_of(d.demand_class, dw),
                 reliability=rel[d.device_pub].r,
                 has_passed_job=rel[d.device_pub].passed > 0,
@@ -99,7 +110,7 @@ def score(inputs: ScoringInputs) -> ScoringResult:
     float_weights = None if combined.weights is None else to_float_weights(combined.weights)
 
     reasons = {**verdicts.reasons, **{d.device_pub: _owner_reasons(d) for d in owned}}
-    window = _Window(econ, verdicts, reasons, rel, uptimes, usage, availability, combined, float_weights)
+    window = _Window(econ, verdicts, reasons, rel, time, probes, usage, availability, combined, float_weights)
     by_uid: dict[int, list[DeviceRecord]] = defaultdict(list)
     for d in (*devices, *owned):
         by_uid[d.uid].append(d)
@@ -115,6 +126,17 @@ def score(inputs: ScoringInputs) -> ScoringResult:
         demand_weights=dw,
         notes=tuple(notes),
     )
+
+
+def _real_leases(devices: tuple[DeviceRecord, ...], time: WindowTime) -> dict[str, tuple[int, int]]:
+    """``device_id → (ok, total)`` real leases that ended on its phones in the window's GOOD periods."""
+    real: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for d in devices:
+        leases, failures = time.leases.get(d.device_pub, (0, 0))
+        if leases:
+            real[d.device_id][0] += leases - failures
+            real[d.device_id][1] += leases
+    return {device_id: (ok, total) for device_id, (ok, total) in sorted(real.items())}
 
 
 def _split_owner_devices(
@@ -144,8 +166,9 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
     duplicates = sum(1 for d in mine if RejectReason.DUPLICATE in w.reasons[d.device_pub])
     by_device_id = {d.device_id: w.rel[d.device_pub] for d in ok}
     pooled = pooled_reliability((by_device_id[i] for i in sorted(by_device_id)), w.econ)
-    probes_ok = sum(w.uptimes.get(d.device_pub, NO_PROBES).ok for d in ok)
-    probes_total = sum(w.uptimes.get(d.device_pub, NO_PROBES).total for d in ok)
+    probes_ok = sum(w.probes.get(d.device_pub, NO_PROBES).ok for d in ok)
+    probes_total = sum(w.probes.get(d.device_pub, NO_PROBES).total for d in ok)
+    admitted_ms = sum(w.time.admitted_ms.get(d.device_pub, 0) for d in ok)
     return MinerBreakdown(
         uid=uid,
         hotkey=mine[0].miner_hotkey,
@@ -158,7 +181,7 @@ def _miner_row(uid: int, mine: list[DeviceRecord], w: _Window) -> MinerBreakdown
         tests_total=pooled.total,
         probes_ok=probes_ok,
         probes_total=probes_total,
-        uptime=ratio(probes_ok, probes_total),
+        uptime=ratio(admitted_ms, len(ok) * w.time.up_ms),
         gated=bool(ok) and not any(usage_gate_open(w.rel[d.device_pub], w.econ) for d in ok),
         usage_uusd=w.usage.amounts_uusd.get(uid, 0),
         usage_score=w.usage.scores.get(uid, ZERO),

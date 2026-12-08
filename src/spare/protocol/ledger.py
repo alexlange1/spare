@@ -8,7 +8,14 @@ Encoding rules (validators must reproduce roots byte for byte):
   ``canonical(leaf)``.
 * ``receipts_root`` = RFC 6962 root over ``canonical(Receipt)`` in seq order.
 * ``available_root`` and ``candidates_root`` = RFC 6962 roots over ASCII strings, sorted:
-  ``device_pub`` for available sets, ``device_pub|idle_since_ms`` for allocation candidates.
+  ``device_pub|admitted_ms|leases|failures`` for available sets (:class:`AvailableEntry`),
+  ``device_pub|idle_since_ms`` for allocation candidates.
+* Availability measures time: ``up_ms`` is how long the gateway's ledger ticker ran in the period (each tick
+  credits at most two tick intervals, so downtime is never credited), and an available-set entry's
+  ``admitted_ms`` how long of that the phone was admitted (verified and connected, idle or leased). Its
+  ``leases`` counts the leases on the phone that ended in the period (provisioning failures included),
+  ``failures`` those that ended ``provisioning_failed`` or ``host_error``. A phone with neither admitted time nor
+  leases has no entry (:func:`available_problems`).
 * Every period gets a header, also when it has no leaves (root of the empty tree = SHA256("")).
 * ``revenue_uusd[rail]`` equals the sum of that period's leaf amounts on that rail (net of adjustments);
   validators report a mismatch as BAD_HEADER.
@@ -24,6 +31,8 @@ Encoding rules (validators must reproduce roots byte for byte):
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
@@ -34,6 +43,7 @@ from .common import SS58, CountryCode, Hex64, LeaseId, SigHex, Slug, WireModel
 COMMITMENT_PREFIX = "sp1"
 TAG_HEADER = b"spare/header/v1"
 _COMMITMENT_RE = re.compile(r"^sp1\|(\d{1,12})\|([0-9a-f]{64})$")
+_AVAILABLE_ENTRY_RE = re.compile(r"([0-9a-f]{64})\|(0|[1-9][0-9]{0,14})\|(0|[1-9][0-9]{0,8})\|(0|[1-9][0-9]{0,8})")
 
 
 class Rail(str, Enum):
@@ -112,8 +122,10 @@ def leaf_sort_key(leaf: LedgerLeaf) -> tuple[str, int, int]:
 
 
 class DemandStat(WireModel):
-    """Distinct renter pseudonyms per demand class in one period. An unmet request counts only if the
-    renter had the full reservation available, and each renter counts at most once per class per period."""
+    """Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a
+    named ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could
+    pay the full reservation and no phone of that model was free. Each renter counts at most once per class per
+    period."""
 
     served_renters: int = Field(ge=0)
     unmet_renters: int = Field(ge=0)
@@ -124,6 +136,52 @@ class BuybackRef(WireModel):
     block: int = Field(ge=0)
     extrinsic_index: int = Field(ge=0)
     amount_rao: int = Field(ge=0)
+
+
+@dataclass(frozen=True)
+class AvailableEntry:
+    """One phone in a period's available set (see the module docstring), rooted as
+    ``device_pub|admitted_ms|leases|failures``."""
+
+    device_pub: str
+    admitted_ms: int
+    leases: int = 0
+    failures: int = 0
+
+    @property
+    def entry(self) -> str:
+        """The ASCII string rooted in ``available_root``."""
+        return f"{self.device_pub}|{self.admitted_ms}|{self.leases}|{self.failures}"
+
+    @classmethod
+    def parse(cls, text: str) -> AvailableEntry:
+        """Parse a served entry (lower-case hex, canonical decimal numbers). Raises ValueError."""
+        match = _AVAILABLE_ENTRY_RE.fullmatch(text)
+        if match is None:
+            raise ValueError("not an available-set entry")
+        return cls(match.group(1), int(match.group(2)), int(match.group(3)), int(match.group(4)))
+
+
+def available_problems(entries: Iterable[AvailableEntry], up_ms: int) -> list[str]:
+    """Why ``entries`` cannot be the available set of a period whose header says ``up_ms`` (empty if they can):
+    well-formed entries, one per ``device_pub``, ``admitted_ms <= up_ms``, ``failures <= leases``, and no entry
+    without admitted time or leases."""
+    problems: list[str] = []
+    seen: set[str] = set()
+    for item in entries:
+        name = item.device_pub[:16]
+        if _AVAILABLE_ENTRY_RE.fullmatch(item.entry) is None:
+            problems.append(f"malformed entry for {name}")
+        if item.device_pub in seen:
+            problems.append(f"two entries for {name}")
+        seen.add(item.device_pub)
+        if item.admitted_ms > up_ms:
+            problems.append(f"{name} admitted longer than the gateway ran")
+        if item.failures > item.leases:
+            problems.append(f"{name} has more failures than leases")
+        if item.admitted_ms == 0 and item.leases == 0:
+            problems.append(f"{name} has an empty entry")
+    return problems
 
 
 class PeriodHeader(WireModel):
@@ -142,8 +200,9 @@ class PeriodHeader(WireModel):
         default_factory=dict,
         description="by demand class, distinct renters over the demand window ending with this period",
     )
-    available_root: Hex64 = Field(description="root over sorted device_pubs rentable at period start")
-    available_count: int = Field(ge=0)
+    up_ms: int = Field(ge=0, description="milliseconds the gateway's ledger ticker ran in this period")
+    available_root: Hex64 = Field(description="root over the sorted entries device_pub|admitted_ms|leases|failures")
+    available_count: int = Field(ge=0, description="number of available-set entries")
     buybacks: list[BuybackRef] = Field(default_factory=list)
     gamma_spent_cum: int = Field(default=0, ge=0, description="gamma units spent at the service hotkey, cumulative")
     gamma_block: int = Field(default=0, ge=0, description="finalized block at which gamma_spent_cum was read")

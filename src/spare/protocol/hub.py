@@ -44,9 +44,11 @@ Reconnects: the gateway keeps a lease ACTIVE for ``lease_reconnect_grace`` after
 with DEVICE_LOST afterwards. ``Hello.open_leases`` lists the host's running leases and also the leases it ended
 locally whose ``LeaseEnded`` is not yet confirmed (with ``last_seq``/``served_ms`` of the END receipt). On
 ``Hello`` the gateway ends any open lease missing from ``Hello.open_leases`` and answers ``Welcome`` with the
-leases it keeps. The host ends (on the phone, without telling the gateway) any running session missing from
-``Welcome.open_leases`` and drops the leases missing from it from its outbox; then it replays the outbox and
-re-sends its current bundles.
+leases it keeps, a lease it is already ending included; right after ``Welcome`` it sends ``LeaseStop`` again for
+each kept lease it is ending and ``LeaseExpiry`` again for the others (either may have died with the old socket).
+A phone stays reserved until every lease on it is finalized. The host ends (on the phone, without telling the
+gateway) any running session missing from ``Welcome.open_leases`` and drops the leases missing from it from its
+outbox; then it replays the outbox and re-sends its current bundles.
 
 Sessions: the host sends ``DeviceUpdate`` (status ``available``) after a session ends, and hard-stops a lease at
 ``expires_ms + Welcome.lease_reconnect_grace_ms`` on its estimated gateway clock (from ``Ping`` and ``Welcome``).

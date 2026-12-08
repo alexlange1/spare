@@ -90,6 +90,24 @@ def test_pooled_reliability() -> None:
     table = reliability_by_device_id(jobs(1, [True, True]) + jobs(2, [False]), ECON)
     pooled = pooled_reliability(table.values(), ECON)
     assert (pooled.passed, pooled.total, pooled.r) == (2, 3, Fraction(11, 13))
+    with_real = reliability_by_device_id(jobs(1, [True]), ECON, {device_id(1): (3, 4), device_id(2): (0, 1)})
+    pooled = pooled_reliability(with_real.values(), ECON)
+    assert (pooled.passed, pooled.total, pooled.real_ok, pooled.real_total) == (1, 1, 3, 5)
+    assert pooled.r == Fraction(1 + 3 + 9, 1 + 5 + 10)
+
+
+def test_real_leases_count_for_reliability() -> None:
+    """ECO-4: failing ordinary renters costs reliability. One passed hidden job alone gives r = 10/11; with 10 real
+    leases of which 5 failed r = (1 + 5 + 9) / (1 + 10 + 10) = 5/7, and the usage gate closes."""
+    hidden_only = reliability_by_device_id(jobs(1, [True]), ECON)[device_id(1)]
+    assert hidden_only.r == Fraction(10, 11) and usage_gate_open(hidden_only, ECON)
+    failing = reliability_by_device_id(jobs(1, [True]), ECON, {device_id(1): (5, 10)})[device_id(1)]
+    assert (failing.passed, failing.total, failing.real_ok, failing.real_total) == (1, 1, 5, 10)
+    assert failing.r == Fraction(5, 7) and not usage_gate_open(failing, ECON)
+    serving = reliability_by_device_id(jobs(1, [True, False]), ECON, {device_id(1): (20, 20)})[device_id(1)]
+    assert serving.r == Fraction(1 + 20 + 9, 2 + 20 + 10) and usage_gate_open(serving, ECON)
+    only_real = reliability_by_device_id([], ECON, {device_id(2): (4, 4)})[device_id(2)]
+    assert only_real.r == Fraction(13, 14) and not usage_gate_open(only_real, ECON), "a passed hidden job is needed"
 
 
 def test_reliability_score_rejects_bad_counts() -> None:
@@ -130,7 +148,7 @@ def test_demand_weight_needs_min_distinct_renters() -> None:
 def header(period: int, demand: dict[str, DemandStat], window: dict[str, DemandStat] | None = None) -> PeriodHeader:
     return PeriodHeader(netuid=2, period=period, period_ms=1000, start_ms=period * 1000, end_ms=(period + 1) * 1000,
                         leaf_count=0, root=EMPTY_ROOT_HEX, prev=ZERO_HASH, demand=demand, demand_window=window or {},
-                        available_root=EMPTY_ROOT_HEX, available_count=0,
+                        up_ms=1000, available_root=EMPTY_ROOT_HEX, available_count=0,
                         gateway_key="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")
 
 

@@ -13,9 +13,9 @@ order, until one answers:
 Outcome: ``OK`` (a valid signature), ``BAD_SIG`` (an answer that does not verify), ``TIMEOUT`` (a path reached the
 host or phone but no signature came back in time, or the phone answered without signing: ``NonceSigned`` without a
 signature on the link, ``DEVICE_REFUSED`` or ``ACTION_TIMEOUT`` from the relay), ``UNKNOWN`` (no path was reachable
-at all, e.g. the relay's ``DEVICE_LOST``: excluded from uptime, so a gateway outage costs miners nothing). Each probe
-is stored with its ledger period; whether the device was in that period's available set is decided at scoring time
-from the verified ``available_root``.
+at all, e.g. the relay's ``DEVICE_LOST``: never counted, so a gateway outage costs miners nothing). Each probe is
+stored with its ledger period; at scoring time it counts only if the gateway's verified available set of that
+period shows the device admitted for some of it.
 """
 
 from __future__ import annotations

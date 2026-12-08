@@ -25,7 +25,7 @@ from spare.ledger.leaves import (
     renter_pseudonym,
 )
 from spare.ledger.receipts import receipts_root, verify_receipts
-from spare.protocol.ledger import LeafKind, Rail
+from spare.protocol.ledger import AvailableEntry, LeafKind, Rail
 from spare.protocol.receipts import ReceiptKind
 from spare.protocol.status import RejectReason
 
@@ -163,14 +163,16 @@ def test_leaf_carries_pseudonyms_of_its_end_week() -> None:
 
 def test_available_and_candidate_roots_are_order_independent() -> None:
     pubs = [phone(bytes([i])).device_pub for i in range(5)]
-    assert available_root(pubs) == available_root(reversed(pubs))
-    assert available_root(pubs) == merkle_root_hex(sorted(p.encode() for p in pubs))
+    available = [AvailableEntry(p, 1_000 * i, i, i // 2) for i, p in enumerate(pubs)]
+    assert available_root(available) == available_root(reversed(available))
+    assert available_root(available) == merkle_root_hex(sorted(
+        f"{e.device_pub}|{e.admitted_ms}|{e.leases}|{e.failures}".encode() for e in available))
     assert available_root([]) == EMPTY_ROOT_HEX
     cands = [Candidate(p, i) for i, p in enumerate(pubs)]
     entries = sorted(f"{c.device_pub}|{c.idle_since_ms}".encode() for c in cands)
     assert candidates_root(cands) == merkle_root_hex(entries)
     with pytest.raises(MerkleError):
-        available_root([pubs[0], pubs[0]])
+        available_root([available[0], available[0]])
 
 
 # ---- adjustments ---------------------------------------------------------------------------------

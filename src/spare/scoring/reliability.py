@@ -1,8 +1,11 @@
-"""Reliability per phone from this validator's hidden jobs (docs/ARCHITECTURE.md §10.2-3).
+"""Reliability per phone from this validator's hidden jobs and the gateway's real leases (docs/ARCHITECTURE.md
+§10.2-3).
 
-``r = (passed + a) / (total + a + b)`` with the Beta prior ``a = 9, b = 1``, keyed by ``device_id`` so a
-phone's record follows it across hotkeys. Usage pay needs ``r >= gate`` and at least
-``min_passes_for_usage`` passed jobs.
+``r = (hidden_passed + real_ok + a) / (hidden_total + real_total + a + b)`` with the Beta prior ``a = 9, b = 1``,
+keyed by ``device_id`` so a phone's record follows it across hotkeys. ``real_total`` counts the leases that ended
+on the phone in the window's GOOD periods (the available sets' ``leases``) and ``real_ok`` those that did not end
+``provisioning_failed`` or ``host_error`` (``leases - failures``), so failing ordinary renters costs reliability
+too. Usage pay needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
 """
 
 from __future__ import annotations
@@ -19,11 +22,13 @@ from .inputs import HiddenJobResult
 
 @dataclass(frozen=True)
 class Reliability:
-    """Hidden-job tally and the smoothed reliability of one ``device_id``."""
+    """Hidden-job and real-lease tallies and the smoothed reliability of one ``device_id``."""
 
-    passed: int
-    total: int
+    passed: int  # hidden jobs passed
+    total: int  # hidden jobs
     r: Fraction
+    real_ok: int = 0
+    real_total: int = 0
 
 
 def reliability_score(passed: int, total: int, prior_a: Fraction, prior_b: Fraction) -> Fraction:
@@ -33,40 +38,46 @@ def reliability_score(passed: int, total: int, prior_a: Fraction, prior_b: Fract
     return (passed + prior_a) / (total + prior_a + prior_b)
 
 
+def _reliability(passed: int, total: int, real_ok: int, real_total: int, economics: Economics) -> Reliability:
+    a, b = to_fraction(economics.reliability_prior_a), to_fraction(economics.reliability_prior_b)
+    return Reliability(passed, total, reliability_score(passed + real_ok, total + real_total, a, b), real_ok,
+                       real_total)
+
+
 def prior_reliability(economics: Economics) -> Reliability:
-    """Reliability of a phone with no hidden jobs yet."""
-    a, b = to_fraction(economics.reliability_prior_a), to_fraction(economics.reliability_prior_b)
-    return Reliability(passed=0, total=0, r=reliability_score(0, 0, a, b))
+    """Reliability of a phone with no hidden jobs or real leases yet."""
+    return _reliability(0, 0, 0, 0, economics)
 
 
-def reliability_by_device_id(jobs: Iterable[HiddenJobResult], economics: Economics) -> dict[str, Reliability]:
-    """Tally hidden jobs per ``device_id``. Devices without jobs are absent; use :func:`reliability_for`."""
-    a, b = to_fraction(economics.reliability_prior_a), to_fraction(economics.reliability_prior_b)
+def reliability_by_device_id(jobs: Iterable[HiddenJobResult], economics: Economics,
+                             real: Mapping[str, tuple[int, int]] | None = None) -> dict[str, Reliability]:
+    """Tally hidden jobs and real leases (``real``: ``device_id → (ok, total)``) per ``device_id``. Devices with
+    neither are absent; use :func:`reliability_for`."""
     passed: dict[str, int] = defaultdict(int)
     total: dict[str, int] = defaultdict(int)
     for job in jobs:
         total[job.device_id] += 1
         passed[job.device_id] += int(job.passed)
-    return {
-        device_id: Reliability(passed[device_id], total[device_id], reliability_score(passed[device_id],
-                                                                                        total[device_id], a, b))
-        for device_id in sorted(total)
-    }
+    real = real or {}
+    return {device_id: _reliability(passed.get(device_id, 0), total.get(device_id, 0), *real.get(device_id, (0, 0)),
+                                    economics)
+            for device_id in sorted(set(total) | set(real))}
 
 
 def reliability_for(device_id: str, table: Mapping[str, Reliability], economics: Economics) -> Reliability:
-    """The device's reliability, or the prior when it has no hidden jobs."""
+    """The device's reliability, or the prior when it has no hidden jobs or real leases."""
     return table.get(device_id) or prior_reliability(economics)
 
 
 def pooled_reliability(records: Iterable[Reliability], economics: Economics) -> Reliability:
     """One reliability over several phones' pooled tallies (for a miner's status row)."""
-    passed = total = 0
+    passed = total = real_ok = real_total = 0
     for rec in records:
         passed += rec.passed
         total += rec.total
-    a, b = to_fraction(economics.reliability_prior_a), to_fraction(economics.reliability_prior_b)
-    return Reliability(passed, total, reliability_score(passed, total, a, b))
+        real_ok += rec.real_ok
+        real_total += rec.real_total
+    return _reliability(passed, total, real_ok, real_total, economics)
 
 
 def usage_gate_open(rel: Reliability, economics: Economics) -> bool:

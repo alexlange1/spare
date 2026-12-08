@@ -3,7 +3,8 @@
 Handshake: btauth on the upgrade request with the owner hotkey as receiver; the caller must be a registered
 neuron of the subnet (periodically refreshed metagraph). The first message must be ``Hello`` naming the
 btauth signer. A new socket of the same miner hotkey replaces the old one. The gateway announces the phones
-in ``Hello``, reconciles open leases (see :class:`LeaseEvents.on_hello`) and answers ``Welcome``.
+in ``Hello``, reconciles open leases (see :class:`LeaseEvents.on_hello`), answers ``Welcome`` and then repeats
+what the host may have missed for the leases it keeps (:class:`LeaseEvents.after_welcome`).
 
 Rules enforced on every message (a violation closes the socket with 1008 and is logged as a host fault):
 
@@ -139,6 +140,10 @@ class LeaseEvents(Protocol):
 
     async def on_hello(self, conn: HostConnection, hello: Hello) -> list[str]:
         """Reconcile after (re)connect; returns the lease ids that stay open (``Welcome.open_leases``)."""
+        ...
+
+    async def after_welcome(self, conn: HostConnection, kept: list[str]) -> None:
+        """Right after ``Welcome``: re-send ``LeaseStop`` / ``LeaseExpiry`` for the kept leases."""
         ...
 
     async def on_lease_ready(self, conn: HostConnection, message: LeaseReady) -> None: ...
@@ -316,6 +321,7 @@ class Hub:
             receipt_interval_ms=int(t.receipt_interval_s * 1000), attest_period_blocks=t.attest_period_blocks,
             ledger_period_ms=t.ledger_period_ms, lease_reconnect_grace_ms=int(t.lease_reconnect_grace_s * 1000),
             open_leases=kept))
+        await events.after_welcome(conn, kept)
         log.info("host connected", extra={"event": "host_connected", "miner_hotkey": conn.miner_hotkey,
                                           "devices": len(conn.devices), "open_leases": len(kept)})
 

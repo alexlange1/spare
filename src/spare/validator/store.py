@@ -17,7 +17,8 @@ in-memory counters, so a restart (or a repeated scan) cannot double count:
                               ``kid_bindings`` every verified ``(device_pub, device_id)``;
 * ``probes``                  liveness probes keyed by nonce;
 * ``hidden_jobs``             hidden-job leases keyed by ``lease_id`` (``LeaseClosed`` JSON, seed, outcome);
-* ``period_files``, ``period_available``, ``period_verdicts``, ``leaf_audits``, ``fraud_evidence``: the ledger
+* ``period_files``, ``period_available`` (each phone's admitted time and lease ends of a period whose available
+                              set verified), ``period_verdicts``, ``leaf_audits``, ``fraud_evidence``: the ledger
                               checks;
 * ``weight_sets``             every weight vector the validator tried to set.
 """
@@ -35,9 +36,11 @@ from typing import Any
 
 import aiosqlite
 
+from ..protocol.ledger import AvailableEntry
+
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -85,7 +88,8 @@ CREATE TABLE IF NOT EXISTS period_files (
     period INTEGER PRIMARY KEY, header_hash TEXT NOT NULL, file_json TEXT NOT NULL, file_verdict TEXT NOT NULL,
     fetched_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS period_available (
-    period INTEGER NOT NULL, device_pub TEXT NOT NULL, PRIMARY KEY (period, device_pub));
+    period INTEGER NOT NULL, device_pub TEXT NOT NULL, admitted_ms INTEGER NOT NULL, leases INTEGER NOT NULL,
+    failures INTEGER NOT NULL, PRIMARY KEY (period, device_pub));
 CREATE TABLE IF NOT EXISTS period_available_checked (period INTEGER PRIMARY KEY, ok INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS period_verdicts (
     period INTEGER PRIMARY KEY, verdict TEXT NOT NULL, header_hash TEXT, updated_ms INTEGER NOT NULL);
@@ -113,6 +117,21 @@ ALTER TABLE devices_v2 RENAME TO devices;
 ALTER TABLE bundles ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE bundle_verdicts ADD COLUMN factory_batches TEXT NOT NULL DEFAULT '[]';
 UPDATE meta SET value = '2' WHERE key = 'schema_version';
+"""
+
+# Schema 2 -> 3: period headers gained up_ms and available sets hold device_pub|admitted_ms|leases|failures. Stored
+# period files of the old format cannot be read any more, so the ledger checks start over from the gateway's head.
+_MIGRATE_2_TO_3 = """
+DROP TABLE period_available;
+CREATE TABLE period_available (
+    period INTEGER NOT NULL, device_pub TEXT NOT NULL, admitted_ms INTEGER NOT NULL, leases INTEGER NOT NULL,
+    failures INTEGER NOT NULL, PRIMARY KEY (period, device_pub));
+DELETE FROM period_available_checked;
+DELETE FROM period_files;
+DELETE FROM period_verdicts;
+DELETE FROM leaf_audits;
+DELETE FROM meta WHERE key IN ('ledger_from_period', 'first_ledger_period');
+UPDATE meta SET value = '3' WHERE key = 'schema_version';
 """
 
 META_CHAIN_CURSOR = "chain_cursor"
@@ -241,9 +260,13 @@ class ValidatorStore:
             await db.executescript(_SCHEMA)
             async with db.execute("SELECT value FROM meta WHERE key = ?", (META_SCHEMA_VERSION,)) as cur:
                 row = await cur.fetchone()
-            if row is not None and row[0] == "1":
+            version = None if row is None else str(row[0])
+            if version == "1":
                 await db.executescript(_MIGRATE_1_TO_2)
-                logger.info("validator store migrated to schema 2", extra={"event": "store_migrated"})
+                version = "2"
+            if version == "2":
+                await db.executescript(_MIGRATE_2_TO_3)
+                logger.info("validator store migrated to schema 3", extra={"event": "store_migrated"})
             await db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                              (META_SCHEMA_VERSION, str(SCHEMA_VERSION)))
             await db.commit()
@@ -580,10 +603,12 @@ class ValidatorStore:
     async def period_file_periods(self) -> list[int]:
         return [int(r[0]) for r in await self._all("SELECT period FROM period_files ORDER BY period")]
 
-    async def put_available(self, period: int, device_pubs: Iterable[str], ok: bool) -> None:
+    async def put_available(self, period: int, entries: Iterable[AvailableEntry], ok: bool) -> None:
+        """Record whether the period's available set verified, and its entries if it did."""
         statements: list[tuple[str, Sequence[Any]]] = [
-            ("INSERT OR IGNORE INTO period_available (period, device_pub) VALUES (?, ?)", (period, pub))
-            for pub in (device_pubs if ok else ())]
+            ("INSERT OR IGNORE INTO period_available (period, device_pub, admitted_ms, leases, failures) "
+             "VALUES (?, ?, ?, ?, ?)", (period, e.device_pub, e.admitted_ms, e.leases, e.failures))
+            for e in (entries if ok else ())]
         statements.append(("INSERT OR REPLACE INTO period_available_checked (period, ok) VALUES (?, ?)",
                            (period, int(ok))))
         await self._write_many(statements)
@@ -592,13 +617,18 @@ class ValidatorStore:
         row = await self._one("SELECT ok FROM period_available_checked WHERE period = ?", (period,))
         return None if row is None else bool(row[0])
 
-    async def available_sets(self, first_period: int, last_period: int) -> dict[int, frozenset[str]]:
-        rows = await self._all("SELECT period, device_pub FROM period_available WHERE period BETWEEN ? AND ?",
-                               (first_period, last_period))
-        out: dict[int, set[str]] = {}
-        for period, pub in rows:
-            out.setdefault(int(period), set()).add(str(pub))
-        return {p: frozenset(s) for p, s in out.items()}
+    async def verified_available(self, first_period: int, last_period: int) -> dict[int, tuple[AvailableEntry, ...]]:
+        """The entries of every period in ``[first_period, last_period]`` whose available set verified (an empty
+        tuple for an empty set); periods not checked or not verified are absent."""
+        checked = await self._all("SELECT period FROM period_available_checked WHERE ok = 1 AND period BETWEEN ? "
+                                  "AND ?", (first_period, last_period))
+        out: dict[int, list[AvailableEntry]] = {int(row[0]): [] for row in checked}
+        rows = await self._all("SELECT period, device_pub, admitted_ms, leases, failures FROM period_available "
+                               "WHERE period BETWEEN ? AND ? ORDER BY period, device_pub", (first_period, last_period))
+        for period, pub, admitted, leases, failures in rows:
+            if int(period) in out:
+                out[int(period)].append(AvailableEntry(str(pub), int(admitted), int(leases), int(failures)))
+        return {period: tuple(entries) for period, entries in sorted(out.items())}
 
     async def put_period_verdict(self, period: int, verdict: str, header_hash: str | None, now_ms: int) -> None:
         await self._write("INSERT INTO period_verdicts (period, verdict, header_hash, updated_ms) VALUES (?, ?, ?, ?) "

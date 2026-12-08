@@ -4,7 +4,15 @@ Entry point: :func:`score` maps :class:`ScoringInputs` to a :class:`ScoringResul
 per-miner breakdown for ``protocol.status.MinerScore``, ``u_eff``, the usage allocation in rao and notes).
 """
 
-from .availability import AvailabilityDevice, Uptime, availability_scores, device_availability, uptime_by_device
+from .availability import (
+    AvailabilityDevice,
+    Probes,
+    WindowTime,
+    availability_scores,
+    device_availability,
+    probe_counts,
+    window_time,
+)
 from .dedupe import DedupeResult, RunInfo, commitment_run, dedupe, kid_conflicts
 from .demand import demand_weight, demand_weights, distinct_renters_lower_bound, window_demand
 from .exact import to_fraction
@@ -38,16 +46,17 @@ __all__ = [
     "MinerBreakdown",
     "PeriodLedger",
     "ProbeResult",
+    "Probes",
     "RailBurn",
     "Reliability",
     "RunInfo",
     "ScoringInputError",
     "ScoringInputs",
     "ScoringResult",
-    "Uptime",
     "UsageDevice",
     "UsageResult",
     "WeightResult",
+    "WindowTime",
     "availability_scores",
     "combine_weights",
     "commitment_run",
@@ -58,16 +67,17 @@ __all__ = [
     "device_availability",
     "distinct_renters_lower_bound",
     "kid_conflicts",
+    "probe_counts",
     "rail_scale",
     "reliability_by_device_id",
     "reliability_score",
     "score",
     "to_float_weights",
     "to_fraction",
-    "uptime_by_device",
     "usage_gate_open",
     "usage_pool",
     "validate_inputs",
     "water_fill",
     "window_demand",
+    "window_time",
 ]

@@ -127,13 +127,13 @@ def test_bad_periods_zero_only_themselves(inputs: ScoringInputs, data: st.DataOb
 
 
 @PROPS
-@given(scoring_inputs(), st.lists(st.tuples(st.integers(0, 8), st.booleans()), max_size=25))
+@given(scoring_inputs(), st.lists(st.tuples(st.integers(0, 8), st.integers(0, 3)), max_size=25))
 def test_unreachable_gateway_leaves_availability_unchanged(
-    inputs: ScoringInputs, extra: list[tuple[int, bool]]
+    inputs: ScoringInputs, extra: list[tuple[int, int]]
 ) -> None:
     """When neither the probe link nor the relay answers, probes are UNKNOWN and are simply excluded."""
-    unknown = [p for k, (dev, avail) in enumerate(extra)
-               for p in probes(dev, [ProbeOutcome.UNKNOWN], available=avail, start=5000 + k)]
+    unknown = [p for k, (dev, period) in enumerate(extra)
+               for p in probes(dev, [ProbeOutcome.UNKNOWN], period=period, start=5000 + k)]
     before = score(inputs)
     after = score(replace(inputs, probes=(*inputs.probes, *unknown)))
     assert after == before

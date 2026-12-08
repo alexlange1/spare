@@ -267,7 +267,10 @@ class WeightRunner:
         return await self._store.snapshots(window.start_block, window.end_block)
 
     async def _periods(self, window: ScoringWindow) -> tuple[tuple[PeriodLedger, ...], dict[int, PeriodHeader]]:
+        """The window's periods with verdict, leaves, claims and, where the available set verified, ``up_ms`` and
+        each phone's entry (a GOOD period whose set is not verified yet adds no time)."""
         verdicts = await self._store.period_verdicts(window.first_period, window.last_period)
+        available = await self._store.verified_available(window.first_period, window.last_period)
         ledgers, headers = [], {}
         for period in range(window.first_period, window.last_period + 1):
             verdict = PeriodVerdict(verdicts.get(period, PeriodVerdict.FILE_UNAVAILABLE.value))
@@ -275,8 +278,11 @@ class WeightRunner:
             if verdict is PeriodVerdict.GOOD and stored is not None:
                 pf = PeriodFile.model_validate_json(stored[1])
                 headers[period] = pf.header
+                entries = available.get(period)
                 ledgers.append(PeriodLedger(period, verdict, tuple(pf.leaves),
-                                            {rail: max(0, amount) for rail, amount in pf.header.revenue_uusd.items()}))
+                                            {rail: max(0, amount) for rail, amount in pf.header.revenue_uusd.items()},
+                                            up_ms=pf.header.up_ms if entries is not None else 0,
+                                            available=entries or ()))
             else:
                 ledgers.append(PeriodLedger(period, verdict if verdict is not PeriodVerdict.GOOD
                                             else PeriodVerdict.FILE_UNAVAILABLE))
@@ -334,9 +340,7 @@ class WeightRunner:
                      if r.outcome is not JobOutcome.ABORTED and r.device_id)
 
     async def _probes(self, window: ScoringWindow) -> tuple[ProbeResult, ...]:
-        available = await self._store.available_sets(window.first_period, window.last_period)
-        return tuple(ProbeResult(p.nonce, p.device_pub, ProbeOutcome(p.outcome),
-                                 p.device_pub in available.get(p.period, frozenset()))
+        return tuple(ProbeResult(p.nonce, p.device_pub, ProbeOutcome(p.outcome), p.period)
                      for p in await self._store.probes(window.first_period, window.last_period))
 
     async def _gateway_fraud(self, window: ScoringWindow) -> bool:

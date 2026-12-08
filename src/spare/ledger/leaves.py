@@ -23,7 +23,7 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from ..crypto.merkle import MerkleError, sorted_ascii_root
-from ..protocol.ledger import AllocMode, LeafKind, LedgerLeaf, Rail
+from ..protocol.ledger import AllocMode, AvailableEntry, LeafKind, LedgerLeaf, Rail
 from ..protocol.receipts import Receipt
 from ..protocol.status import RejectReason
 from .errors import LeafBuildError
@@ -78,9 +78,9 @@ def candidates_root(candidates: Iterable[Candidate]) -> str:
     return sorted_ascii_root(c.entry for c in candidates)
 
 
-def available_root(device_pubs: Iterable[str]) -> str:
-    """RFC 6962 root over the sorted ``device_pub`` strings rentable at period start."""
-    return sorted_ascii_root(device_pubs)
+def available_root(entries: Iterable[AvailableEntry]) -> str:
+    """RFC 6962 root over the sorted ``device_pub|admitted_ms|leases|failures`` strings of a period's phones."""
+    return sorted_ascii_root(e.entry for e in entries)
 
 
 @dataclass(frozen=True)

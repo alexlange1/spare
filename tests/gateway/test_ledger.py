@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from spare.crypto.merkle import sorted_ascii_root
 from spare.ledger.leaves import available_root
 from spare.ledger.period import verify_period_file
 from spare.ledger.receipts import verify_receipts
 from spare.protocol.common import ZERO_HASH
-from spare.protocol.ledger import PeriodFile, commitment_payload, parse_commitment_payload
+from spare.protocol.ledger import AvailableEntry, PeriodFile, commitment_payload, parse_commitment_payload
 from spare.protocol.receipts import Receipt
 from spare.protocol.renter import LeaseClosed
 from spare.protocol.status import LedgerHead, PeriodVerdict
@@ -50,7 +51,10 @@ async def test_period_files_commitments_and_reads(env: Env) -> None:
     index = next(i for i, leaf in enumerate(pf.leaves) if leaf.lease_id == lease["lease_id"])
     assert pf.leaves[index] == closed.leaf
     assert pf.header.revenue_uusd == {"fake": closed.leaf.amount_uusd}
-    assert pf.header.demand["pixel-8a"].served_renters == 1
+    assert closed.lease.started_ms is not None  # the renter counts as served in the period the lease went active
+    active_period = closed.lease.started_ms // period_ms
+    active_pf = PeriodFile.model_validate((await client.get(f"/v1/ledger/periods/{active_period}")).json())
+    assert active_pf.header.demand["pixel-8a"].served_renters == 1
 
     receipts = [Receipt.model_validate(r) for r in
                 (await client.get(f"/v1/ledger/periods/{period}/leaves/{index}/receipts")).json()]
@@ -60,8 +64,11 @@ async def test_period_files_commitments_and_reads(env: Env) -> None:
     candidates = (await client.get(f"/v1/ledger/periods/{period}/leaves/{index}/candidates")).json()
     assert candidates == sorted(candidates) and len(candidates) == 2
     assert sorted_ascii_root(candidates) == pf.leaves[index].candidates_root
-    available = (await client.get(f"/v1/ledger/periods/{period}/available")).json()
+    available = [AvailableEntry.parse(e) for e in (await client.get(f"/v1/ledger/periods/{period}/available")).json()]
     assert available_root(available) == pf.header.available_root and len(available) == pf.header.available_count
+    rented = next(e for e in available if e.device_pub == closed.leaf.device_pub)
+    assert (rented.leases, rented.failures) == (1, 0)  # the lease ended in this period on this phone
+    assert 0 < rented.admitted_ms <= pf.header.up_ms <= period_ms
     assert (await client.get(f"/v1/ledger/periods/{period}/leaves/99/receipts")).status_code == 404
     assert (await client.get(f"/v1/ledger/periods/{head.period + 50}")).status_code == 404
 
@@ -104,3 +111,52 @@ async def _committed(gw: object, period: int) -> bool:
     async with gw.db.read() as tx:  # type: ignore[attr-defined]
         row = await tx.commitment(period)
     return row is not None and row["status"] == "committed"
+
+
+async def test_demand_counts_filter_requests_and_real_shortages_only(env: Env) -> None:
+    """ECO-12, PB-7: a renter is served once a lease it asked for by filter is active (not at allocation, and never
+    for a named device_pub, which is what hidden jobs use). Unmet demand needs a model, the full reservation and no
+    free phone of that model: a country or Android filter, or one busy named phone, is not a shortage. Every lease
+    end counts on its phone, and a refused session also as a failure."""
+    host = await env.add_host(0, [phone(0), phone(1), phone(2, "Pixel 9")])
+    await env.admitted(3)
+    pixel_9 = host.device_pubs[2]
+    gw = env.gw
+    first_period = gw.clock() // gw.ledger.period_ms
+
+    async def renter(funded: bool = True) -> Any:
+        return (await env.renter(topup_uusd=10_000_000 if funded else 0))[1]
+
+    refused = await renter()
+    host.faults.refuse_sessions = True
+    failed = (await refused.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).json()
+    assert failed["status"] == "failed"  # allocated, never active: not served
+    host.faults.refuse_sessions = False
+    served = await renter()
+    leased = (await served.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).json()
+    assert leased["status"] == "active"
+    by_pub = await (await renter()).post("/v1/leases", json={"device_pub": pixel_9, "max_minutes": 1})
+    assert by_pub.json()["status"] == "active"
+    for request in ({"model": "pixel-8a", "country": "ZZ"}, {"model": "pixel-8a", "android_min": 100},
+                    {"device_pub": leased["device_pub"]}):  # one pixel-8a is still free
+        assert (await (await renter()).post("/v1/leases", json={"max_minutes": 1, **request})).status_code == 409
+    second = await renter()
+    assert (await second.post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})).json()["status"] == "active"
+    for funded in (True, False):  # every pixel-8a is leased now; only a renter who could pay is unmet
+        sold_out = await (await renter(funded)).post("/v1/leases", json={"model": "pixel-8a", "max_minutes": 1})
+        assert sold_out.status_code == 409
+
+    async with gw.db.read() as tx:
+        rows = await tx.demand_rows(first_period, gw.clock() // gw.ledger.period_ms)
+    renters: dict[tuple[str, str], set[str]] = {}
+    for row in rows:
+        renters.setdefault((row["demand_class"], row["kind"]), set()).add(row["renter"])
+    assert {key: len(names) for key, names in renters.items()} == {("pixel-8a", "served"): 2,
+                                                                   ("pixel-8a", "unmet"): 1}
+
+    failed_on = failed["device_pub"]
+    failed_period = failed["ended_ms"] // gw.ledger.period_ms
+    await until(lambda: _committed(gw, failed_period), within=8)
+    entries = {e.device_pub: e for e in map(AvailableEntry.parse,
+                                            (await served.get(f"/v1/ledger/periods/{failed_period}/available")).json())}
+    assert entries[failed_on].leases >= 1 and entries[failed_on].failures == 1

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 
 from ..config import Economics
-from ..protocol.ledger import DemandStat, LedgerLeaf, Rail
+from ..protocol.ledger import AvailableEntry, DemandStat, LedgerLeaf, Rail, available_problems
 from ..protocol.status import DeviceVerdict, MinerScore, PeriodVerdict, ProbeOutcome, RejectReason
 
 
@@ -89,30 +89,34 @@ class HiddenJobResult:
 
 @dataclass(frozen=True)
 class ProbeResult:
-    """One liveness nonce sent to a device.
+    """One liveness nonce sent to a device in ledger period ``period``.
 
-    ``in_available_set`` says whether the device was in that ledger period's ``available_root``. Only such
-    probes count for uptime; ``UNKNOWN`` probes (no path reachable) never count.
+    It counts only if that period is GOOD and the gateway found the device admitted in it; ``UNKNOWN`` probes (no
+    path reachable) never count.
     """
 
     nonce: str
     device_pub: str
     outcome: ProbeOutcome
-    in_available_set: bool
+    period: int
 
 
 @dataclass(frozen=True)
 class PeriodLedger:
     """One ledger period of the scoring window with the validator's verdict on it.
 
-    ``revenue_uusd`` is the header's claimed revenue by rail name. Leaves and claims of a period count only
-    when its verdict is ``GOOD``.
+    ``revenue_uusd`` is the header's claimed revenue by rail name. ``up_ms`` is how long the gateway's ledger
+    ticker ran in the period and ``available`` each phone's admitted time and lease ends (its verified available
+    set); pass ``up_ms`` 0 and no entries when the available set is not verified. Leaves, claims and availability
+    of a period count only when its verdict is ``GOOD``.
     """
 
     period: int
     verdict: PeriodVerdict
     leaves: tuple[LedgerLeaf, ...] = ()
     revenue_uusd: Mapping[str, int] = field(default_factory=dict)
+    up_ms: int = 0
+    available: tuple[AvailableEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,7 +189,7 @@ class MinerBreakdown:
     tests_total: int
     probes_ok: int
     probes_total: int
-    uptime: Fraction
+    uptime: Fraction  # admitted share of the gateway's up time, averaged over the eligible devices
     gated: bool
     usage_uusd: int
     usage_score: Fraction
@@ -282,6 +286,9 @@ def _check_periods(periods: tuple[PeriodLedger, ...]) -> None:
         for rail, amount in p.revenue_uusd.items():
             if amount < 0:
                 raise ScoringInputError(f"negative claimed revenue {amount} on rail {rail} in period {p.period}")
+        problems = available_problems(p.available, p.up_ms)
+        if p.up_ms < 0 or problems:
+            raise ScoringInputError(f"available set of period {p.period}: {'; '.join(problems) or 'negative up_ms'}")
 
 
 def validate_inputs(inputs: ScoringInputs) -> None:

@@ -1,4 +1,4 @@
-"""Availability scores and the final weight vector."""
+"""Availability scores (time admitted x probes x reliability) and the final weight vector."""
 
 from __future__ import annotations
 
@@ -9,45 +9,67 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from spare.config import Economics
-from spare.protocol.status import ProbeOutcome
+from spare.protocol.status import PeriodVerdict, ProbeOutcome
 from spare.scoring import (
     ELIGIBILITY_FLOOR,
     AvailabilityDevice,
-    Uptime,
+    PeriodLedger,
+    Probes,
+    ScoringInputs,
     availability_scores,
     combine_weights,
     device_availability,
+    probe_counts,
+    score,
     to_float_weights,
-    uptime_by_device,
+    window_time,
 )
 from spare.scoring.weights import availability_fractions
 
-from .builders import ECON, device_pub, probes
+from .builders import CUR, ECON, HOUR_MS, RAO, admitted, device_pub, jobs, probes, record
 
 OK, BAD, TIMEOUT, UNKNOWN = ProbeOutcome.OK, ProbeOutcome.BAD_SIG, ProbeOutcome.TIMEOUT, ProbeOutcome.UNKNOWN
+GOOD = PeriodVerdict.GOOD
 
 
 # --- availability -------------------------------------------------------------------------------------------
 
 
-def test_uptime_counts_only_known_probes_in_available_set() -> None:
-    sample = probes(1, [OK, OK, OK, TIMEOUT, UNKNOWN, UNKNOWN]) + probes(1, [OK, OK], available=False, start=10)
-    sample += probes(2, [BAD, OK])
-    table = uptime_by_device(sample)
-    assert table[device_pub(1)] == Uptime(ok=3, total=4)
+def test_probes_count_only_while_admitted_in_good_periods() -> None:
+    periods = [PeriodLedger(1, GOOD, up_ms=HOUR_MS, available=(admitted(1), admitted(2, 60_000))),
+               PeriodLedger(2, GOOD, up_ms=HOUR_MS, available=(admitted(2),)),
+               PeriodLedger(3, PeriodVerdict.LATE_COMMIT, up_ms=HOUR_MS, available=(admitted(1),))]
+    window = window_time(periods)
+    sample = probes(1, [OK, OK, OK, TIMEOUT, UNKNOWN, UNKNOWN], period=1)
+    sample += probes(1, [TIMEOUT, TIMEOUT], period=2, start=10)  # not admitted in period 2
+    sample += probes(1, [OK], period=3, start=20)  # period 3 is not GOOD
+    sample += probes(2, [BAD], period=1) + probes(2, [OK], period=2, start=1)
+    table = probe_counts(sample, window)
+    assert table[device_pub(1)] == Probes(ok=3, total=4)
     assert table[device_pub(2)].fraction == Fraction(1, 2)
     assert device_pub(3) not in table
-    assert Uptime(0, 0).fraction == 0
+    assert Probes(0, 0).fraction == 0
+
+
+def test_admitted_time_is_a_share_of_the_gateways_up_time() -> None:
+    periods = [PeriodLedger(p, GOOD, up_ms=HOUR_MS, available=(admitted(1), *([admitted(2)] if p == 0 else [])))
+               for p in range(24)]
+    periods.append(PeriodLedger(24, PeriodVerdict.MISSING_COMMIT, up_ms=HOUR_MS, available=(admitted(2),)))
+    window = window_time(periods)
+    assert window.up_ms == 24 * HOUR_MS
+    assert window.time(device_pub(1)) == 1 and window.time(device_pub(2)) == Fraction(1, 24)
+    assert window.time(device_pub(3)) == 0
+    assert window_time([PeriodLedger(0, GOOD)]).time(device_pub(1)) == 0, "no up time, no availability"
 
 
 def test_device_availability_worked_example() -> None:
-    # uptime 3/4, dw 1.2 capped at class_weight_max 1, r = 10/11, has passed -> 15/22
-    seasoned = AvailabilityDevice(uid=1, uptime=Uptime(3, 4), demand_weight=Fraction(6, 5),
+    # time 1, probes 3/4, dw 1.2 capped at class_weight_max 1, r = 10/11, has passed -> 15/22
+    seasoned = AvailabilityDevice(uid=1, time=Fraction(1), probes=Probes(3, 4), demand_weight=Fraction(6, 5),
                                   reliability=Fraction(10, 11), has_passed_job=True)
     assert device_availability(seasoned, ECON) == Fraction(15, 22)
-    # new device: uptime 1/2, r = 9/10, factor 1/2 -> 9/40
-    fresh = AvailabilityDevice(uid=2, uptime=Uptime(1, 2), demand_weight=Fraction(1), reliability=Fraction(9, 10),
-                               has_passed_job=False)
+    # new device: half the time, probes 1/1, r = 9/10, factor 1/2 -> 9/40
+    fresh = AvailabilityDevice(uid=2, time=Fraction(1, 2), probes=Probes(1, 1), demand_weight=Fraction(1),
+                               reliability=Fraction(9, 10), has_passed_job=False)
     assert device_availability(fresh, ECON) == Fraction(9, 40)
     # a higher class cap lets demand weigh in: 3/4 * 6/5 * 10/11
     assert device_availability(seasoned, Economics(class_weight_max=2.0)) == Fraction(9, 11)
@@ -56,14 +78,75 @@ def test_device_availability_worked_example() -> None:
 
 
 @settings(max_examples=200)
-@given(st.lists(st.tuples(st.integers(0, 4), st.sampled_from(list(ProbeOutcome)), st.booleans()), max_size=30),
-       st.lists(st.integers(0, 4), max_size=20))
-def test_unknown_probes_never_change_uptime(base: list, extra_devices: list[int]) -> None:  # type: ignore[type-arg]
-    """An unreachable gateway turns probes UNKNOWN: they are excluded, so uptime is unchanged."""
-    sample = [p for k, (dev, outcome, avail) in enumerate(base) for p in probes(dev, [outcome], available=avail,
-                                                                                    start=k)]
-    extra = [p for k, dev in enumerate(extra_devices) for p in probes(dev, [UNKNOWN], start=1000 + k)]
-    assert uptime_by_device(sample + extra) == uptime_by_device(sample)
+@given(st.lists(st.tuples(st.integers(0, 4), st.sampled_from(list(ProbeOutcome)), st.integers(0, 3)), max_size=30),
+       st.lists(st.tuples(st.integers(0, 4), st.integers(0, 3)), max_size=20))
+def test_unknown_probes_never_change_the_counts(base: list, extra: list) -> None:  # type: ignore[type-arg]
+    """An unreachable gateway turns probes UNKNOWN: they are excluded, so the counts are unchanged."""
+    window = window_time([PeriodLedger(p, GOOD, up_ms=HOUR_MS, available=tuple(admitted(i) for i in range(4)))
+                          for p in range(3)])
+    sample = [p for k, (dev, outcome, period) in enumerate(base)
+              for p in probes(dev, [outcome], period=period, start=k)]
+    unknown = [p for k, (dev, period) in enumerate(extra)
+               for p in probes(dev, [UNKNOWN], period=period, start=1000 + k)]
+    assert probe_counts(sample + unknown, window) == probe_counts(sample, window)
+
+
+def _two_miners(periods: list[PeriodLedger], probe_list: list) -> ScoringInputs:  # type: ignore[type-arg]
+    """uid 1 has device 1, uid 2 device 2; both passed a hidden job (r = 10/11); no usage."""
+    return ScoringInputs(economics=ECON, dev_network=False, current_attest_period=CUR, miner_emission_rao=RAO,
+                         tao_usd_uusd=None, devices=(record(1, uid=1), record(2, uid=2)),
+                         hidden_jobs=tuple(jobs(1, [True]) + jobs(2, [True])), probes=tuple(probe_list),
+                         periods=tuple(periods))
+
+
+def test_part_time_phone_gets_its_share_of_the_time() -> None:
+    """ECO-2 / NEW-1: phone 1 is admitted all day (144 OK probes); phone 2 only for the first hour, where it
+    answers its 6 probes, and times out the 138 probes of the rest of the day. Phone 2 used to score like phone 1;
+    now it gets 1/24 of it."""
+    periods = [PeriodLedger(p, GOOD, up_ms=HOUR_MS, available=(admitted(1), *([admitted(2)] if p == 0 else [])))
+               for p in range(24)]
+    probe_list = [x for p in range(24) for x in probes(1, [OK] * 6, period=p, start=6 * p)]
+    probe_list += probes(2, [OK] * 6, period=0)
+    probe_list += [x for p in range(1, 24) for x in probes(2, [TIMEOUT] * 6, period=p, start=6 * p)]
+    rows = {m.uid: m for m in score(_two_miners(periods, probe_list)).miners}
+    assert rows[1].availability_score == Fraction(10, 11)
+    assert rows[2].availability_score == rows[1].availability_score / 24
+    assert (rows[1].probes_ok, rows[1].probes_total, rows[1].uptime) == (144, 144, 1)
+    assert (rows[2].probes_ok, rows[2].probes_total, rows[2].uptime) == (6, 6, Fraction(1, 24))
+
+
+def test_a_gateway_outage_costs_nothing() -> None:
+    """The gateway is down for half of period 1 and all of period 2: up time and admitted time shrink alike, the
+    probes the phones answer meanwhile do not count, and every score stays the same."""
+    steady = [PeriodLedger(p, GOOD, up_ms=HOUR_MS, available=(admitted(1), admitted(2, HOUR_MS // 2)))
+              for p in range(4)]
+    outage = [steady[0], PeriodLedger(1, GOOD, up_ms=HOUR_MS // 2,
+                                      available=(admitted(1, HOUR_MS // 2), admitted(2, HOUR_MS // 4))),
+              PeriodLedger(2, GOOD), steady[3]]
+    probe_list = [x for p in range(4) for pub in (1, 2) for x in probes(pub, [OK, OK], period=p, start=2 * p)]
+    before, after = score(_two_miners(steady, probe_list)), score(_two_miners(outage, probe_list))
+    assert after.weights == before.weights
+    assert [m.availability_score for m in after.miners] == [m.availability_score for m in before.miners]
+    assert {m.uid: m.uptime for m in after.miners} == {1: 1, 2: Fraction(1, 2)}
+
+
+def test_no_up_time_in_the_window_means_no_availability() -> None:
+    periods = [PeriodLedger(p, GOOD) for p in range(3)]
+    result = score(_two_miners(periods, probes(1, [OK], period=0) + probes(2, [OK], period=1)))
+    assert all(m.availability_score == 0 and m.probes_total == 0 for m in result.miners)
+    assert result.weights == {1: 0.5, 2: 0.5}  # ΣV = 0: spread evenly over the eligible devices
+
+
+def test_real_lease_failures_lower_availability_and_close_the_gate() -> None:
+    """ECO-4: real leases that end provisioning_failed or host_error count against the phone's reliability."""
+    periods = [PeriodLedger(0, GOOD, up_ms=HOUR_MS, available=(admitted(1, leases=10, failures=5),
+                                                               admitted(2, leases=10)))]
+    probe_list = probes(1, [OK], period=0) + probes(2, [OK], period=0)
+    rows = {m.uid: m for m in score(_two_miners(periods, probe_list)).miners}
+    assert rows[1].reliability == Fraction(1 + 5 + 9, 1 + 10 + 10) and rows[1].gated
+    assert rows[2].reliability == Fraction(1 + 10 + 9, 1 + 10 + 10) and not rows[2].gated
+    assert rows[1].availability_score == Fraction(5, 7) and rows[2].availability_score == Fraction(20, 21)
+    assert (rows[1].tests_passed, rows[1].tests_total) == (1, 1), "the status row still shows the hidden jobs"
 
 
 # --- weights ------------------------------------------------------------------------------------------------

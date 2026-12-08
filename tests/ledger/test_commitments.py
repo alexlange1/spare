@@ -25,7 +25,8 @@ GATEWAY_KEY = "5DPkoCC9u8i6NpPzNqUzCsUMoiYt64fRuqGeaEkHKfr16SqA"
 def header(period: int, prev: str, salt: int = 0) -> PeriodHeader:
     return PeriodHeader(
         netuid=2, period=period, period_ms=PERIOD_MS, start_ms=period * PERIOD_MS, end_ms=(period + 1) * PERIOD_MS,
-        leaf_count=0, root=EMPTY_ROOT_HEX, prev=prev, available_root=EMPTY_ROOT_HEX, available_count=0,
+        leaf_count=0, root=EMPTY_ROOT_HEX, prev=prev, up_ms=PERIOD_MS, available_root=EMPTY_ROOT_HEX,
+        available_count=0,
         gamma_spent_cum=salt, gateway_key=GATEWAY_KEY,
     )
 

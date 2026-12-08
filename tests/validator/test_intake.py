@@ -27,6 +27,7 @@ from spare.protocol.attest import (
 from spare.protocol.common import b64d, b64e
 from spare.protocol.devices import HostInfo
 from spare.protocol.hub import PROBE_PATH
+from spare.protocol.ledger import AvailableEntry
 from spare.protocol.status import RejectReason
 from spare.validator import bundles as bundle_module
 from spare.validator.runner import device_records, factory_batches
@@ -220,7 +221,7 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
     store = ValidatorStore(path)
     await store.open()
     try:
-        assert await store.get_meta("schema_version") == "2"
+        assert await store.get_meta("schema_version") == "3"
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
         assert await store.put_device("aa", "hotkey-2", '{"spec": 2}', "{}", 9) is None  # its own row per hotkey
         assert await store.device_spec_json("aa", "hotkey-1") == '{"spec": 1}'
@@ -229,6 +230,40 @@ async def test_a_schema_1_store_is_migrated(tmp_path: Path) -> None:
         assert await store.put_bundle("aa", 4, "hotkey-1", "{}", "probe", 1)
         assert await store.replace_bundle("aa", 4, "hotkey-1", "{1}", "probe", 2, max_attempts=2)
         assert not await store.replace_bundle("aa", 4, "hotkey-1", "{2}", "probe", 3, max_attempts=2)
+    finally:
+        await store.close()
+
+
+async def test_a_schema_2_store_starts_its_ledger_checks_over(tmp_path: Path) -> None:
+    """Period files from before up_ms cannot be read: schema 3 drops them and what was derived from them, and keeps
+    everything else (bundle verdicts, probes)."""
+    path = tmp_path / "validator.sqlite3"
+    store = ValidatorStore(path)
+    await store.open()
+    await store.put_period_file(7, "ab" * 32, '{"header": {"v": 1}}', "good", 1)
+    await store.put_period_verdict(7, "good", "ab" * 32, 1)
+    await store.set_meta("ledger_from_period", "5")
+    await store.set_meta("first_ledger_period", "5")
+    await store.put_kid_binding("aa", "id", 1)
+    await store.close()
+    with sqlite3.connect(path) as db:  # back to the schema 2 layout
+        db.executescript("""
+            DROP TABLE period_available;
+            CREATE TABLE period_available (period INTEGER NOT NULL, device_pub TEXT NOT NULL,
+                                           PRIMARY KEY (period, device_pub));
+            INSERT INTO period_available VALUES (7, 'aa');
+            INSERT INTO period_available_checked VALUES (7, 1);
+            UPDATE meta SET value = '2' WHERE key = 'schema_version';""")
+    store = ValidatorStore(path)
+    await store.open()
+    try:
+        assert await store.get_meta("schema_version") == "3"
+        assert await store.period_file_periods() == [] and await store.period_verdicts() == {}
+        assert [await store.get_meta(key) for key in ("ledger_from_period", "first_ledger_period")] == [None, None]
+        assert await store.available_checked(7) is None and await store.verified_available(0, 10) == {}
+        assert await store.kid_bindings() == [("aa", "id")]
+        await store.put_available(7, [AvailableEntry("aa" * 32, 900, 1, 0)], True)
+        assert await store.verified_available(0, 10) == {7: (AvailableEntry("aa" * 32, 900, 1, 0),)}
     finally:
         await store.close()
 

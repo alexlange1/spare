@@ -26,7 +26,7 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS leases (
     started_ms INTEGER,
     expires_ms INTEGER,
     stop_ms INTEGER,
+    stop_reason TEXT,
     ended_ms INTEGER,
     billed_ms INTEGER,
     cost_uusd INTEGER,
@@ -129,10 +130,21 @@ CREATE TABLE IF NOT EXISTS leaves (
     PRIMARY KEY (lease_id, adj_seq)
 );
 CREATE INDEX IF NOT EXISTS leaves_period ON leaves(period);
-CREATE TABLE IF NOT EXISTS available_snapshots (
+CREATE TABLE IF NOT EXISTS period_uptime (
     period INTEGER PRIMARY KEY,
-    device_pubs_json TEXT NOT NULL,
-    taken_ms INTEGER NOT NULL
+    up_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_periods (
+    period INTEGER NOT NULL,
+    device_pub TEXT NOT NULL,
+    admitted_ms INTEGER NOT NULL DEFAULT 0,
+    leases INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (period, device_pub)
+);
+CREATE TABLE IF NOT EXISTS available_sets (
+    period INTEGER PRIMARY KEY,
+    entries_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS period_headers (
     period INTEGER PRIMARY KEY,
@@ -194,6 +206,16 @@ CREATE TABLE IF NOT EXISTS device_keepers (
 );
 """
 
+# Schema 1 -> 2: leases.stop_reason, and per-period availability (period_uptime, device_periods, available_sets)
+# instead of available_snapshots. Schema 1 period headers have no up_ms, so a ledger of schema 1 cannot be continued.
+_MIGRATE_1_TO_2 = """
+BEGIN IMMEDIATE;
+ALTER TABLE leases ADD COLUMN stop_reason TEXT;
+DROP TABLE IF EXISTS available_snapshots;
+UPDATE meta SET value = '2' WHERE key = 'schema_version';
+COMMIT;
+"""
+
 
 class DatabaseError(RuntimeError):
     """The database could not be opened or is from an incompatible schema."""
@@ -230,6 +252,7 @@ class LeaseRecord:
     started_ms: int | None = None
     expires_ms: int | None = None
     stop_ms: int | None = None
+    stop_reason: str | None = None
     ended_ms: int | None = None
     billed_ms: int | None = None
     cost_uusd: int | None = None
@@ -268,6 +291,8 @@ class Database:
                 row = await cur.fetchone()
             if row is None:
                 await conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+            elif row[0] == "1":
+                await _migrate_from_1(conn)
             elif int(row[0]) != SCHEMA_VERSION:
                 raise DatabaseError(f"database schema {row[0]} is not {SCHEMA_VERSION}")
         except BaseException:
@@ -415,16 +440,53 @@ class Tx:
         rows = await self.all("SELECT device_id, device_pub, since_ms FROM device_keepers")
         return [(str(r["device_id"]), str(r["device_pub"]), int(r["since_ms"])) for r in rows]
 
-    # ------------------------------------------------------------------ ledger periods
+    # ------------------------------------------------------------------ availability
 
-    async def put_available(self, period: int, device_pubs: Sequence[str], taken_ms: int) -> bool:
-        return await self.execute(
-            "INSERT INTO available_snapshots(period, device_pubs_json, taken_ms) VALUES(?, ?, ?) "
-            "ON CONFLICT DO NOTHING", (period, json.dumps(sorted(device_pubs)), taken_ms)) > 0
+    async def add_up_time(self, period: int, ms: int, device_pubs: Sequence[str]) -> None:
+        """Credit ``ms`` of the gateway's up time in ``period``, and as much admitted time to each of
+        ``device_pubs``."""
+        await self.execute(
+            "INSERT INTO period_uptime(period, up_ms) VALUES(?, ?) "
+            "ON CONFLICT(period) DO UPDATE SET up_ms = up_ms + excluded.up_ms", (period, ms))
+        async with self._conn.executemany(
+                "INSERT INTO device_periods(period, device_pub, admitted_ms) VALUES(?, ?, ?) "
+                "ON CONFLICT(period, device_pub) DO UPDATE SET admitted_ms = admitted_ms + excluded.admitted_ms",
+                [(period, pub, ms) for pub in device_pubs]):
+            pass
 
-    async def available(self, period: int) -> list[str] | None:
-        raw = await self.scalar("SELECT device_pubs_json FROM available_snapshots WHERE period=?", (period,))
+    async def count_lease_end(self, period: int, device_pub: str, *, failed: bool) -> None:
+        """Count a lease on ``device_pub`` that ended in ``period`` (and whether it ended as a failure)."""
+        await self.execute(
+            "INSERT INTO device_periods(period, device_pub, leases, failures) VALUES(?, ?, 1, ?) "
+            "ON CONFLICT(period, device_pub) DO UPDATE SET leases = leases + 1, "
+            "failures = failures + excluded.failures", (period, device_pub, int(failed)))
+
+    async def up_time(self, period: int) -> int:
+        return int(await self.scalar("SELECT up_ms FROM period_uptime WHERE period=?", (period,), 0))
+
+    async def device_periods(self, period: int) -> list[tuple[str, int, int, int]]:
+        """``(device_pub, admitted_ms, leases, failures)`` of the phones with admitted time or leases in
+        ``period``, by ``device_pub``."""
+        rows = await self.all(
+            "SELECT device_pub, admitted_ms, leases, failures FROM device_periods WHERE period=? "
+            "AND (admitted_ms > 0 OR leases > 0) ORDER BY device_pub", (period,))
+        return [(str(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rows]
+
+    async def forget_period_time(self, through_period: int) -> None:
+        """Drop the running availability counts of periods up to ``through_period`` (closed: their set is kept)."""
+        await self.execute("DELETE FROM period_uptime WHERE period <= ?", (through_period,))
+        await self.execute("DELETE FROM device_periods WHERE period <= ?", (through_period,))
+
+    async def put_available_set(self, period: int, entries: Sequence[str]) -> None:
+        await self.execute("INSERT INTO available_sets(period, entries_json) VALUES(?, ?) ON CONFLICT DO NOTHING",
+                           (period, json.dumps(sorted(entries))))
+
+    async def available_set(self, period: int) -> list[str] | None:
+        """The available-set entries rooted in the closed period's header."""
+        raw = await self.scalar("SELECT entries_json FROM available_sets WHERE period=?", (period,))
         return None if raw is None else list(json.loads(raw))
+
+    # ------------------------------------------------------------------ ledger periods
 
     async def put_period(self, period: int, header_hash: str, file_json: str, created_ms: int) -> None:
         await self.execute(
@@ -449,11 +511,13 @@ class Tx:
     async def commitment(self, period: int) -> aiosqlite.Row | None:
         return await self.one("SELECT * FROM commitments WHERE period=?", (period,))
 
-    async def uncommitted_periods(self) -> list[int]:
+    async def uncommitted_periods(self) -> list[tuple[int, str]]:
+        """``(period, header_hash)`` of the closed periods neither committed nor covered by a later commitment,
+        oldest first."""
         rows = await self.all(
-            "SELECT p.period FROM period_headers p LEFT JOIN commitments c ON c.period = p.period "
-            "WHERE c.status IS NULL OR c.status != 'committed' ORDER BY p.period")
-        return [row[0] for row in rows]
+            "SELECT p.period, p.header_hash FROM period_headers p LEFT JOIN commitments c ON c.period = p.period "
+            "WHERE c.status IS NULL OR c.status NOT IN ('committed', 'covered') ORDER BY p.period")
+        return [(int(row[0]), str(row[1])) for row in rows]
 
     # ------------------------------------------------------------------ demand
 
@@ -466,6 +530,16 @@ class Tx:
         return await self.all(
             "SELECT period, demand_class, renter, kind FROM demand_events WHERE period BETWEEN ? AND ?",
             (first_period, last_period))
+
+
+async def _migrate_from_1(conn: aiosqlite.Connection) -> None:
+    async with conn.execute("SELECT COUNT(*) FROM period_headers") as cur:
+        row = await cur.fetchone()
+    if row is not None and row[0]:
+        raise DatabaseError("the database holds ledger periods of schema 1, whose headers have no up_ms: "
+                            "start the gateway on a new state directory (scripts.local_stack --reset)")
+    await conn.executescript(_MIGRATE_1_TO_2)
+    log.info("gateway database migrated to schema 2", extra={"event": "db_migrated"})
 
 
 def _lease(row: aiosqlite.Row) -> LeaseRecord:

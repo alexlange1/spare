@@ -6806,7 +6806,7 @@
   },
   "spare.protocol.ledger.DemandStat": {
     "additionalProperties": false,
-    "description": "Distinct renter pseudonyms per demand class in one period. An unmet request counts only if the\nrenter had the full reservation available, and each renter counts at most once per class per period.",
+    "description": "Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a\nnamed ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could\npay the full reservation and no phone of that model was free. Each renter counts at most once per class per\nperiod.",
     "properties": {
       "served_renters": {
         "minimum": 0,
@@ -7093,7 +7093,7 @@
       },
       "DemandStat": {
         "additionalProperties": false,
-        "description": "Distinct renter pseudonyms per demand class in one period. An unmet request counts only if the\nrenter had the full reservation available, and each renter counts at most once per class per period.",
+        "description": "Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a\nnamed ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could\npay the full reservation and no phone of that model was free. Each renter counts at most once per class per\nperiod.",
         "properties": {
           "served_renters": {
             "minimum": 0,
@@ -7319,12 +7319,13 @@
         "additionalProperties": false,
         "properties": {
           "available_count": {
+            "description": "number of available-set entries",
             "minimum": 0,
             "title": "Available Count",
             "type": "integer"
           },
           "available_root": {
-            "description": "root over sorted device_pubs rentable at period start",
+            "description": "root over the sorted entries device_pub|admitted_ms|leases|failures",
             "pattern": "^[0-9a-f]{64}$",
             "title": "Available Root",
             "type": "string"
@@ -7422,6 +7423,12 @@
             "title": "Start Ms",
             "type": "integer"
           },
+          "up_ms": {
+            "description": "milliseconds the gateway's ledger ticker ran in this period",
+            "minimum": 0,
+            "title": "Up Ms",
+            "type": "integer"
+          },
           "v": {
             "const": 1,
             "default": 1,
@@ -7438,6 +7445,7 @@
           "leaf_count",
           "root",
           "prev",
+          "up_ms",
           "available_root",
           "available_count",
           "gateway_key"
@@ -7540,7 +7548,7 @@
       },
       "DemandStat": {
         "additionalProperties": false,
-        "description": "Distinct renter pseudonyms per demand class in one period. An unmet request counts only if the\nrenter had the full reservation available, and each renter counts at most once per class per period.",
+        "description": "Distinct renter pseudonyms per demand class in one period. Only requests by filter count (never one for a\nnamed ``device_pub``): served once the lease became active, unmet when the renter asked for a model, could\npay the full reservation and no phone of that model was free. Each renter counts at most once per class per\nperiod.",
         "properties": {
           "served_renters": {
             "minimum": 0,
@@ -7564,12 +7572,13 @@
     "additionalProperties": false,
     "properties": {
       "available_count": {
+        "description": "number of available-set entries",
         "minimum": 0,
         "title": "Available Count",
         "type": "integer"
       },
       "available_root": {
-        "description": "root over sorted device_pubs rentable at period start",
+        "description": "root over the sorted entries device_pub|admitted_ms|leases|failures",
         "pattern": "^[0-9a-f]{64}$",
         "title": "Available Root",
         "type": "string"
@@ -7667,6 +7676,12 @@
         "title": "Start Ms",
         "type": "integer"
       },
+      "up_ms": {
+        "description": "milliseconds the gateway's ledger ticker ran in this period",
+        "minimum": 0,
+        "title": "Up Ms",
+        "type": "integer"
+      },
       "v": {
         "const": 1,
         "default": 1,
@@ -7683,6 +7698,7 @@
       "leaf_count",
       "root",
       "prev",
+      "up_ms",
       "available_root",
       "available_count",
       "gateway_key"
