@@ -76,8 +76,11 @@ class ProfilePlan:
 
 
 # On top of the test profile: 20 s attestation periods (200 blocks of 0.1 s) instead of 4 s, so bundles do not churn
-# while separate processes start, and probes with a timeout a busy laptop meets.
-TEST_TIMING: dict[str, float] = {"attest_period_blocks": 200, "probe_interval_s": 2.0, "probe_timeout_s": 1.5}
+# while separate processes start, probes with a timeout a busy laptop meets, and the gateway's liveness nonces at half
+# the probe interval as in every profile (at the test profile's 0.5 s they would take the host's whole nonce budget
+# for the gateway).
+TEST_TIMING: dict[str, float] = {"attest_period_blocks": 200, "probe_interval_s": 2.0, "probe_timeout_s": 1.5,
+                                 "liveness_interval_s": 1.0}
 
 # The website's dev server (``npm run dev`` in web/): its console opens the gateway's live-stream WebSocket.
 WEB_ORIGINS: tuple[str, ...] = ("http://localhost:3400", "http://127.0.0.1:3400")

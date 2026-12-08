@@ -35,6 +35,7 @@ from scripts.local_stack import Child, child_env, parse_args
 from spare.attestation.simca import SimCA
 from spare.chain.keys import dev_bundle, keypair_from_dev_uri
 from spare.config import Network, Profile, Settings
+from spare.protocol.hub import NONCES_PER_PROBE_INTERVAL
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -115,6 +116,17 @@ async def test_a_mock_run_wipes_the_old_state_before_the_fake_chain_starts(
     assert await local_stack.run(parse_args(["--run-dir", str(run_dir)])) == 1
     assert not old_log.exists()
     assert (run_dir / "logs" / "fakechain.log").exists()
+
+
+@pytest.mark.parametrize("profile", list(PLANS))
+def test_every_plan_leaves_hosts_room_beside_the_gateways_liveness_nonces(profile: Profile,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gateway asks each phone for a liveness proof twice per probe interval, as in every profile. The test plan's
+    2 s probes with the test profile's own 0.5 s liveness interval took a host's whole nonce budget for the gateway."""
+    for name in [n for n in os.environ if n.startswith("SPARE_")]:
+        monkeypatch.delenv(name)
+    timing = dev_settings(Network.MOCK, "http://127.0.0.1:8790", PLANS[profile]).timing
+    assert timing.probe_interval_s / timing.liveness_interval_s <= NONCES_PER_PROBE_INTERVAL / 2
 
 
 def test_children_never_inherit_spare_settings(monkeypatch: pytest.MonkeyPatch) -> None:
