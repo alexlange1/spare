@@ -513,6 +513,19 @@ class Tx:
             "ON CONFLICT(period, device_pub) DO UPDATE SET leases = leases + 1, "
             "failures = failures + excluded.failures", (period, device_pub, int(failed)))
 
+    async def counted_lease(self, device_pub: str, renter_ref: str, alloc: str, *, ended_from_ms: int,
+                            ended_before_ms: int, min_billed_ms: int, failures: Sequence[str],
+                            other_than: str) -> bool:
+        """Whether ``renter_ref`` has a lease on ``device_pub`` other than ``other_than`` that was allocated by
+        ``alloc``, ended in ``[ended_from_ms, ended_before_ms)`` for none of the ``failures`` reasons and billed at
+        least ``min_billed_ms``."""
+        marks = ", ".join("?" for _ in failures)
+        return await self.scalar(
+            "SELECT 1 FROM leases WHERE ended_ms >= ? AND ended_ms < ? AND billed_ms >= ? AND device_pub=? "  # noqa: S608
+            f"AND renter_ref=? AND alloc=? AND lease_id != ? AND end_reason NOT IN ({marks}) LIMIT 1",
+            (ended_from_ms, ended_before_ms, min_billed_ms, device_pub, renter_ref, alloc, other_than,
+             *failures)) is not None
+
     async def up_time(self, period: int) -> int:
         return int(await self.scalar("SELECT up_ms FROM period_uptime WHERE period=?", (period,), 0))
 

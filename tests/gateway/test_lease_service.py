@@ -9,6 +9,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,18 +31,22 @@ from spare.gateway.util import DAY_MS, TaskSupervisor
 from spare.protocol.attest import device_pub_from_spki
 from spare.protocol.common import WireModel, b64e, new_lease_id, new_nonce_hex
 from spare.protocol.devices import ScreenInfo
-from spare.protocol.hub import LeaseEnded, LeaseReady, LeaseStop
+from spare.protocol.hub import Hello, LeaseEnded, LeaseReady, LeaseStop
 from spare.protocol.leases import MAX_LEASE_MINUTES, EndReason, LeaseCreate, LeaseStatus
 from spare.protocol.ledger import Rail
 from spare.protocol.receipts import Receipt, ReceiptBody, ReceiptKind, receipt_preimage
 from spare.protocol.renter import ErrorCode, LeaseClosed
+from spare.scoring.reliability import reliability_by_device_id, usage_gate_open
 
+from ..scoring.builders import ECON, device_id, jobs
 from .env import until
 
 HOTKEY = "5GNJqTPyNqANBkUVMN1LPPrxXnFouWXoe2wNSmmEoLctxiZY"
 OTHER_HOTKEY = "5HGjWAeFDfFCWPsjFQdVV2Msvz2XtMktvgocEZcCj68kUMaw"
 ACCOUNT = "acct_" + "1" * 16
 RENTER_REF = "r" * 16
+OTHER_ACCOUNT = "acct_" + "7" * 16
+OTHER_RENTER_REF = "o" * 16
 T0 = 1_800_000_000_000  # the start of a (prod) ledger period
 INTERVAL_MS = 60_000  # the prod receipt interval
 SCREEN = ScreenInfo(width=1080, height=2400, density_dpi=420)
@@ -162,18 +167,20 @@ class Service:
     price: int
     alive: list[tuple[str, int]]
 
-    async def lease(self, minutes: int, *, status: LeaseStatus = LeaseStatus.ACTIVE) -> LiveLease:
+    async def lease(self, minutes: int, *, status: LeaseStatus = LeaseStatus.ACTIVE,
+                    renter: tuple[str, str] = (ACCOUNT, RENTER_REF), alloc: str = "filter") -> LiveLease:
         """A lease of ``minutes`` that went active at T0 + 450 (provisioned at T0), with its reservation."""
         lease_id, reserve = new_lease_id(), minutes * self.price
+        account_id, renter_ref = renter
         async with self.db.transaction() as tx:
-            funding = await self.billing.reserve(tx, ACCOUNT, lease_id, reserve)
+            funding = await self.billing.reserve(tx, account_id, lease_id, reserve)
             active = status is LeaseStatus.ACTIVE
             rec = LeaseRecord(
-                lease_id=lease_id, account_id=ACCOUNT, renter_ref=RENTER_REF, device_pub=self.phone.device_pub,
+                lease_id=lease_id, account_id=account_id, renter_ref=renter_ref, device_pub=self.phone.device_pub,
                 miner_hotkey=HOTKEY, identity_spki_hex=self.phone.spki.hex(), status=status.value, model="Pixel 8a",
                 demand_class="pixel-8a", country="DE", screen_json=SCREEN.model_dump_json(),
                 price_uusd_per_min=self.price, reserved_uusd=reserve, minutes_total=minutes,
-                gateway_nonce=new_nonce_hex(), rail=funding.rail.value, rail_ref=funding.rail_ref, alloc="filter",
+                gateway_nonce=new_nonce_hex(), rail=funding.rail.value, rail_ref=funding.rail_ref, alloc=alloc,
                 filter_model=None, filter_country=None, filter_android_min=None,
                 candidates_json=json.dumps([[self.phone.device_pub, 0]]), created_ms=T0, provision_ms=T0,
                 started_ms=T0 + 450 if active else None,
@@ -187,6 +194,17 @@ class Service:
         """The phone's receipts of ``live`` from T0 + 400 to ``until_ms`` (END included), as accepted."""
         for r in self.phone.session(live.lease_id, live.rec.gateway_nonce, T0 + 400, until_ms):
             live.receipts[r.body.seq] = r
+
+    async def rental(self, reason: EndReason = EndReason.RELEASED, **lease: Any) -> LeaseClosed:
+        """A lease (``lease``: see :meth:`lease`) that served one receipt interval and ended ``reason`` 62 s into the
+        period."""
+        live = await self.lease(5, **lease)
+        self.serve(live, T0 + 400 + 61_000)
+        live.host_ended.set()
+        self.clock.now = T0 + 62_000
+        closed = await self.leases.end(live, reason)
+        assert closed.leaf is not None and closed.leaf.billed_ms >= INTERVAL_MS
+        return closed
 
     async def device_counts(self, at_ms: int) -> list[tuple[str, int, int, int]]:
         async with self.db.read() as tx:
@@ -216,6 +234,9 @@ async def service(tmp_path: Path) -> AsyncIterator[Service]:
         await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms) VALUES(?, ?, ?)",
                          (ACCOUNT, RENTER_REF, T0))
         await billing.credit(tx, ACCOUNT, Rail.FAKE, 100_000_000, "topup-1", "topup-1")
+        await tx.execute("INSERT INTO accounts(account_id, renter_ref, created_ms) VALUES(?, ?, ?)",
+                         (OTHER_ACCOUNT, OTHER_RENTER_REF, T0))
+        await billing.credit(tx, OTHER_ACCOUNT, Rail.FAKE, 100_000_000, "topup-2", "topup-2")
     hub = StubHub()
     key = p256.generate_private_key()
     phone = Phone(key, p256.spki_der_of(key.public_key()))
@@ -352,8 +373,8 @@ async def test_a_host_ending_a_lease_on_its_own_chooses_only_its_own_reasons(
 
 async def test_expiries_and_releases_are_no_failures(service: Service) -> None:
     """A host's EXPIRED at the lease's expiry (within the clock tolerance) stands; a renter's release keeps its reason
-    when the host echoes it; the gateway's own expiry timer. None is a failure or a host fault, and each lease that
-    billed a receipt interval counts as a lease of the phone."""
+    when the host echoes it; the gateway's own expiry timer. None is a failure or a host fault, and the three leases
+    of one renter count as one lease of the phone."""
     faults = (HOST_FAULTS.value(reason="early_expiry"), HOST_FAULTS.value(reason="bad_end_reason"))
     by_host = await service.lease(2)
     service.serve(by_host, T0 + 400 + 61_000)
@@ -379,7 +400,7 @@ async def test_expiries_and_releases_are_no_failures(service: Service) -> None:
     service.clock.now = timed_out.rec.expires_ms + 10
     service.leases.check_timers()
     assert (await ended(timed_out)).lease.end_reason is EndReason.EXPIRED
-    assert await service.device_counts(T0) == [(service.phone.device_pub, 0, 3, 0)]
+    assert await service.device_counts(T0) == [(service.phone.device_pub, 0, 1, 0)]
     assert (HOST_FAULTS.value(reason="early_expiry"), HOST_FAULTS.value(reason="bad_end_reason")) == faults
 
 
@@ -406,6 +427,47 @@ async def test_only_failures_and_leases_that_billed_an_interval_count(service: S
     await service.leases.on_lease_ended(host_of(), LeaseEnded(lease_id=refused.lease_id, reason=EndReason.HOST_ERROR,
                                                               last_seq=0))
     assert await service.device_counts(T0) == [(service.phone.device_pub, 0, 2, 1)]
+
+
+async def test_paid_self_rentals_cannot_wash_a_phones_failures(service: Service) -> None:
+    """R4 E2 (amends J.2): r_real = (ok + 10) / (total + 10) rises with every counted success, so a miner whose phone
+    failed real renters used to rent it back for one paid receipt interval at a time (5 failures of 10 leases: r =
+    15/20; 35 such rentals more: r = 50/55, the usage gate open again). A lease that did not fail counts only if it
+    billed an interval, was allocated by filter and is its renter's first such lease on the phone in the period."""
+    pub = service.phone.device_pub
+    for _ in range(3):  # the phone fails three leases: every failure counts, whoever rented and however
+        await service.rental(EndReason.HOST_ERROR)
+    await service.rental(EndReason.DEVICE_LOST, alloc="device")
+    assert await service.device_counts(T0) == [(pub, 0, 4, 4)]
+    for _ in range(5):  # its miner rents it back by filter again and again: one success at most
+        await service.rental()
+    assert await service.device_counts(T0) == [(pub, 0, 5, 4)]
+    for _ in range(2):  # naming the phone (as validators' hidden jobs do) counts nowhere
+        await service.rental(alloc="device", renter=(OTHER_ACCOUNT, OTHER_RENTER_REF))
+    assert await service.device_counts(T0) == [(pub, 0, 5, 4)]
+    await service.rental(renter=(OTHER_ACCOUNT, OTHER_RENTER_REF))  # another renter's first lease by filter counts
+    await service.rental(renter=(OTHER_ACCOUNT, OTHER_RENTER_REF))
+    assert await service.device_counts(T0) == [(pub, 0, 6, 4)]
+    rel = reliability_by_device_id(jobs(1, [True] * 3), ECON, {device_id(1): (6 - 4, 6)})[device_id(1)]
+    assert rel.r == Fraction(2 + 10, 6 + 10) and not usage_gate_open(rel, ECON)
+
+
+async def test_a_renters_first_lease_counts_again_in_the_next_period(service: Service) -> None:
+    """The one counted lease per renter and phone is per ledger period (a failed lease of the renter is not it)."""
+    pub = service.phone.device_pub
+    period_ms = service.leases._period_ms  # noqa: SLF001
+    await service.rental(EndReason.HOST_ERROR)
+    await service.rental()
+    await service.rental()
+    assert await service.device_counts(T0) == [(pub, 0, 2, 1)]
+    late = await service.lease(5)
+    service.serve(late, T0 + 400 + 61_000)
+    late.host_ended.set()
+    service.clock.now = T0 + 62_000
+    await service.leases._persist_stop(late, EndReason.RELEASED, None)  # noqa: SLF001 - finalized a period later
+    service.clock.now = T0 + period_ms + 5
+    await service.leases.end(late, EndReason.RELEASED)
+    assert await service.device_counts(T0 + period_ms) == [(pub, 0, 1, 0)]
 
 
 async def test_another_miners_device_gone_never_touches_a_lease(service: Service) -> None:
@@ -479,6 +541,34 @@ async def test_active_leases_the_gateway_ends_after_an_outage_are_no_failure(ser
     assert closed.lease.end_reason is EndReason.GATEWAY_SHUTDOWN
     assert closed.leaf is not None and closed.leaf.billed_ms == 91_000
     assert await service.device_counts(service.clock.now) == [(service.phone.device_pub, 0, 1, 0)]
+
+
+@pytest.mark.parametrize("outage", [True, False])
+async def test_a_lease_its_host_dropped_during_a_gateway_outage_is_no_failure(service: Service,
+                                                                              outage: bool) -> None:
+    """R4: a host that comes back without a lease that was waiting for it since a gateway restart gave it up while
+    the gateway was away: the lease ends gateway_shutdown, not device_lost. A host that comes back without a lease
+    while the gateway ran lost it itself."""
+    live = await service.lease(5)
+    service.serve(live, T0 + 400 + 61_000)
+    if outage:
+        async with service.db.transaction() as tx:
+            for seq, receipt in live.receipts.items():
+                await tx.insert_receipt(live.lease_id, seq, receipt.model_dump_json())
+        service.leases._live.clear()  # noqa: SLF001 - a new process
+        service.clock.now = T0 + 70_000
+        await service.leases.recover(T0 + 65_000)
+        live = service.leases._live[live.lease_id]  # noqa: SLF001
+    else:
+        service.clock.now = T0 + 65_000
+        await service.leases.on_host_lost(host_of())
+        service.clock.now = T0 + 70_000
+    kept = await service.leases.on_hello(host_of(), Hello(miner_hotkey=HOTKEY, host_version="test", boot_ms=1))
+    assert kept == []
+    closed = await ended(live)
+    assert closed.lease.end_reason is (EndReason.GATEWAY_SHUTDOWN if outage else EndReason.DEVICE_LOST)
+    assert closed.leaf is not None and closed.leaf.billed_ms == 61_000
+    assert await service.device_counts(service.clock.now) == [(service.phone.device_pub, 0, 1, int(not outage))]
 
 
 # ---------------------------------------------------------------------------------------------- a wedged host

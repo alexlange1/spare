@@ -5,12 +5,13 @@ Hidden jobs are authoritative and real leases may only lower reliability (lead d
 ``r = min(r_hidden, r_real)`` with ``r_hidden = (hidden_passed + a) / (hidden_total + a + b)`` (the Beta prior
 ``a = 9, b = 1``) and ``r_real = (real_ok + a + b) / (real_total + a + b)``, which is 1 without real leases and below
 1 with every failed one. Successful real leases therefore never lift ``r`` above the hidden-job estimate, so renting
-one's own phone (a lease released at once costs about nothing) cannot drown failed hidden jobs; failing ordinary
-renters still costs reliability. ``real_total`` counts the leases on the phone in the window's GOOD periods (the
-available sets' ``leases``: every failure, and every other lease that billed at least one receipt interval) and
-``real_ok`` those that did not fail (``leases - failures``; the failures are ``provisioning_failed``, ``host_error``
-and ``device_lost``). Everything is keyed by ``device_id``, so a phone's record follows it across hotkeys. Usage pay
-needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
+one's own phone cannot drown failed hidden jobs; failing ordinary renters still costs reliability. A counted success
+does win back part of what failed real leases took (``r_real`` rises with ``real_ok``), so the gateway counts few of
+them: ``real_total`` is the available sets' ``leases`` over the window's GOOD periods, which hold every failure
+(``provisioning_failed``, ``host_error``, ``device_lost``) and, of the other leases, only those that billed at least
+one receipt interval and were allocated by filter, once per renter, phone and period (lead decision R4 E2);
+``real_ok`` is ``leases - failures``. Everything is keyed by ``device_id``, so a phone's record follows it across
+hotkeys. Usage pay needs ``r >= gate`` and at least ``min_passes_for_usage`` passed hidden jobs.
 """
 
 from __future__ import annotations

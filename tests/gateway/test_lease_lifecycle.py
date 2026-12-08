@@ -95,8 +95,9 @@ async def test_a_phone_is_not_rented_again_while_its_lease_ends_after_a_restart(
 
 
 async def test_a_phone_stays_reserved_until_its_dropped_lease_is_finalized(make_env: EnvFactory) -> None:
-    """ECO-8: the host comes back after a restart without lease A. A's DEVICE_LOST ending queues behind other
-    endings (the ledger lock); meanwhile the phone cannot be rented, so no lease can start before A's end."""
+    """ECO-8: the host comes back after a restart without lease A. A's ending (gateway_shutdown: the host gave it up
+    while the gateway was away) queues behind other endings (the ledger lock); meanwhile the phone cannot be rented,
+    so no lease can start before A's end."""
     env = await make_env(settings_kwargs={"timing": {"lease_reconnect_grace_s": 6.0}})
     host = await env.add_host(0, [phone(0)])
     await env.admitted(1)
@@ -116,7 +117,7 @@ async def test_a_phone_stays_reserved_until_its_dropped_lease_is_finalized(make_
         busy = await other.post("/v1/leases", json={"device_pub": device, "max_minutes": 1})
         assert busy.status_code == 409
     old: LeaseClosed = await until(lambda: closed_lease(env.client(key), a), within=5)
-    assert old.lease.end_reason is not None and old.lease.end_reason.value == "device_lost"
+    assert old.lease.end_reason is not None and old.lease.end_reason.value == "gateway_shutdown"
     new = await release(other, (await rent(other, device_pub=device))["lease_id"])
     assert old.leaf is not None and new.leaf is not None and find_overlaps([old.leaf, new.leaf]) == []
 

@@ -127,9 +127,11 @@ def test_successful_real_leases_never_lift_reliability() -> None:
 @given(st.integers(0, 50), st.integers(0, 50), st.integers(0, 200), st.integers(0, 200), st.integers(1, 10**6))
 def test_real_leases_never_lift_reliability_above_hidden_jobs(passed: int, failed: int, real_ok: int,
                                                               real_failed: int, extra_ok: int) -> None:
-    """J.1 property: successful real leases never lift r above the hidden-job estimate (so a phone without failed real
-    leases keeps exactly that estimate however many it adds), and a failed real lease never raises r. Successful ones
-    may only win back what failed ones took (r_real = (ok + a + b) / (total + a + b) rises with ok), never more."""
+    """J.1 property, as it holds: r <= r_hidden whatever the real leases; successful real leases never lift r above
+    the hidden-job estimate (a phone without failed real leases keeps exactly that estimate however many it adds); a
+    failed real lease never raises r. It does NOT hold that a success never raises r: with failed real leases
+    r_real = (ok + a + b) / (total + a + b) rises with ok, up to r_hidden. That is why the gateway counts a success
+    only once per renter, phone and period, and only by filter (R4 E2)."""
     hidden = jobs(1, [True] * passed + [False] * failed)
     r_hidden = reliability_for(device_id(1), reliability_by_device_id(hidden, ECON), ECON).r
 
@@ -138,7 +140,7 @@ def test_real_leases_never_lift_reliability_above_hidden_jobs(passed: int, faile
         return reliability_for(device_id(1), table, ECON).r
 
     assert r(real_ok, real_failed) <= r_hidden
-    assert r(real_ok + extra_ok, real_failed) <= r_hidden
+    assert r(real_ok, real_failed) <= r(real_ok + extra_ok, real_failed) <= r_hidden
     assert r(real_ok + extra_ok, 0) == r_hidden
     assert r(real_ok, real_failed + 1) <= r(real_ok, real_failed)
 

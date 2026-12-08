@@ -25,7 +25,7 @@ report only ``expired`` (at its expiry, within the clock tolerance), ``device_lo
 reason, and an early expiry, ends the lease ``host_error`` and counts as a host fault. Endings the gateway starts keep
 the gateway's reason. A gateway shutdown never costs a miner: once :meth:`LeaseService.begin_shutdown` ran (before the
 server closes any socket), leases still provisioning end ``gateway_shutdown``, and so do leases the gateway ends after
-a restart because their host did not come back.
+a restart because their host did not come back, or came back without them.
 
 A phone is never allocated while a lease on it is unfinished, whatever the registry says (after a restart a lease
 can be ending before its host is back), and a host that reconnects gets ``LeaseStop`` again for a lease that is
@@ -48,9 +48,11 @@ it, and never before the phone's previous lease ended), ``end_ms`` is when the g
 never land in a period that is already closed, also when the wall clock steps back.
 
 A lease that ends counts on its phone for the period it ends in (the available set's ``leases``) if it failed
-(``failures``: ``provisioning_failed``, ``host_error`` or ``device_lost``) or its leaf billed at least one receipt
-interval; a free lease released at once counts nowhere. Each accepted ``LeaseReady`` and receipt also proves the phone
-alive (the ``on_alive`` hook).
+(``failures``: ``provisioning_failed``, ``host_error`` or ``device_lost``). Any other lease counts only if its leaf
+billed at least one receipt interval, it was allocated by filter (the renter named no phone) and it is the first such
+lease of its renter on that phone in the period: a free lease released at once, a lease on a phone its renter chose
+(a validator's hidden job too) and a renter's repeated leases on one phone count nowhere, so nobody can rent a phone's
+failures away. Each accepted ``LeaseReady`` and receipt also proves the phone alive (the ``on_alive`` hook).
 
 Demand events (for the period headers) count requests by filter only: a renter counts as ``served`` for the
 phone's demand class once the lease is active, and as ``unmet`` when it asked for a model that owned phones on the
@@ -605,8 +607,9 @@ class LeaseService:
 
         Every open lease of the miner stays marked on its phone until it is finalized, so the phone cannot be rented
         twice. A lease the host still runs is kept, also one that is being ended (:meth:`after_welcome` repeats its
-        ``LeaseStop``, so its END receipt still arrives); the others end (``DEVICE_LOST``, or
-        ``PROVISIONING_FAILED`` before they started).
+        ``LeaseStop``, so its END receipt still arrives); the others end: ``PROVISIONING_FAILED`` before they started,
+        else ``DEVICE_LOST``, or ``GATEWAY_SHUTDOWN`` for a lease that was waiting for its host since a gateway outage
+        (the host gave it up while the gateway was away).
         """
         reported = {o.lease_id: o.device_pub for o in hello.open_leases}
         kept: list[str] = []
@@ -624,7 +627,7 @@ class LeaseService:
             elif rec.status == LeaseStatus.PROVISIONING.value:
                 self._spawn_end(live, EndReason.PROVISIONING_FAILED)
             else:
-                self._spawn_end(live, EndReason.DEVICE_LOST, live.lost_since_ms)
+                self._spawn_end(live, live.lost_reason, live.lost_since_ms)
         return kept
 
     async def after_welcome(self, conn: HostConnection, kept: list[str]) -> None:
@@ -894,7 +897,7 @@ class LeaseService:
                 billed = built.leaf.billed_ms if built is not None else 0
                 await tx.update_lease(rec.lease_id, status=status, ended_ms=end_ms, end_reason=reason.value,
                                       billed_ms=billed, cost_uusd=cost)
-                await self._count_end(tx, end_ms, rec.device_pub, reason, billed)
+                await self._count_end(tx, end_ms, rec, reason, billed)
             rec.status, rec.ended_ms, rec.end_reason = status, end_ms, reason.value
             rec.billed_ms, rec.cost_uusd = billed, cost
         LEASES_ENDED.inc(reason=reason.value)
@@ -947,7 +950,7 @@ class LeaseService:
                 await self._billing.settle(tx, rec.lease_id, 0)
                 await tx.update_lease(rec.lease_id, status=LeaseStatus.FAILED.value, ended_ms=now,
                                       end_reason=reason.value, billed_ms=0, cost_uusd=0)
-                await self._count_end(tx, now, rec.device_pub, reason, 0)
+                await self._count_end(tx, now, rec, reason, 0)
             rec.status, rec.ended_ms, rec.end_reason = LeaseStatus.FAILED.value, now, reason.value
             rec.billed_ms, rec.cost_uusd = 0, 0
         live.failure = why
@@ -959,13 +962,22 @@ class LeaseService:
         LEASES_ENDED.inc(reason=reason.value)
         log.info("lease failed", extra={"event": "lease_failed", "lease_id": rec.lease_id, "reason": why[:200]})
 
-    async def _count_end(self, tx: Tx, end_ms: int, device_pub: str, reason: EndReason, billed_ms: int) -> None:
-        """Count a lease that ended on its phone (the available set's ``leases``, and ``failures``): every failure,
-        and every other lease that billed at least one receipt interval. A free lease ended at once counts nowhere,
-        so renting one's own phone cannot dilute its failures."""
+    async def _count_end(self, tx: Tx, end_ms: int, rec: LeaseRecord, reason: EndReason, billed_ms: int) -> None:
+        """Count a lease that ended on its phone (the available set's ``leases``, and ``failures``), its row updated
+        in ``tx`` already. Every failure counts. Any other lease counts only if it billed at least one receipt
+        interval, was allocated by filter (its renter could not steer it to a phone) and is the first such lease of
+        its renter on the phone in the period, so renting one's own phone, however often, cannot dilute its failures."""
+        period = end_ms // self._period_ms
         failed = reason in FAILURE_REASONS
-        if failed or billed_ms >= self._interval_ms:
-            await tx.count_lease_end(end_ms // self._period_ms, device_pub, failed=failed)
+        if not failed:
+            if billed_ms < self._interval_ms or rec.alloc != AllocMode.FILTER.value:
+                return
+            if await tx.counted_lease(
+                    rec.device_pub, rec.renter_ref, rec.alloc, ended_from_ms=period * self._period_ms,
+                    ended_before_ms=(period + 1) * self._period_ms, min_billed_ms=self._interval_ms,
+                    failures=sorted(r.value for r in FAILURE_REASONS), other_than=rec.lease_id):
+                return
+        await tx.count_lease_end(period, rec.device_pub, failed=failed)
 
     # ------------------------------------------------------------------ timers
 
