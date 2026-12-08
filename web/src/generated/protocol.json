@@ -72,6 +72,7 @@
       "lease_not_active",
       "rate_limited",
       "device_lost",
+      "device_refused",
       "action_timeout",
       "invalid_request",
       "rail_disabled",
@@ -91,6 +92,7 @@
       "unchained",
       "bad_sig",
       "bad_leaf",
+      "bad_header",
       "file_unavailable"
     ],
     "Rail": [
@@ -108,6 +110,7 @@
     "lease_not_active": 409,
     "rate_limited": 429,
     "device_lost": 410,
+    "device_refused": 502,
     "action_timeout": 504,
     "invalid_request": 422,
     "rail_disabled": 400,
@@ -282,6 +285,187 @@
           "required": true,
           "constraints": {
             "maxLength": 500
+          }
+        }
+      ]
+    },
+    "GammaChallenge": {
+      "doc": "``POST /v1/rails/gamma/challenge``: sign ``challenge`` (UTF-8 bytes) with the hotkey to link.",
+      "fields": [
+        {
+          "name": "challenge",
+          "type": "string",
+          "required": true,
+          "description": "spare-link:v1:<account_id>:<nonce>:<expires_ms>"
+        },
+        {
+          "name": "expires_ms",
+          "type": "integer",
+          "required": true
+        }
+      ]
+    },
+    "GammaLinkRequest": {
+      "doc": "``POST /v1/rails/gamma/link``: the challenge signed by the hotkey to link.",
+      "fields": [
+        {
+          "name": "hotkey",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "challenge",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "maxLength": 200
+          }
+        },
+        {
+          "name": "signature",
+          "type": "string",
+          "required": true,
+          "description": "sr25519 signature over the challenge, hex",
+          "constraints": {
+            "pattern": "^[0-9a-f]{128}$"
+          }
+        }
+      ]
+    },
+    "GammaLink": {
+      "doc": "A hotkey linked to the account: its gamma spends at ``service_hotkey`` on ``netuid`` are credited.",
+      "fields": [
+        {
+          "name": "hotkey",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "linked_ms",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "service_hotkey",
+          "type": "string",
+          "required": true,
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "netuid",
+          "type": "integer",
+          "required": true
+        }
+      ]
+    },
+    "DeviceList": {
+      "doc": "Result of the MCP tool ``list_devices``.",
+      "fields": [
+        {
+          "name": "devices",
+          "type": "Offer[]",
+          "required": true
+        }
+      ]
+    },
+    "LeaseResult": {
+      "doc": "Result of the MCP tools ``rent_device`` and ``extend_lease``: the lease and a cost footer.",
+      "fields": [
+        {
+          "name": "lease",
+          "type": "Lease",
+          "required": true
+        },
+        {
+          "name": "footer",
+          "type": "string",
+          "required": true
+        }
+      ]
+    },
+    "TrustInfo": {
+      "doc": "What ``GET /v1/trust`` serves.",
+      "fields": [
+        {
+          "name": "gateway_key",
+          "type": "string",
+          "required": true,
+          "description": "the gateway signing key (signs ledger period headers)",
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "buyback_coldkey",
+          "type": "string | null",
+          "required": true,
+          "description": "the coldkey whose StakeBurn counts as card buyback",
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "owner_hotkey",
+          "type": "string",
+          "required": true,
+          "description": "the owner hotkey: btauth receiver of the hub and the relay",
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "owner_coldkey",
+          "type": "string | null",
+          "required": false,
+          "default": null,
+          "description": "the signer, when the gateway knows it",
+          "constraints": {
+            "minLength": 46,
+            "maxLength": 50,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]+$"
+          }
+        },
+        {
+          "name": "revision",
+          "type": "integer",
+          "required": true,
+          "constraints": {
+            "minimum": 0
+          }
+        },
+        {
+          "name": "message",
+          "type": "string",
+          "required": true,
+          "description": "spare-trust:gateway_key:<ss58>:buyback:<ss58>:<rev>"
+        },
+        {
+          "name": "signature",
+          "type": "string",
+          "required": true,
+          "description": "sr25519 signature of the owner coldkey over the message (UTF-8)",
+          "constraints": {
+            "pattern": "^[0-9a-f]{128}$"
           }
         }
       ]

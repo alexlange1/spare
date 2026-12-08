@@ -19,7 +19,7 @@ from typing import Any
 
 from pydantic import BaseModel, TypeAdapter
 
-from spare.protocol import common, leases, renter, status
+from spare.protocol import common, leases, renter, status, trust
 from spare.protocol.devices import Offer, ScreenInfo
 from spare.protocol.ledger import Rail
 
@@ -35,6 +35,12 @@ MODELS: tuple[type[BaseModel], ...] = (
     renter.ViewTicket,
     renter.LeaseClosed,
     renter.ErrorBody,
+    renter.GammaChallenge,
+    renter.GammaLinkRequest,
+    renter.GammaLink,
+    renter.DeviceList,
+    renter.LeaseResult,
+    trust.TrustInfo,
     leases.LeaseCreate,
     leases.LeaseExtend,
     leases.Lease,

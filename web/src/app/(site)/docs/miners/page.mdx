@@ -46,6 +46,7 @@ The host reads its settings from environment variables with the `SPARE_` prefix 
 
 ```bash
 SPARE_NETWORK=test
+SPARE_PROFILE=testnet
 SPARE_NETUID=<netuid>
 SPARE_GATEWAY_URL=https://<gateway>
 SPARE_MINER__KEY__WALLET=<wallet name>
@@ -59,9 +60,16 @@ spare-miner
 
 Register the hotkey on the subnet first. The host only needs the hotkey to run; keep the coldkey elsewhere.
 
+`SPARE_PROFILE=testnet` sets the testnet timing: 10-minute ledger periods and an attestation period every 1800
+blocks (about 6 hours). It is the default on testnet; mainnet (`SPARE_NETWORK=finney`) runs the `prod` profile.
+
+The host finds validators on the metagraph by their permit and served axon. To add validators it cannot find
+there, list their probe links: `SPARE_MINER__VALIDATORS='{"<validator hotkey>": "wss://<validator>"}'` (or
+`--validator <hotkey>=<url>` on the command line). `SPARE_MINER__DISCOVER_VALIDATORS=false` dials only those.
+
 When it starts, the host enrolls every phone, announces it to the gateway and to each validator, and then,
-every attestation period (about a day), asks each phone for a fresh proof bound to the current chain block
-and commits its device set on chain as `sd1|<period>|<count>|<root>`.
+every attestation period (about a day on mainnet), asks each phone for a fresh proof bound to the current chain
+block and commits its device set on chain as `sd1|<period>|<count>|<root>`.
 
 ## How you are paid
 

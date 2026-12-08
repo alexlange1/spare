@@ -15,6 +15,7 @@ computes the same weights as every other honest validator from the same public i
 
 ```bash
 SPARE_NETWORK=test
+SPARE_PROFILE=testnet
 SPARE_NETUID=<netuid>
 SPARE_GATEWAY_URL=https://<gateway>
 SPARE_VALIDATOR__KEY__WALLET=<wallet name>
@@ -26,8 +27,16 @@ SPARE_VALIDATOR__RENTER_API_KEY_FILE=/path/to/renter-key
 spare-validator
 ```
 
+`SPARE_PROFILE=testnet` sets the testnet timing (10-minute ledger periods, attestation every 1800 blocks, weights
+every 360 blocks) and is the default on testnet; mainnet (`SPARE_NETWORK=finney`) runs the `prod` profile. Phone
+proofs are checked against Google's roots and Google's revocation list; the defaults `SPARE_TRUST_ANCHORS=google`
+and `SPARE_STATUS_LIST=https://android.googleapis.com/attestation/status` are the only values allowed on testnet and
+mainnet.
+
 Miner hosts dial in to your probe link at `WS /v1/probe`, so the validator needs one reachable HTTPS address.
-The renter key pays for hidden test jobs; give it a small balance on the gateway.
+Hidden test jobs open their check page under the same address, `<SPARE_VALIDATOR__PUBLIC_URL>/c`
+(`SPARE_VALIDATOR__CHALLENGE_BASE_URL` sets another one). The renter key pays for hidden test jobs; give it a small
+balance on the gateway.
 
 ## What it checks
 
@@ -39,9 +48,9 @@ The renter key pays for hidden test jobs; give it a small balance on the gateway
   the gateway relay answers, the probe is unknown and does not count against the miner.
 - **Service.** Hidden test rentals that look exactly like paid work, checked field by field against the
   lease the gateway reports.
-- **Ledger.** Every hourly period has a signed header chained to the one before. A period counts only if its
-  hash is committed on chain before the deadline; two hashes for one period are gateway fraud. Receipts on
-  sampled leaves are verified against the phones' keys.
+- **Ledger.** Every period (an hour on mainnet, 10 minutes on testnet) has a signed header chained to the one
+  before. A period counts only if its hash is committed on chain before the deadline; two hashes for one period
+  are gateway fraud. Receipts on sampled leaves are verified against the phones' keys.
 - **Buybacks.** Card revenue is bought back and burned from the published buyback coldkey, and TAO payments
   burn as they are spent. Usage rewards never exceed the verified burn.
 

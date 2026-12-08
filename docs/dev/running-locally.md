@@ -11,6 +11,22 @@ Everything runs on one Mac (or Linux box) with the repo's `.venv`. There are thr
 Only public dev keys are used (`//Alice`, `//Spare/...` URIs, refused by `spare.chain.keys` outside mock and local
 networks). Nothing touches `~/.bittensor`, finney or testnet.
 
+## Profiles and networks
+
+`SPARE_PROFILE` picks the timing (`spare.config.PROFILES`); without it every process runs its network's default:
+
+| Network (`SPARE_NETWORK`) | Default profile | Allowed profiles |
+|---|---|---|
+| `mock` (fake chain), `local` (localnet) | `demo` | `test`, `demo`, `testnet`, `prod` |
+| `test` (Bittensor testnet) | `testnet` | `testnet`, `prod` |
+| `finney` | `prod` | `prod` |
+
+The `testnet` profile uses 10-minute ledger periods (60 s grace, 240 s commit deadline), 1800-block attestation
+periods, 30 s receipts, probes every 300 s and hidden jobs hourly: testnet allows 3100 bytes of commitments per
+hotkey per tempo, so the demo profile's commitment every 60 s would overflow it. Settings refuse every other
+combination at startup, and dev features (fake rail, sim trust anchors and `SPARE_SIM_ROOT_SPKI_SHA256`,
+`SPARE_STATUS_LIST=none`, dev key URIs, simulated phones) are refused off mock and local.
+
 ## The demo network
 
 `scripts/devnet.py` defines it once for the scripts and the integration test:
@@ -37,10 +53,11 @@ is the keeper of the cloned phone at the gateway and at every validator.
   permits) and the three miners, then writes the run directory. Idempotent; usually run by `local_stack.py`.
 * `scripts/local_stack.py`: starts the fake chain (mock) or checks the localnet, runs the bootstrap, then starts
   the gateway, both validators and the three miners as separate processes, waits for each `/healthz`, and supervises
-  them. Ctrl-C (or SIGTERM) stops them in reverse order; children run in their own sessions so only the supervisor
-  sees the terminal's Ctrl-C. Options: `--profile test|demo`, `--network mock|local`, `--duration S`,
-  `--kill-gateway-after S [--outage S]` (SIGKILL the gateway, restart it later), `--reset` (localnet: wipe the
-  run dir's process state), `--skip-bootstrap` (localnet only), `--no-gamma`, `--run-dir`.
+  them. Each process is configured only by its env file (no CLI flags). Ctrl-C (or SIGTERM) stops them in reverse
+  order; children run in their own sessions so only the supervisor sees the terminal's Ctrl-C. Options:
+  `--profile test|demo`, `--network mock|local`, `--duration S`, `--kill-gateway-after S [--outage S]` (SIGKILL the
+  gateway, restart it later), `--reset` (localnet: wipe the run dir's process state), `--skip-bootstrap` (localnet
+  only), `--no-gamma`, `--run-dir`.
 * `scripts/demo_renter.py`: an example renter. REST: account, fake top-up, offers, rent, screenshots, open a page,
   tap, type, hold, release, print the `LeaseClosed` bill. `--mcp`: the same through `/mcp` with the official
   `mcp` client (streamable HTTP, bearer API key). Options: `--model pixel-9`, `--minutes`, `--hold S`,
@@ -63,16 +80,28 @@ Default `.spare-data/run` (ignored by git). Everything a run produces lives ther
 ```
 .spare-data/run/
   identities.json        public SS58 facts: netuid, owner, gateway key, buyback coldkey, validators, miners, uids
-  trust.json             the owner coldkey's signed trust message (passed to the gateway with --trust-file)
-  simca/                 the shared simulation CA (validators and the gateway pin its root; copied into each miner)
+  trust.json             the owner coldkey's signed trust message (SPARE_GATEWAY__TRUST_FILE in gateway.env)
+  simca/                 the shared simulation CA (its root is SPARE_SIM_ROOT_SPKI_SHA256; copied into each miner)
   env/<process>.env      one settings file per process (SPARE_* variables, no private key material)
   data/<component>-<instance>/   SQLite databases (WAL), sim phone keys, the dev renter pepper
   logs/<process>.log     JSON lines per process (component, instance, event, ...)
   screenshots/           JPEGs saved by the demo renter
 ```
 
-To start a process by hand with its settings: `set -a; source .spare-data/run/env/gateway.env; set +a` and then e.g.
-`.venv/bin/spare-gateway --sim-ca-dir .spare-data/run/simca --trust-file .spare-data/run/trust.json`.
+What the env files carry besides network, chain, netuid, profile, identities and timing:
+
+| Variable | Process | Value |
+|---|---|---|
+| `SPARE_TRUST_ANCHORS`, `SPARE_STATUS_LIST` | all | `sim`, `none` (dev only; used by the gateway's admission and the validators) |
+| `SPARE_SIM_ROOT_SPKI_SHA256` | all | the shared sim CA's root pin (dev only) |
+| `SPARE_GATEWAY__TRUST_FILE` | gateway | absolute path of `trust.json` |
+| `SPARE_GATEWAY__ALLOWED_ORIGINS` | gateway | `["http://localhost:3400","http://127.0.0.1:3400"]`: the website's console (`npm run dev` in `web/`) may open the live-stream WebSocket; the gateway's own origin is always allowed |
+| `SPARE_MINER__VALIDATORS` | miners | `{"<validator hotkey>": "ws://127.0.0.1:<port>"}` for both validators (static probe links) |
+
+To start a process by hand with its settings: `set -a; source .spare-data/run/env/gateway.env; set +a` and then
+`.venv/bin/spare-gateway` (likewise `spare-validator` and `spare-miner`). The CLI flags still override the env:
+`--sim-ca-dir`/`--sim-root-spki` and `--trust-file` on the gateway, `--sim-ca-dir`/`--sim-root-spki` on a validator,
+`--validator HOTKEY=URL` (added to `SPARE_MINER__VALIDATORS`) and `--no-discover` on a miner.
 
 ## Fake-chain demo
 
@@ -88,10 +117,9 @@ curl -s localhost:8721/v1/status | python -m json.tool                       # v
 `--kill-gateway-after 45 --outage 5` SIGKILLs the gateway after 45 s and restarts it 5 s later; validators then
 report the periods whose commit deadline passed during the outage as `late_commit` (or `missing_commit`).
 
-The test profile runs with timing overrides written into the env files (`scripts/devnet.py: TEST_TIMING`):
-ledger grace 0.5 s, end-receipt timeout 0.5 s, commit deadline 1.4 s, attestation period 200 blocks of 0.1 s, probes
-every 2 s with a 1.5 s timeout. The stock test profile's commit deadline (0.5 s) is shorter than its grace (1 s), so
-every period would be `late_commit`.
+The test profile (2 s periods, 0.5 s grace and end-receipt timeout, 1.4 s commit deadline) runs with a few timing
+overrides written into the env files (`scripts/devnet.py: TEST_TIMING`): attestation periods of 200 blocks of 0.1 s
+(20 s instead of 4 s, so bundles do not churn while the processes start) and probes every 2 s with a 1.5 s timeout.
 
 ## Localnet demo
 
@@ -106,18 +134,22 @@ What to expect (demo profile: 60 s ledger periods, 8 s grace, 20 s commit deadli
 of 0.25 s blocks, buybacks every 5 periods, weights every 120 blocks, TAO/USD fed at $2 so that a few cents of
 revenue already reach the chain's 0.002 TAO minimum stake):
 
-* On a fresh container no phone is admitted until block 1200 (about 5 minutes after the container started):
-  attestation period 0 is anchored at the genesis block, which has no timestamp, so its bundles fail
-  (`bad_chain`). Miners re-attest for period 1 automatically and the phones are admitted then.
-* The miners get both validators as static probe links (`--validator HOTKEY=ws://127.0.0.1:PORT`): subtensor refuses
-  loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
+* Phones are admitted from the start, also on a fresh container: attestation period 0 anchors at block 1
+  (`spare.protocol.attest.anchor_block`), because the genesis block has no timestamp to check `K_ser` against.
+  (Before contract v1.2 period 0 anchored at block 0, its bundles failed with `bad_chain` and the phones were only
+  admitted from block 1200 on; the run below shows that.)
+* The miners get both validators as static probe links (`SPARE_MINER__VALIDATORS` in their env files): subtensor
+  refuses loopback axons (`InvalidIpAddress`), so metagraph discovery finds no validator on a localnet.
 * Periods before the gateway's first period are reported `unchained` by the validators (there is no file for them).
+* Hidden jobs open the check page under `<validator public_url>/c` (`ValidatorConfig.challenge_base_url` unset);
+  simulated phones render it offline.
 
 ### Observed on subtensor-localnet:v498 (8 Dec 2026, demo profile, ~12 minutes)
 
 Fresh container, `local_stack --network local --profile demo --reset`, three demo-renter runs (REST and MCP,
 20 to 30 s holds). Everything below was read back from the chain (`ws://127.0.0.1:9944`) and from the validators'
-`/v1/status`:
+`/v1/status`. This run predates contract v1.2 (period 0 still anchored at the genesis block, CLI flags instead of
+the env variables above):
 
 | Check | Result |
 |---|---|

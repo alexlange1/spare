@@ -118,8 +118,10 @@ A release (non-testOnly) device owner goes only with a factory reset.
   and bills up to the last receipt.
 - **ADB safety.** `no_debugging_features` is never set, on user 0 or on renter users. The DO clears it and
   re-asserts `ADB_ENABLED=1` on every boot and every `policy_apply`.
-- **`hello` extras.** Besides the contract fields it reports `protocol`, `headless_system_user` and
-  `multi_user`. `os_patch_level` is an integer `YYYYMM`.
+- **`hello` extras.** Besides the contract fields it reports `protocol`. `headless_system_user` and `multi_user`
+  are required since contract v1.2: the host's `AgentClient.hello` refuses a hello without them and the host
+  refuses to enroll a phone in headless system user mode or without multi-user support. `os_patch_level` is an
+  integer `YYYYMM`.
 
 ## To verify on hardware (research brief 03 section 10)
 
