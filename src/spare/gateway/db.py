@@ -26,7 +26,7 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -171,6 +171,7 @@ CREATE TABLE IF NOT EXISTS buyback_runs (
 CREATE TABLE IF NOT EXISTS buyback_burns (
     run_last_period INTEGER NOT NULL,
     hotkey TEXT NOT NULL,
+    first_period INTEGER NOT NULL,
     amount_uusd INTEGER NOT NULL,
     amount_rao INTEGER NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('queued', 'pending', 'done', 'failed')),
@@ -186,7 +187,8 @@ CREATE INDEX IF NOT EXISTS buyback_burns_status ON buyback_burns(status);
 CREATE INDEX IF NOT EXISTS buyback_burns_period ON buyback_burns(period);
 CREATE TABLE IF NOT EXISTS buyback_owed (
     hotkey TEXT PRIMARY KEY,
-    amount_uusd INTEGER NOT NULL
+    amount_uusd INTEGER NOT NULL,
+    since_period INTEGER
 );
 CREATE TABLE IF NOT EXISTS card_refunds (
     payment_intent TEXT PRIMARY KEY,
@@ -250,6 +252,19 @@ DROP INDEX IF EXISTS balance_entries_account;
 INSERT INTO balance_entries SELECT * FROM balance_entries_v2;
 DROP TABLE balance_entries_v2;
 UPDATE meta SET value = '3' WHERE key = 'schema_version';
+COMMIT;
+"""  # noqa: S608
+
+
+# Schema 3 -> 4: a burn records the periods it covers (buyback_burns.first_period up to its run's last period) and
+# what a miner is owed the oldest period it holds revenue of (buyback_owed.since_period); headers list the range of
+# every burn, so a ledger of schema 3 cannot be continued (its tables are empty without a closed period).
+_MIGRATE_3_TO_4 = """
+BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS buyback_burns;
+DROP TABLE IF EXISTS buyback_owed;
+""" + SCHEMA + """
+UPDATE meta SET value = '4' WHERE key = 'schema_version';
 COMMIT;
 """  # noqa: S608
 
@@ -328,7 +343,7 @@ class Database:
                 row = await cur.fetchone()
             if row is None:
                 await conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
-            elif row[0] in ("1", "2"):
+            elif row[0] in ("1", "2", "3"):
                 await _migrate(conn, int(row[0]))
             elif int(row[0]) != SCHEMA_VERSION:
                 raise DatabaseError(f"database schema {row[0]} is not {SCHEMA_VERSION}")
@@ -570,8 +585,9 @@ class Tx:
 
 
 async def _migrate(conn: aiosqlite.Connection, version: int) -> None:
-    """Migrate a schema 1 or 2 database. Their period headers cannot be chained to (schema 1 headers have no up_ms,
-    schema 2 headers the old gamma and buyback fields), so only a database without a closed period moves on."""
+    """Migrate a schema 1, 2 or 3 database. Their period headers cannot be chained to (schema 1 headers have no up_ms,
+    schema 2 headers the old gamma and buyback fields, schema 3 headers list burns without the periods they cover), so
+    only a database without a closed period moves on."""
     async with conn.execute("SELECT COUNT(*) FROM period_headers") as cur:
         row = await cur.fetchone()
     if row is not None and row[0]:
@@ -580,7 +596,9 @@ async def _migrate(conn: aiosqlite.Connection, version: int) -> None:
                             "(scripts.local_stack --reset)")
     if version == 1:
         await conn.executescript(_MIGRATE_1_TO_2)
-    await conn.executescript(_MIGRATE_2_TO_3)
+    if version <= 2:
+        await conn.executescript(_MIGRATE_2_TO_3)
+    await conn.executescript(_MIGRATE_3_TO_4)
     log.info("gateway database migrated to schema %d", SCHEMA_VERSION, extra={"event": "db_migrated"})
 
 

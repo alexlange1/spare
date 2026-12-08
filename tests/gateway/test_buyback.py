@@ -58,10 +58,11 @@ async def test_buyback_burns_fake_revenue_on_dev_networks(make_env: EnvFactory) 
     assert event.hotkey == miner and (event.block, event.extrinsic_index) == (burn["block"], burn["extrinsic_index"])
     assert burn["hotkey"] == miner and burn["amount_uusd"] == int(Fraction(4, 5) * leaf["amount_uusd"])  # beta(fake)
     assert event.amount_rao == burn["amount_uusd"] * RAO_PER_TAO // 1_000 == burn["amount_rao"]
-    # The burn is listed, with the miner it was made for, in the header of the period it was recorded in.
+    # The burn is listed, with the miner and the periods it is for, in the header of the period it was recorded in.
     pf = await until(lambda: _period(client, burn["period"]), within=8)
-    assert [(b.block, b.extrinsic_index, b.hotkey, b.amount_rao) for b in pf.header.buybacks] == [
-        (event.block, event.extrinsic_index, miner, event.amount_rao)]
+    assert [(b.block, b.extrinsic_index, b.hotkey, b.amount_rao, b.first_period, b.last_period)
+            for b in pf.header.buybacks] == [(event.block, event.extrinsic_index, miner, event.amount_rao,
+                                              leaf["period"], burn["run_last_period"])]
 
 
 async def _period(client: Any, period: int) -> PeriodFile | None:
@@ -161,18 +162,43 @@ async def test_one_burn_per_miner_for_gross_revenue(rig: Rig) -> None:
     assert burns == {rig.miners[0].hotkey_ss58: 8_000_000 * 2, rig.miners[1].hotkey_ss58: 4_000_000 * 2}
     rows = await rig.rows()
     assert [(r["hotkey"], r["status"]) for r in rows] == sorted((m.hotkey_ss58, "done") for m in rig.miners[:2])
+    assert {r["hotkey"]: (r["first_period"], r["run_last_period"]) for r in rows} == {
+        rig.miners[0].hotkey_ss58: (FIRST, last), rig.miners[1].hotkey_ss58: (FIRST, last)}
     async with rig.db.read() as tx:
-        owed = {r[0]: r[1] for r in await tx.all("SELECT hotkey, amount_uusd FROM buyback_owed")}
+        owed = {r[0]: (r[1], r[2]) for r in await tx.all("SELECT hotkey, amount_uusd, since_period FROM buyback_owed")}
         assert await tx.get_meta(META_LAST_PERIOD) == str(last)
-    assert owed[rig.miners[2].hotkey_ss58] == tiny * 4 // 5 and owed[rig.miners[0].hotkey_ss58] == 0
+    assert owed[rig.miners[2].hotkey_ss58] == (tiny * 4 // 5, FIRST) and owed[rig.miners[0].hotkey_ss58] == (0, None)
 
-    # the next run adds the carried amount: now above the minimum
+    # the next run adds the carried amount: now above the minimum, and the burn covers the carried period too
     nxt = await rig.close([rig.leaf(5, 2, tiny)])
     nxt = await rig.close([])
     await service.plan(nxt)
     await service.step()
     assert {e.hotkey: e.amount_rao for e in (await rig.burns())[2:]} == {
         rig.miners[2].hotkey_ss58: 2 * (tiny * 4 // 5) * 2}
+    assert [(r["hotkey"], r["first_period"], r["run_last_period"]) for r in await rig.rows()
+            if r["run_last_period"] == nxt] == [(rig.miners[2].hotkey_ss58, FIRST, nxt)]
+
+
+async def test_carried_revenue_is_burned_before_it_leaves_the_card_window(rig: Rig) -> None:
+    """ECO2-3 (lead decision N.5): revenue below the chain's minimum burn is carried to later runs, but only while the
+    next run's burn still counts in a window that pays it (the test profile pays a card leaf of period p in the windows
+    ending at p + 4 .. p + 8, and a run's burn counts from the period after the run). Before it would leave the card
+    window it is burned at the minimum, covering every period it came from."""
+    tiny = MIN_BURN_RAO // 2 // 4  # β x tiny uusd is worth a fifth of the minimum stake at $500 per TAO
+    service = rig.service()
+    await rig.close([rig.leaf(1, 0, tiny)])
+    for run_last in (FIRST + 1, FIRST + 3, FIRST + 5, FIRST + 7):  # a run every 2 periods
+        while rig.next_period <= run_last:
+            await rig.close([])
+        await service.plan(run_last)
+        await service.step()
+        assert bool(await rig.burns()) == (run_last == FIRST + 7), run_last  # the next run's burn would count at 1010
+    [row] = await rig.rows()
+    assert (row["hotkey"], row["first_period"], row["run_last_period"]) == (rig.miners[0].hotkey_ss58, FIRST,
+                                                                            FIRST + 7)
+    assert (row["amount_uusd"], row["amount_rao"]) == (tiny * 4 // 5, MIN_BURN_RAO)  # the minimum, for what it owed
+    assert [e.amount_rao for e in await rig.burns()] == [MIN_BURN_RAO]
 
 
 async def test_no_price_means_no_run(rig: Rig) -> None:
@@ -354,6 +380,7 @@ class RefusingChain(LossyChain):
 
 
 async def test_a_refused_burn_is_owed_again(rig: Rig) -> None:
+    """A refused burn's amount is owed again with the periods it covered, so the next burn covers them too."""
     last = await rig.close([rig.leaf(1, 0, 10_000_000)])
     last = await rig.close([])
     service = rig.service(RefusingChain(rig.chain))
@@ -361,10 +388,12 @@ async def test_a_refused_burn_is_owed_again(rig: Rig) -> None:
     await service.step()
     assert [r["status"] for r in await rig.rows()] == ["failed"]
     async with rig.db.read() as tx:
-        assert await tx.scalar("SELECT amount_uusd FROM buyback_owed WHERE hotkey=?",
-                               (rig.miners[0].hotkey_ss58,)) == 8_000_000
+        assert tuple(await tx.one("SELECT amount_uusd, since_period FROM buyback_owed WHERE hotkey=?",
+                                  (rig.miners[0].hotkey_ss58,))) == (8_000_000, FIRST)
     nxt = await rig.close([])
     nxt = await rig.close([])
     await service.plan(nxt)
     await service.step()
     assert [(e.hotkey, e.amount_rao) for e in await rig.burns()] == [(rig.miners[0].hotkey_ss58, 16_000_000)]
+    assert [(r["status"], r["first_period"], r["run_last_period"]) for r in await rig.rows()] == [
+        ("failed", FIRST, last), ("done", FIRST, nxt)]

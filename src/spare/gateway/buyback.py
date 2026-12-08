@@ -2,12 +2,15 @@
 
 Every ``buyback_interval_periods`` closed periods a run turns each miner's GROSS positive card lease revenue (plus
 the fake rail's on dev networks) in those periods into ``β_rail x revenue`` micro-USD owed to that miner's hotkey,
-on top of what it was owed before. Refunds never lower a burn: they come out of the owner's margin. A miner whose
-owed amount reaches the chain's minimum stake at the run's TAO/USD price (``chain.tao_usd_uusd``; no price means
-skip and retry at the next close, revenue keeps accumulating) gets one ``StakeBurn`` signed by the buyback coldkey
-with ``hotkey_ss58`` = its hotkey, so validators can attribute every burn to the miner it was made for; smaller
-amounts carry over to the next run. A located burn is listed, with its hotkey, in the header of the period it was
-recorded in.
+on top of what it was owed before, and remembers the oldest period that revenue came from (``since_period``). Refunds
+never lower a burn: they come out of the owner's margin. A miner whose owed amount reaches the chain's minimum stake
+at the run's TAO/USD price (``chain.tao_usd_uusd``; no price means skip and retry at the next close, revenue keeps
+accumulating) gets one ``StakeBurn`` signed by the buyback coldkey with ``hotkey_ss58`` = its hotkey, covering the
+periods from its ``since_period`` to the run's last period, so validators can attribute every burn to the miner and the
+card leaves it was made for (lead decision N.5). Smaller amounts carry over to the next run, unless the oldest revenue
+they hold would leave the validators' card window (the scoring window shifted back by
+:func:`~spare.protocol.ledger.card_usage_delay`) before the next run's burn counts: then the minimum is burned now. A
+located burn is listed, with its hotkey and its periods, in the header of the period it was recorded in.
 
 Burns are sent one at a time by a supervised loop (:meth:`BuybackService.run`), never from the ledger's close hook.
 Nothing burns twice: before it is submitted, a burn is persisted as ``pending`` with the head block and the buyback
@@ -37,7 +40,7 @@ from ..chain.adapter import BuybackEvent, ChainAdapter, ChainError, ChainUnavail
 from ..config import Settings
 from ..obs import METRICS
 from ..protocol.common import RAO_PER_TAO
-from ..protocol.ledger import LeafKind, PeriodFile, Rail
+from ..protocol.ledger import LeafKind, PeriodFile, Rail, card_usage_delay
 from .db import Database, Tx
 from .keys import GatewayKeys
 from .util import Clock
@@ -65,7 +68,10 @@ class BuybackService:
         self._clock = clock
         self._first_period = first_period
         self._interval_s = interval_s
-        self._every = settings.timing.buyback_interval_periods
+        timing = settings.timing
+        self._every = timing.buyback_interval_periods
+        # a card leaf of period p is scored up to the window whose card periods end at p, i.e. last = p + this
+        self._scored_until = card_usage_delay(self._every, timing.settlement_periods) + timing.window_periods - 1
         self._searched: dict[tuple[int, str], int] = {}  # pending burn -> last block searched for its event
         self._period_ms = settings.timing.ledger_period_ms
         rails = [Rail.CARD] + ([Rail.FAKE] if settings.is_dev_network else [])
@@ -107,36 +113,54 @@ class BuybackService:
         await self._queue(last + 1, closed_period, price)
 
     async def _queue(self, first: int, last: int, price: int) -> None:
-        """One transaction: the revenue of ``[first, last]`` moves into queued burns and carried amounts."""
+        """One transaction: the revenue of ``[first, last]`` moves into queued burns, each covering its miner's periods
+        from the oldest one it was owed for up to ``last``, and carried amounts."""
         async with self._db.transaction() as tx:
             owed = await self._owed(tx, first, last)
             await tx.execute("INSERT INTO buyback_runs(last_period, first_period, tao_usd_uusd, created_ms) "
                              "VALUES(?, ?, ?, ?)", (last, first, price, self._clock()))
             queued = 0
-            for hotkey, amount_uusd in sorted(owed.items()):
+            for hotkey, (amount_uusd, since) in sorted(owed.items()):
                 amount_rao = amount_uusd * RAO_PER_TAO // price
-                if amount_rao >= MIN_BURN_RAO:
-                    queued += 1
-                    await tx.execute(
-                        "INSERT INTO buyback_burns(run_last_period, hotkey, amount_uusd, amount_rao, status, "
-                        "updated_ms) VALUES(?, ?, ?, ?, 'queued', ?)",
-                        (last, hotkey, amount_uusd, amount_rao, self._clock()))
-                await _set_owed(tx, hotkey, 0 if amount_rao >= MIN_BURN_RAO else amount_uusd)
+                if amount_rao < MIN_BURN_RAO and not self._expires(since, last):
+                    await _set_owed(tx, hotkey, amount_uusd, since)
+                    continue
+                queued += 1
+                await tx.execute(
+                    "INSERT INTO buyback_burns(run_last_period, hotkey, first_period, amount_uusd, amount_rao, status, "
+                    "updated_ms) VALUES(?, ?, ?, ?, ?, 'queued', ?)",
+                    (last, hotkey, since, amount_uusd, max(amount_rao, MIN_BURN_RAO), self._clock()))
+                await _set_owed(tx, hotkey, 0)
             await tx.set_meta(META_LAST_PERIOD, str(last))
         log.info("buyback run planned", extra={"event": "buyback_planned", "period": last, "count": queued})
 
-    async def _owed(self, tx: Tx, first: int, last: int) -> dict[str, int]:
-        """Per miner hotkey: what it was owed before plus β x its gross lease revenue in ``[first, last]``."""
+    def _expires(self, since: int, last: int) -> bool:
+        """Whether revenue of period ``since``, carried past the run ending at ``last``, would leave the card window
+        before the next run's burn counts (it is listed in the header of the period after that run)."""
+        return since + self._scored_until < last + self._every + 1
+
+    async def _owed(self, tx: Tx, first: int, last: int) -> dict[str, tuple[int, int]]:
+        """Per miner hotkey: what it was owed before plus β x its gross lease revenue in ``[first, last]``, and the
+        oldest period that holds revenue of it."""
         revenue: dict[str, Fraction] = defaultdict(Fraction)
-        for row in await tx.all("SELECT file_json FROM period_headers WHERE period BETWEEN ? AND ?", (first, last)):
-            for leaf in PeriodFile.model_validate_json(row[0]).leaves:
+        since: dict[str, int] = {}
+        for row in await tx.all("SELECT period, file_json FROM period_headers WHERE period BETWEEN ? AND ? "
+                                "ORDER BY period", (first, last)):
+            for leaf in PeriodFile.model_validate_json(row[1]).leaves:
                 beta = self._betas.get(leaf.rail.value)
                 if beta is not None and leaf.kind is LeafKind.LEASE and leaf.amount_uusd > 0:
                     revenue[leaf.miner_hotkey] += beta * leaf.amount_uusd
-        owed = {str(r[0]): int(r[1]) for r in await tx.all("SELECT hotkey, amount_uusd FROM buyback_owed")}
-        for hotkey, amount in revenue.items():
-            owed[hotkey] = owed.get(hotkey, 0) + int(amount)
-        return {hotkey: amount for hotkey, amount in owed.items() if amount > 0}
+                    since.setdefault(leaf.miner_hotkey, int(row[0]))
+        carried = {str(r[0]): (int(r[1]), r[2])
+                   for r in await tx.all("SELECT hotkey, amount_uusd, since_period FROM buyback_owed")}
+        owed: dict[str, tuple[int, int]] = {}
+        for hotkey in sorted(set(revenue) | set(carried)):
+            before, before_since = carried.get(hotkey, (0, None))
+            amount = before + int(revenue.get(hotkey, 0))
+            if amount > 0:
+                oldest = [p for p in (before_since if before > 0 else None, since.get(hotkey)) if p is not None]
+                owed[hotkey] = (amount, min(oldest, default=first))
+        return owed
 
     # ------------------------------------------------------------------ burns
 
@@ -295,6 +319,18 @@ class BuybackService:
             await _set_owed(tx, burn["hotkey"], int(owed) + burn["amount_uusd"])
 
 
-async def _set_owed(tx: Tx, hotkey: str, amount_uusd: int) -> None:
-    await tx.execute("INSERT INTO buyback_owed(hotkey, amount_uusd) VALUES(?, ?) ON CONFLICT(hotkey) DO UPDATE SET "
-                     "amount_uusd=excluded.amount_uusd", (hotkey, amount_uusd))
+async def _set_owed(tx: Tx, hotkey: str, amount_uusd: int, since_period: int | None = None) -> None:
+    """Record what ``hotkey`` is owed and the oldest period whose revenue that holds. Without ``since_period`` (an
+    amount owed again after a refused burn) that is the oldest of the period it was owed since and the first periods of
+    its refused burns after its last burn that was not refused."""
+    if amount_uusd <= 0:
+        since_period = None
+    elif since_period is None:
+        since_period = await tx.scalar(
+            "SELECT MIN(p) FROM (SELECT since_period AS p FROM buyback_owed WHERE hotkey=? AND amount_uusd > 0 "
+            "UNION ALL SELECT first_period FROM buyback_burns WHERE hotkey=? AND status='failed' AND run_last_period > "
+            "COALESCE((SELECT MAX(run_last_period) FROM buyback_burns WHERE hotkey=? AND status != 'failed'), -1))",
+            (hotkey, hotkey, hotkey))
+    await tx.execute("INSERT INTO buyback_owed(hotkey, amount_uusd, since_period) VALUES(?, ?, ?) ON CONFLICT(hotkey) "
+                     "DO UPDATE SET amount_uusd=excluded.amount_uusd, since_period=excluded.since_period",
+                     (hotkey, amount_uusd, since_period))

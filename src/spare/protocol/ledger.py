@@ -20,7 +20,9 @@ Encoding rules (validators must reproduce roots byte for byte):
 * Every period gets a header, also when it has no leaves (root of the empty tree = SHA256("")).
 * ``revenue_uusd[rail]`` equals the sum of that period's leaf amounts on that rail (net of adjustments);
   validators report a mismatch as BAD_HEADER.
-* Every buyback burns for one miner: :class:`BuybackRef` names the miner hotkey of its ``AddStakeBurn``.
+* Every buyback burns for one miner: :class:`BuybackRef` names the miner hotkey of its ``AddStakeBurn`` and the
+  periods whose card revenue it burns. Card usage counts :func:`card_usage_delay` periods after the scoring window, so
+  every card leaf is scored only once the burn that covers it is listed.
 * Gamma: ``gamma_spent_cum_uusd`` is what the renter hotkeys linked to the gateway have spent at its service hotkey
   so far (read at the finalized ``gamma_block``, 10^3 gamma units per uusd, rounded down), and
   ``gamma_revenue_cum_uusd`` the net gamma revenue of every period up to this one (the previous header's value plus
@@ -144,13 +146,39 @@ class DemandStat(WireModel):
 
 class BuybackRef(WireModel):
     """One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is
-    the miner hotkey it names, so validators attribute it to that miner's card revenue."""
+    the miner hotkey it names, and ``first_period``..``last_period`` are the ledger periods whose card revenue of that
+    miner it burns (periods carried over from earlier runs included), so validators score each card leaf by the burn
+    that covers its period."""
 
     kind: Literal["stake_burn"] = "stake_burn"
     block: int = Field(ge=0, le=MAX_SAFE_INT)
     extrinsic_index: int = Field(ge=0, le=MAX_SAFE_INT)
     hotkey: SS58
     amount_rao: int = Field(ge=0, le=MAX_SAFE_INT)
+    first_period: int = Field(ge=0, le=MAX_SAFE_INT, description="first ledger period whose revenue the burn covers")
+    last_period: int = Field(ge=0, le=MAX_SAFE_INT, description="last ledger period whose revenue the burn covers")
+
+    @model_validator(mode="after")
+    def _range(self) -> BuybackRef:
+        if self.first_period > self.last_period:
+            raise ValueError("first_period is after last_period")
+        return self
+
+
+def card_usage_delay(buyback_interval_periods: int, settlement_periods: int) -> int:
+    """``D``: the periods by which card usage lags the scoring window (lead decision N.5). A card leaf of period ``p``
+    counts in the windows whose card periods ``[first - D, last - D]`` hold it, so the burn of the buyback run that
+    covers ``p`` (planned when the run's last period closes, at most ``buyback_interval_periods - 1`` periods after
+    ``p``) is on chain and listed in a settled header before the first of them."""
+    return buyback_interval_periods + settlement_periods + 1
+
+
+def card_burn_span(buyback_interval_periods: int, settlement_periods: int, window_periods: int) -> int:
+    """The most ledger periods one burn covers: the gateway burns revenue it carried over (below the chain's minimum
+    burn) before it would leave the card window, so a burn covers at most its own run and the revenue carried from the
+    run before it that the card window still holds. Validators count a burn for at most this many periods up to its
+    ``last_period``."""
+    return buyback_interval_periods + settlement_periods + window_periods
 
 
 @dataclass(frozen=True)

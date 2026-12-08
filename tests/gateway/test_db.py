@@ -89,7 +89,7 @@ async def test_a_schema_1_database_without_ledger_periods_is_migrated(tmp_path: 
     await db.open()
     try:
         async with db.read() as tx:
-            assert await tx.get_meta("schema_version") == "3"
+            assert await tx.get_meta("schema_version") == "4"
             columns = {row[1] for row in await tx.all("PRAGMA table_info(leases)")}
             tables = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "stop_reason" in columns
@@ -141,7 +141,7 @@ async def test_a_schema_2_database_without_ledger_periods_is_migrated(tmp_path: 
     await db.open()
     try:
         async with db.transaction() as tx:
-            assert await tx.get_meta("schema_version") == "3"
+            assert await tx.get_meta("schema_version") == "4"
             tables = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
             indexes = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'index'")}
             await tx.execute("INSERT INTO balance_entries(account_id, rail, kind, amount_uusd, ref, rail_ref, "
@@ -161,4 +161,47 @@ async def test_a_schema_2_ledger_cannot_be_continued(tmp_path: Path) -> None:
     path = tmp_path / "gateway.sqlite3"
     await _schema_2(path, closed_periods=1)
     with pytest.raises(DatabaseError, match="schema 2.*new state directory"):
+        await Database(path).open()
+
+
+async def _schema_3(path: Path, *, closed_periods: int) -> None:
+    """A schema 3 database: burns and owed amounts without the periods they cover."""
+    db = Database(path)
+    await db.open()
+    await db.close()
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DROP TABLE buyback_burns; DROP TABLE buyback_owed;
+            CREATE TABLE buyback_burns (run_last_period INTEGER NOT NULL, hotkey TEXT NOT NULL,
+                amount_uusd INTEGER NOT NULL, amount_rao INTEGER NOT NULL, status TEXT NOT NULL, submit_block INTEGER,
+                nonce INTEGER, block INTEGER, extrinsic_index INTEGER, period INTEGER, updated_ms INTEGER NOT NULL,
+                PRIMARY KEY (run_last_period, hotkey));
+            CREATE TABLE buyback_owed (hotkey TEXT PRIMARY KEY, amount_uusd INTEGER NOT NULL);
+            UPDATE meta SET value = '3' WHERE key = 'schema_version';""")
+        for period in range(closed_periods):
+            conn.execute("INSERT INTO period_headers VALUES (?, ?, '{}', 0)", (period, "ab" * 32))
+
+
+async def test_a_schema_3_database_without_ledger_periods_is_migrated(tmp_path: Path) -> None:
+    path = tmp_path / "gateway.sqlite3"
+    await _schema_3(path, closed_periods=0)
+    db = Database(path)
+    await db.open()
+    try:
+        async with db.read() as tx:
+            assert await tx.get_meta("schema_version") == "4"
+            burns = {row[1] for row in await tx.all("PRAGMA table_info(buyback_burns)")}
+            owed = {row[1] for row in await tx.all("PRAGMA table_info(buyback_owed)")}
+            indexes = {row[0] for row in await tx.all("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "first_period" in burns and "since_period" in owed
+        assert {"buyback_burns_status", "buyback_burns_period"} <= indexes
+    finally:
+        await db.close()
+
+
+async def test_a_schema_3_ledger_cannot_be_continued(tmp_path: Path) -> None:
+    """Its headers list burns without the periods they cover: the next header could not chain to them."""
+    path = tmp_path / "gateway.sqlite3"
+    await _schema_3(path, closed_periods=1)
+    with pytest.raises(DatabaseError, match="schema 3.*new state directory"):
         await Database(path).open()

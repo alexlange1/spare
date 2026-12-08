@@ -6941,7 +6941,7 @@
   },
   "spare.protocol.ledger.BuybackRef": {
     "additionalProperties": false,
-    "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, so validators attribute it to that miner's card revenue.",
+    "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, and ``first_period``..``last_period`` are the ledger periods whose card revenue of that\nminer it burns (periods carried over from earlier runs included), so validators score each card leaf by the burn\nthat covers its period.",
     "properties": {
       "amount_rao": {
         "maximum": 9007199254740991,
@@ -6961,6 +6961,13 @@
         "title": "Extrinsic Index",
         "type": "integer"
       },
+      "first_period": {
+        "description": "first ledger period whose revenue the burn covers",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "title": "First Period",
+        "type": "integer"
+      },
       "hotkey": {
         "maxLength": 50,
         "minLength": 46,
@@ -6973,13 +6980,22 @@
         "default": "stake_burn",
         "title": "Kind",
         "type": "string"
+      },
+      "last_period": {
+        "description": "last ledger period whose revenue the burn covers",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "title": "Last Period",
+        "type": "integer"
       }
     },
     "required": [
       "block",
       "extrinsic_index",
       "hotkey",
-      "amount_rao"
+      "amount_rao",
+      "first_period",
+      "last_period"
     ],
     "title": "BuybackRef",
     "type": "object"
@@ -7254,7 +7270,7 @@
       },
       "BuybackRef": {
         "additionalProperties": false,
-        "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, so validators attribute it to that miner's card revenue.",
+        "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, and ``first_period``..``last_period`` are the ledger periods whose card revenue of that\nminer it burns (periods carried over from earlier runs included), so validators score each card leaf by the burn\nthat covers its period.",
         "properties": {
           "amount_rao": {
             "maximum": 9007199254740991,
@@ -7274,6 +7290,13 @@
             "title": "Extrinsic Index",
             "type": "integer"
           },
+          "first_period": {
+            "description": "first ledger period whose revenue the burn covers",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "First Period",
+            "type": "integer"
+          },
           "hotkey": {
             "maxLength": 50,
             "minLength": 46,
@@ -7286,13 +7309,22 @@
             "default": "stake_burn",
             "title": "Kind",
             "type": "string"
+          },
+          "last_period": {
+            "description": "last ledger period whose revenue the burn covers",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "Last Period",
+            "type": "integer"
           }
         },
         "required": [
           "block",
           "extrinsic_index",
           "hotkey",
-          "amount_rao"
+          "amount_rao",
+          "first_period",
+          "last_period"
         ],
         "title": "BuybackRef",
         "type": "object"
@@ -7755,7 +7787,7 @@
     "$defs": {
       "BuybackRef": {
         "additionalProperties": false,
-        "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, so validators attribute it to that miner's card revenue.",
+        "description": "One ``AddStakeBurn`` by the buyback coldkey, recorded in this period. Each burn is for one miner: ``hotkey`` is\nthe miner hotkey it names, and ``first_period``..``last_period`` are the ledger periods whose card revenue of that\nminer it burns (periods carried over from earlier runs included), so validators score each card leaf by the burn\nthat covers its period.",
         "properties": {
           "amount_rao": {
             "maximum": 9007199254740991,
@@ -7775,6 +7807,13 @@
             "title": "Extrinsic Index",
             "type": "integer"
           },
+          "first_period": {
+            "description": "first ledger period whose revenue the burn covers",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "First Period",
+            "type": "integer"
+          },
           "hotkey": {
             "maxLength": 50,
             "minLength": 46,
@@ -7787,13 +7826,22 @@
             "default": "stake_burn",
             "title": "Kind",
             "type": "string"
+          },
+          "last_period": {
+            "description": "last ledger period whose revenue the burn covers",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "Last Period",
+            "type": "integer"
           }
         },
         "required": [
           "block",
           "extrinsic_index",
           "hotkey",
-          "amount_rao"
+          "amount_rao",
+          "first_period",
+          "last_period"
         ],
         "title": "BuybackRef",
         "type": "object"

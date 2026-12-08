@@ -98,7 +98,7 @@ def _header() -> dict[str, Any]:
         "demand_window": {"pixel-8a": {"served_renters": 4, "unmet_renters": 1}},
         "up_ms": 3_598_750, "available_root": _seeded_hex("available"), "available_count": 3,
         "buybacks": [{"kind": "stake_burn", "block": 7_200, "extrinsic_index": 2, "hotkey": MINER,
-                      "amount_rao": 1_000_000}],
+                      "amount_rao": 1_000_000, "first_period": 499_050, "last_period": 499_079}],
         "gamma_spent_cum_uusd": 2_500_000, "gamma_block": 7_190, "gamma_revenue_cum_uusd": 1_250_000,
         "gateway_key": GATEWAY_KEY,
     }

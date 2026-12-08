@@ -5,7 +5,7 @@
   ``up_ms`` and the same to every phone admitted at that tick (its ``admitted_ms``). The counts are persisted, so a
   restart keeps them. :class:`~spare.gateway.leases.LeaseService` counts the leases that end on each phone.
 * Period ``P`` closes at ``(P+1) * period + grace``: its leaves (``end_ms // period == P``), demand, buybacks
-  recorded during ``P`` (each naming its miner hotkey), the latest gamma reading, the cumulative gamma revenue,
+  recorded during ``P`` (each naming its miner and periods), the latest gamma reading, the cumulative gamma revenue,
   ``up_ms`` and the phones' entries (``available_root``) go into a header that chains to ``P-1`` by ``prev`` and is
   signed with the gateway key. Every period gets a header, also an empty one. After a restart, missed periods are
   closed oldest first. A period that cannot be built (it would not verify) stops the ledger: it is retried every
@@ -221,8 +221,8 @@ class LedgerWriter:
             phones = await tx.device_periods(period)
             demand_rows = await tx.demand_rows(period - window + 1, period)
             buyback_rows = await tx.all(
-                "SELECT block, extrinsic_index, hotkey, amount_rao FROM buyback_burns WHERE period=? "
-                "AND status='done' AND block IS NOT NULL", (period,))
+                "SELECT block, extrinsic_index, hotkey, amount_rao, first_period, run_last_period FROM buyback_burns "
+                "WHERE period=? AND status='done' AND block IS NOT NULL", (period,))
             gamma_cum = int(await tx.get_meta(META_SPENT_CUM) or 0)
             gamma_block = int(await tx.get_meta(META_SPENT_BLOCK) or 0)
         if period > self.first_period and prev_file is None:
@@ -234,7 +234,8 @@ class LedgerWriter:
         entries = [e for e in entries if e.admitted_ms or e.leases]
         demand, demand_window = _demand(demand_rows, period)
         buybacks = [BuybackRef(block=r["block"], extrinsic_index=r["extrinsic_index"], hotkey=r["hotkey"],
-                               amount_rao=r["amount_rao"]) for r in buyback_rows]
+                               amount_rao=r["amount_rao"], first_period=r["first_period"],
+                               last_period=r["run_last_period"]) for r in buyback_rows]
         pf = self._builder.build(
             period, leaves, ZERO_HASH if before is None else before.header_hash, demand=demand,
             demand_window=demand_window, available=entries, up_ms=up_ms, buybacks=buybacks,
