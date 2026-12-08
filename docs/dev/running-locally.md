@@ -221,6 +221,29 @@ What a run shows when phones misbehave (both on the fake chain and on a localnet
   headers have no `up_ms`); otherwise the gateway refuses to start, so use `--reset` (localnet) or a new run directory.
   A validator store moves to schema 3 and starts its ledger checks over from the gateway's head.
 
+## Burns, refunds and gamma
+
+* Every buyback interval the gateway burns, for each miner, β times that miner's own card lease revenue (on mock and
+  local also the fake rail's), with one `StakeBurn` whose hotkey is the miner's. A miner owed less than the chain's
+  0.002 TAO minimum waits for the next run. On the demo network the burns therefore name the miners' hotkeys, not the
+  owner's, and each validator's `GET /v1/status` shows per miner `burn_scales` (the share of its revenue burned for
+  it) and `usage_debt_uusd`. A refund never lowers a burn.
+* Burns are sent by their own loop. If the answer to a burn is lost, the burn is found on chain a few blocks later and
+  never sent twice; it is sent again only once its 128-block era is finalized without it. On a node that pruned those
+  blocks the buyback coldkey's nonce decides (an `error` log line `buyback_unlocated` and the metric
+  `spare_gateway_buybacks_total{outcome="unlocated"}` mean it was included but could not be located).
+* Card refunds and disputes (the Stripe webhooks `charge.refunded` and `charge.dispute.created` on
+  `POST /v1/stripe/webhook`) take the money back from the renter's unspent card balance first and then from its card
+  leases, newest first, as adjustment leaves in the open period; validators charge those to the miners as a debt on
+  their weight. A dispute freezes the account. A renter's first card top-up asks for 3-D Secure.
+* The gamma poller reads every spend at the service hotkey with one chain read per poll; an account may hold five
+  open link challenges and link five hotkeys. Headers carry `gamma_spent_cum_uusd` (what the linked hotkeys spent)
+  and `gamma_revenue_cum_uusd` (all gamma revenue so far); validators check that they chain, that revenue never
+  exceeds the spend and the spend never exceeds the chain's, and count the window's gamma revenue as burned only
+  then (a broken claim zeroes the window's usage as gateway fraud).
+* State from before this change: a gateway database moves to schema 3 only if it holds no closed period (its headers
+  have the old gamma and buyback fields); otherwise use `--reset` (localnet) or a new run directory.
+
 ## Reset
 
 * Fake chain: every `local_stack --network mock` run starts a fresh chain and wipes `<run>/data` and `<run>/logs`.
