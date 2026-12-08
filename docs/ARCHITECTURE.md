@@ -1,4 +1,4 @@
-# Spare architecture (v1.4)
+# Spare architecture (v1.5)
 
 Spare is a Bittensor subnet. Miners host racks of real Android phones. Renters (AI agents, AI labs, app
 testers) rent a phone by the minute through an owner-run gateway (REST + MCP). Validators prove every
@@ -13,7 +13,9 @@ check page with failures only the miner's, chain gaps and archive reads, keyed a
 retention, metrics access, rate limits, burns re-checked at finality), v1.4 its third round (liveness proofs for
 admission, lease end reasons and shutdowns that never cost a miner, reliability that real leases can only lower,
 burns over explicit period ranges and card usage scored behind the window, refunds that follow the money and debts
-that follow the phone, one gamma hash chain, demand limits, bounded hubs, probes and verification).
+that follow the phone, one gamma hash chain, demand limits, bounded hubs, probes and verification), v1.5 the final
+review of that round (refund debts charge the earner first, leases counted once per renter and only by filter,
+refunds in steps, relay drops as failed probes, reproducible device sets, hosts never dropped while busy).
 The code contracts live in `src/spare/protocol/`, `src/spare/config.py`, `src/spare/chain/adapter.py`,
 `src/spare/chain/admin.py`, `src/spare/chain/keys.py` and `src/spare/phones/transport.py`.
 
@@ -191,7 +193,7 @@ bundle verification on a pool of at most 4 threads of their own. The gateway tak
 phones, for the previous, current or next attestation period with that period's anchor block, checked before any
 chain read (a bundle whose anchor block is beyond the head costs no read); an ok verdict stands for its period
 until a new status list names one of its certificates (then `revoked`; a current-period `revoked` verdict never
-falls back to the previous period), and a phone gets at most 4 different bundles per period. Validators drop
+falls back to the previous period and stands until a bundle of that period verifies), and a phone gets at most 4 different bundles per period. Validators drop
 bundles outside [current − 2, current + 1], with a wrong anchor block or over 128 KiB, before storing them. They
 read the chain head and the finalized block at most once a second, a fresher value at most every 0.25 s, so no
 input drives more reads, and refuse a bundle more than two periods past the cached head without a read. A
@@ -262,7 +264,8 @@ for that `device_id`, persisted across restarts; another one is admitted only wh
 host is connected and reports it available, and it proved within 2 × `liveness_interval` + clock tolerance that
 it is alive (else reason `no_liveness`). The gateway asks each phone without a proof younger than one interval
 to sign a nonce of its own (`SignNonce` with `validator_hotkey` = the gateway signing key, at once after the
-phone was bound to a socket, then once per `liveness_interval`); a lease's `LeaseReady` and accepted receipts are
+phone was bound to a socket, then once per `liveness_interval`; an ask that brought no proof is repeated after
+half an interval, and an answer may take half an interval at most); a lease's `LeaseReady` and accepted receipts are
 proofs too, so a leased phone is asked only while its lease starts or ends. A phone announced again after
 `DeviceGone` or a reconnect is admitted only after a new proof. Bundles that cannot be checked yet (no status
 list, anchor not produced, chain error) wait and are re-verified each tick and after each status-list refresh; a
@@ -315,8 +318,9 @@ admitted time nor leases has no entry.
 
 Reconnects (hub): see `protocol/hub.py`. Nothing reaches a host before its `Welcome`. A socket replaced or
 closed while its `Hello` is announced binds nothing more and is not reconciled. The gateway pings every
-`hub_ping` and drops a socket whose host answers no `Pong` for three pings or does not take a message within
-10 s (host faults `no_pong`, `send_timeout`); its phones go offline. Closes are bounded (2 s, then the transport
+`hub_ping` and drops a socket whose host sends nothing for three pings while the gateway waits for it (any
+message counts; time the gateway spends on the host's earlier messages does not) or does not take a message
+within 10 s (host faults `no_pong`, `send_timeout`); its phones go offline. Closes are bounded (2 s, then the transport
 is aborted). Leases survive a host drop for `lease_reconnect_grace`; after that they end `DEVICE_LOST` and bill
 up to the last valid receipt. `Welcome.open_leases` also keeps a lease the gateway is ending if the host still
 runs it; right after `Welcome` the gateway re-sends `LeaseStop` for those and `LeaseExpiry` for the other kept
@@ -385,7 +389,8 @@ that a reorg dropped or moved goes back to pending (found where it landed, or re
 - Dials the gateway hub and every validator probe link (from the metagraph's axons and
   `MinerConfig.validators`) with btauth; reconnects with backoff. On a probe link it verifies the validator's
   `ProbeWelcome` signature before sending `Hello` or bundles. On the hub it skips a `Ping` or `Ack` that arrives
-  before `Welcome`, answers every `Ping` with `Pong` and keeps reading the socket.
+  before `Welcome`, answers every `Ping` with `Pong` and keeps reading the socket; sessions the gateway dropped
+  while the host was away are ended on their phones in the background.
 - Each attestation period: reads the anchor block hash, asks each phone for `serial_attestation`, pushes the
   bundle on every link, and commits `sd1|…` for its device set. A refused `sd1` is retried until the period
   ends, unless it is `HotKeyNotRegisteredInSubNet`; meanwhile phones still without a bundle are retried every few
