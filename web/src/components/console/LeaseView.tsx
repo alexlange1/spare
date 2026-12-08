@@ -70,8 +70,11 @@ export function LeaseView({
     }
   }
 
+  // One column on small screens stacks phone, session and controls at their natural heights and lets the page
+  // scroll; only the three-column layout is held to the viewport (a fixed height would squeeze the stacked
+  // rows and let the phone frame spill over the session details).
   return (
-    <div className="grid h-full min-h-0 grid-cols-1 gap-6 px-4 py-5 md:grid-cols-[220px_minmax(0,1fr)_220px] md:gap-8 md:px-8">
+    <div className="grid min-h-0 grid-cols-1 gap-6 px-4 py-5 md:h-full md:grid-cols-[220px_minmax(0,1fr)_220px] md:gap-8 md:px-8">
       <aside aria-label="Session" className="order-2 flex min-h-0 flex-col text-[15px] md:order-1">
         <dl className="hairline border-y border-line">
           <Row label="Phone" value={lease.model} />
