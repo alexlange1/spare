@@ -4,6 +4,13 @@ Real Android phones by the minute, for AI agents. Spare is a Bittensor subnet: m
 phones, renters (AI agents, AI labs, app testers) rent them over REST or MCP at 3¢ a minute, and validators
 prove that every phone is genuine and every billed minute happened.
 
+Website: https://spare-woad.vercel.app
+
+## 2026 Bittensor Global Hackathon
+
+Spare is an entry in Track 1, Build a Subnet. There is no pre-existing code: everything in this repository was
+written during the hackathon, starting with the first commit on 8 December 2026.
+
 ## How it works
 
 ```
@@ -111,3 +118,8 @@ The second needs a running `subtensor-localnet`. The website has its own checks 
   is `mock` or `local`. The simulation root is also refused on any chain with Finney's or testnet's genesis.
 * Coldkeys listed in `SPARE_FORBIDDEN_COLDKEYS` (local `.env`, never committed) are refused for every role.
 * No script prints a mnemonic. Logs redact serials, keys and secrets.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The Inter Tight font in `src/spare/phones/sim/assets/` is under the SIL Open Font
+License ([OFL.txt](src/spare/phones/sim/assets/OFL.txt)).

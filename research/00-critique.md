@@ -1,5 +1,8 @@
 # 00 — Principal-engineer critique of research briefs 01–06
 
+> Brief 06 (website stack and house style) and the proposal's HTML source are not part of the public repository.
+> The website that brief planned lives in `web/`; the proposal itself was submitted to the hackathon.
+
 Written 8 Dec 2026 after reading all six briefs, the attestation prototype folder, `pyproject.toml`, the CP1 proposal text (`docs/spare_gdoc_v5.html`) and spot-checking the installed SDK in `.venv` (bittensor 11.3.7, mcp 2.3.0, fastapi 0.165.2, cryptography 51.0.1, httpx2 2.18.1 are installed). Nothing was installed and no wallet was touched.
 
 ## Summary

@@ -1,4 +1,4 @@
-# Agent app CI. Kept here until it moves to .github/workflows/agent-android.yml (paths assume the repo root).
+# Agent app CI: golden vectors against the Python reference, unit tests, lint and a debug APK.
 name: agent-android
 
 on:
