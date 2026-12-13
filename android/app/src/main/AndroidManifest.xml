@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
@@ -39,12 +40,15 @@
             </intent-filter>
         </receiver>
 
-        <!-- Host channel (abstract socket "spare-agent"); user 0 only. -->
+        <!-- Host channel (abstract socket "spare-agent"); user 0 only. systemExempted is allowed because the agent
+             is always the device owner (Android's foreground service types guide lists device owner apps as
+             eligible on their own). Lint's generic rule asks for an exact-alarm permission the app does not need. -->
         <service
             android:name=".AgentService"
             android:directBootAware="true"
             android:exported="false"
-            android:foregroundServiceType="systemExempted" />
+            android:foregroundServiceType="systemExempted"
+            tools:ignore="ForegroundServicePermission" />
 
         <!-- Bound cross-user by the device owner through bindDeviceAdminServiceAsUser. -->
         <service

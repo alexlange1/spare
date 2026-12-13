@@ -52,7 +52,11 @@ class SerialAttestor(
             .build()
         try {
             val pair = try {
-                dpm.generateKeyPair(admin, KeyProperties.KEY_ALGORITHM_EC, spec, Preimages.SERIAL_ID_FLAGS)
+                // The framework's own flags (lint checks them); the same value as Preimages.SERIAL_ID_FLAGS, which the
+                // JVM core and the golden vectors use.
+                val idFlags = DevicePolicyManager.ID_TYPE_BASE_INFO or DevicePolicyManager.ID_TYPE_SERIAL
+                check(idFlags == Preimages.SERIAL_ID_FLAGS) { "serial ID flags differ from the core" }
+                dpm.generateKeyPair(admin, KeyProperties.KEY_ALGORITHM_EC, spec, idFlags)
             } catch (e: UnsupportedOperationException) {
                 throw AgentException(ErrorCode.UNSUPPORTED, "id_attestation", e)
             } catch (e: SecurityException) {
