@@ -38,4 +38,4 @@ npm run gen:protocol                                  # rewrite it
 ```
 
 The docs tables render from it, and `tests/protocol.test.ts` fails if a web schema's fields drift from it.
-`tests/pitch.test.ts` checks every figure in `src/lib/site.ts` against `docs/spare_gdoc_v5.html`.
+`tests/pitch.test.ts` checks every figure in `src/lib/site.ts` against `docs/PROPOSAL.md`.

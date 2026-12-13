@@ -1,4 +1,4 @@
-// Site copy that carries numbers. Every figure here comes from the CP1 proposal (docs/spare_gdoc_v5.html);
+// Site copy that carries numbers. Every figure here comes from the CP1 proposal (docs/PROPOSAL.md);
 // tests/pitch.test.ts checks each one against that file.
 
 export const SITE = {

@@ -16,8 +16,8 @@ import {
   WHY_2027,
 } from "../src/lib/site.ts";
 
-// Every figure on the site must be a figure of the CP1 proposal (docs/spare_gdoc_v5.html).
-const html = readFileSync(new URL("../../docs/spare_gdoc_v5.html", import.meta.url), "utf8");
+// Every figure on the site must be a figure of the CP1 proposal (docs/PROPOSAL.md, the submitted text).
+const html = readFileSync(new URL("../../docs/PROPOSAL.md", import.meta.url), "utf8");
 const proposal = html
   .replace(/<style[\s\S]*?<\/style>/g, " ")
   .replace(/<[^>]+>/g, " ")

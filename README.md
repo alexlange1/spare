@@ -9,7 +9,8 @@ Website: https://spare-woad.vercel.app
 ## 2026 Bittensor Global Hackathon
 
 Spare is an entry in Track 1, Build a Subnet. There is no pre-existing code: everything in this repository was
-written during the hackathon, starting with the first commit on 8 December 2026.
+written during the hackathon, starting with the first commit on 8 December 2026. The Checkpoint 1 proposal is in
+[docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
 
